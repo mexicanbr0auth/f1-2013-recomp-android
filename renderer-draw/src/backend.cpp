@@ -1,0 +1,2165 @@
+// Backend PM4 do draw: trata SET_CONSTANT*/LOAD_ALU_CONSTANT/IM_LOAD*/
+// DRAW_INDX/DRAW_INDX_2 sobre o register file do CommandProcessor existente
+// (lido via callback) e entrega PreparedDraw ao sink (Vulkan ou teste).
+#include "xenos_draw/xenos_draw.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <functional>
+#include <set>
+#include <unordered_map>
+
+namespace xenos_draw {
+namespace {
+constexpr uint32_t kPhysicalMask = 0x1FFFFFFFu;
+// Rodada 12: ms monotônico p/ ordenar DIAG_SHADER/LOAD_ALU_CONSTANT contra
+// o watchpoint host (WATCH_SHADER ms=, mesmo relógio steady).
+int64_t diag_now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Rodada19: hash rápido de conteúdo guest (4 lanes, multiply-rotate).
+// Valida o cache de textura a cada draw: vídeo YUV e resolve mutam a
+// memória guest in-place com a mesma fetch constant, então chave sem
+// conteúdo serviria frame congelado. Custo ~memcpy+hash do footprint
+// guest (BC: bem menor que o RGBA decodificado), contra decode completo.
+uint64_t hash_mix64(uint64_t h, uint64_t v) {
+  h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+  return h;
+}
+struct FastHash {
+  // Rodada21 frente B: 8 lanes/64B por iteracao (era 4/32B). hash_ms era
+  // 44us/draw (2,07GB/60s VM) validando o cache de textura. Chave so
+  // vive dentro do processo; trocar o hash nao invalida nada persistido.
+  // F1_HASH_WIDE=0 volta as 4 lanes (A/B mesmo binario).
+  static bool wide() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_HASH_WIDE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  uint64_t lane[8] = {0x243f6a8885a308d3ull, 0x13198a2e03707344ull,
+                      0xa4093822299f31d0ull, 0x082efa98ec4e6c89ull,
+                      0x452821e638d01377ull, 0xbe5466cf34e90c6cull,
+                      0xc0ac29b7c97c50ddull, 0x3f84d5b5b5470917ull};
+  uint64_t total = 0;
+  static uint64_t rotl(uint64_t v, int r) { return (v << r) | (v >> (64 - r)); }
+  void add_word(uint64_t w, int i) {
+    lane[i] = rotl((lane[i] ^ w) * 0x9e3779b97f4a7c15ull, 27);
+  }
+  void add(const uint8_t* data, size_t size) {
+    total += size;
+    size_t i = 0;
+    if (wide()) {
+      for (; i + 64 <= size; i += 64)
+        for (int l = 0; l < 8; ++l) {
+          uint64_t w;
+          std::memcpy(&w, data + i + size_t(l) * 8, 8);
+          add_word(w, l);
+        }
+      for (; i + 8 <= size; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        add_word(w, int((i / 8) & 7));
+      }
+    } else {
+      for (; i + 32 <= size; i += 32)
+        for (int l = 0; l < 4; ++l) {
+          uint64_t w;
+          std::memcpy(&w, data + i + size_t(l) * 8, 8);
+          add_word(w, l);
+        }
+      for (; i + 8 <= size; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        add_word(w, int((i / 8) & 3));
+      }
+    }
+    if (i < size) {
+      uint64_t w = 0;
+      std::memcpy(&w, data + i, size - i);
+      add_word(w ^ (uint64_t(size - i) << 56), 0);
+    }
+  }
+  uint64_t finish() const {
+    uint64_t h = total * 0x9e3779b97f4a7c15ull;
+    const int lanes = wide() ? 8 : 4;
+    for (int l = 0; l < lanes; ++l) h = hash_mix64(h, lane[l]);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+  }
+};
+
+struct GuestRegion {
+  uint32_t address = 0;
+  uint64_t size = 0;
+};
+uint64_t align_up64(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+uint32_t next_pow2_u32_local(uint32_t v) {
+  uint32_t p = 1;
+  while (p < v) p <<= 1;
+  return p;
+}
+// Footprint guest conservador da textura (base + cadeia de mips), com as
+// mesmas fórmulas de stride/extent de decode_texture_mips_rgba8. Região
+// a mais só gera miss falso; região a menos geraria hit falso, então
+// packed tail entra com extent generoso. false = sem cache (decode
+// legado decide erro/sucesso como antes).
+bool texture_footprint(const TextureFetchConstant& c,
+                       std::vector<GuestRegion>& regions) {
+  regions.clear();
+  const uint32_t bpb = texture_format_block_bytes(c.format);
+  if (!c.valid || bpb == 0 || c.width == 0 || c.height == 0 ||
+      c.width > 8192 || c.height > 8192)
+    return false;
+  const bool block4 = c.format == 18 || c.format == 19 || c.format == 20 ||
+                      c.format == 49 || c.format == 51 || c.format == 52 ||
+                      c.format == 53 || c.format == 58 || c.format == 59 ||
+                      c.format == 61;
+  const uint32_t bw = block4 ? 4 : 1, bh = block4 ? 4 : 1;
+  const uint64_t blocks_x = (c.width + bw - 1) / bw;
+  const uint64_t blocks_y = (c.height + bh - 1) / bh;
+  const uint64_t tail_extent =
+      align_up64((32 + bw - 1) / bw, 32) * align_up64((32 + bh - 1) / bh, 32) *
+          bpb +
+      65536;
+  const bool packed_base = c.packed_mips && std::min(c.width, c.height) <= 16;
+  auto level_extent = [&](uint64_t bx, uint64_t by, uint64_t pitch_blocks) {
+    if (c.tiled)
+      return align_up64(pitch_blocks, 32) * align_up64(by, 32) * bpb;
+    return pitch_blocks * bpb * by;
+    (void)bx;
+  };
+  const bool has_base = c.base_address != 0;
+  const bool has_mip = c.mip_address != 0;
+  if (!has_base && !has_mip) return false;
+  if (has_base && c.base_address != c.mip_address) {
+    uint64_t pitch_blocks;
+    if (c.pitch_pixels != 0)
+      pitch_blocks = std::max<uint64_t>(c.pitch_pixels / bw, 1);
+    else if (c.tiled)
+      pitch_blocks = align_up64(blocks_x, 32);
+    else
+      pitch_blocks = align_up64(blocks_x * bpb, 256) / bpb;
+    uint64_t extent = level_extent(blocks_x, blocks_y, pitch_blocks);
+    if (packed_base) extent = std::max(extent, tail_extent);
+    // Rodada34 frente B: cube (dim=3) decodifica 6 faces stacked
+    // (state.cpp face_extent align 4096); footprint de 1 face nao
+    // detectava mutacao das faces 2-6 no hash (hit falso possivel).
+    if (c.dimension == 3) extent = align_up64(extent, 4096) * 6;
+    regions.push_back({c.base_address & kPhysicalMask, extent});
+  }
+  if (has_mip) {
+    uint32_t max_level = 0;
+    uint32_t lg = 0;
+    while ((std::max(c.width, c.height) >> (lg + 1)) != 0) ++lg;
+    max_level = std::min(c.mip_max, lg);
+    uint64_t mip_extent = 0;
+    bool packed_seen = false;
+    for (uint32_t level = 1; level <= max_level; ++level) {
+      const uint32_t sw = std::max(next_pow2_u32_local(c.width) >> level, 1u);
+      const uint32_t sh = std::max(next_pow2_u32_local(c.height) >> level, 1u);
+      if (c.packed_mips && std::max(sw, sh) <= 16) {
+        if (!packed_seen) {
+          mip_extent += tail_extent;
+          packed_seen = true;
+        }
+        continue;
+      }
+      const uint64_t sbx = (sw + bw - 1) / bw, sby = (sh + bh - 1) / bh;
+      if (c.tiled)
+        mip_extent += align_up64(
+            align_up64(sbx, 32) * align_up64(sby, 32) * bpb, 4096);
+      else
+        mip_extent +=
+            align_up64(align_up64(sbx * bpb, 256) * sby, 4096);
+    }
+    // Base dentro do tail (sem base separado) ou packed sem mip_max:
+    // o tail inteiro precisa entrar no hash.
+    if (packed_base && (!has_base || c.base_address == c.mip_address))
+      mip_extent = std::max(mip_extent, tail_extent);
+    if (mip_extent > 0)
+      regions.push_back({c.mip_address & kPhysicalMask, mip_extent});
+  }
+  uint64_t total = 0;
+  for (const auto& r : regions) {
+    if (r.size == 0 || r.size > (96ull << 20)) return false;
+    total += r.size;
+  }
+  return !regions.empty() && total <= (96ull << 20);
+}
+
+// Base de registrador por tipo do SET_CONSTANT/LOAD_ALU_CONSTANT.
+bool constant_base(uint32_t type, uint32_t& base) {
+  switch (type) {
+    case 0: base = reg::kAluConstantBase; return true;
+    case 1: base = reg::kFetchConstantBase; return true;
+    case 2: base = reg::kBoolConstantBase; return true;
+    case 3: base = reg::kLoopConstantBase; return true;
+    case 4: base = 0x2000; return true;
+    default: return false;
+  }
+}
+}  // namespace
+
+struct DrawBackend::Impl {
+  ReadRegister read_reg;
+  ReadGuestBytes read_guest;
+  DrawSink sink;
+  // Escrita de registrador p/ SET_CONSTANT etc.: o CP é dono do register
+  // file, mas o PacketHandler não expõe escrita. Mantemos overlay próprio
+  // das faixas de constantes/registradores escritos por esses pacotes e
+  // lemos overlay-primeiro. Type-0 direto continua no CP (sem overlay).
+  // Limite documentado: se o título misturar type-0 e SET_CONSTANT na mesma
+  // faixa, o overlay pode ficar stale — invalidado em INVALIDATE_STATE.
+  std::vector<std::pair<uint32_t, uint32_t>> overlay;  // (reg, valor) ordenado
+  // Rodada20 frente B: espelho O(1) do overlay (ultima escrita vence,
+  // mesma semantica da varredura reversa). Censo long150: const_ms=
+  // 15,8s/120k draws (132us/draw, 2048 reg_read do snapshot ALU, cada
+  // um varrendo o overlay). F1_OVERLAY_MAP=0 volta a varredura (A/B).
+  std::unordered_map<uint32_t, uint32_t> overlay_map;
+  static bool overlay_map_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_OVERLAY_MAP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // Rodada21 frente B: mirror denso das constantes ALU (2048 dwords) +
+  // bool/loop (40) p/ o snapshot por draw ser memcpy + fill dos invalidos,
+  // em vez de 2088 unordered_map::find (const_ms 35us/draw VM). Semantica
+  // identica ao overlay-first: reg_write atualiza mirror+overlay; indice
+  // nunca escrito via overlay cai no read_reg (CP) como antes; escrita
+  // type-0 direta no CP por cima de overlay ja era stale documentado.
+  // F1_CONST_MIRROR=0 volta ao snapshot por reg_read (A/B mesmo binario).
+  static bool const_mirror_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_CONST_MIRROR");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  uint32_t alu_mirror[2048]{};
+  uint64_t alu_mirror_valid[2048 / 64]{};
+  uint32_t bool_loop_mirror[40]{};
+  uint64_t bool_loop_valid = 0;
+  void overlay_clear() {
+    overlay.clear();
+    overlay_map.clear();
+    std::memset(alu_mirror_valid, 0, sizeof(alu_mirror_valid));
+    bool_loop_valid = 0;
+  }
+  std::vector<uint32_t> vs_ucode, ps_ucode;
+  bool have_vs = false, have_ps = false;
+  // rodada10: resultado de predicacao PM4 (bit0 do header type3).
+  // Default true: D3D emite DRAW predicado sem SET_PREDICATION previo
+  // (visto no F1: 4578 draws predicados, nenhum opcode 0x20 no stream);
+  // rejeitar todos = zero draws renderizados.
+  bool predication_result = true;
+  // Rodada26: bin mask/select do predicated tiling (espelho do CP;
+  // pacote type3 predicado so executa se (select & mask) != 0).
+  uint64_t bin_mask = 0xFFFFFFFFull;
+  uint64_t bin_select = 0xFFFFFFFFull;
+  uint64_t draws_prepared = 0, draws_rejected = 0, sequence = 0;
+  // rodada12 throughput diag (F1_DIAG_TIMING=1): ns acumulados por etapa
+  // do prepare(); impresso a cada 600 draws preparados.
+  uint64_t t_state_ns = 0, t_translate_ns = 0, t_vertex_ns = 0,
+           t_index_ns = 0, t_attr_ns = 0, t_ssbo_ns = 0,
+           t_texture_ns = 0, t_prepare_ns = 0;
+  // Rodada20 frente B: sub-timers do texture_ms (constantes ALU snapshot
+  // vs hash de footprint vs decode bypass) p/ escolher o proximo corte.
+  uint64_t t_const_ns = 0, t_hash_ns = 0, t_decode_ns = 0,
+           hash_bytes = 0, hash_calls = 0;
+  // Rodada21 frente B: censo do vertex_ms (vcount/attrs/ssbo/indices).
+  uint64_t census_vcount = 0, census_attrs = 0, census_ssbo_dw = 0,
+           census_indices = 0;
+  static int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  static bool diag_timing() {
+    static const bool on = std::getenv("F1_DIAG_TIMING") != nullptr;
+    return on;
+  }
+  // Rodada19: cache de textura decodificada. Censo VM r19a: 99,97% de
+  // repetição (3 únicas/12000 decodes, 46% do wall). Chave = fetch
+  // constant crua + hash do footprint guest; LRU com cap de entradas e
+  // MB. F1_TEX_CACHE=0 desliga (A/B). Resolve com dest sobreposto
+  // invalida entradas (hash já pegaria a mutação; invalidação cobre
+  // writeback que o footprint não enxerga, ex. packed tail estimado).
+  static bool tex_cache_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_TEX_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool shader_cache_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_SHADER_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct TexCacheEntry {
+    std::shared_ptr<const DecodedTextureRgba8> decoded;
+    std::vector<GuestRegion> regions;
+    uint64_t bytes = 0;
+    uint64_t last_used = 0;
+  };
+  std::unordered_map<uint64_t, TexCacheEntry> tex_cache;
+  uint64_t tex_cache_bytes = 0, tex_cache_clock = 0;
+  uint64_t tex_hit = 0, tex_miss = 0, tex_bypass = 0, tex_evict = 0,
+           tex_inval = 0, tex_log_n = 0;
+  // Rodada34 frente B (meta 60 FPS menu: tirar hash/decode do caminho
+  // quente). Medido VM r34b-base3dump 120s seq301: decode_ms=21067,
+  // hash_ms=1471/2763MB, TEX_CACHE hit=3320 miss=1819 bypass=864
+  // inval=1749. Causa do re-decode: resolve sobreposto evictava a
+  // entrada decodificada a cada frame e o fetch seguinte re-decodificava
+  // bytes guest identicos (stash mode2 nem escreve o guest; com
+  // writeback o hash de conteudo ja detecta a mutacao). Correcao
+  // arquitetural: (1) resolve nao evicta mais decoded, so forca
+  // revalidacao do memo sobreposto; (2) memo de hash adaptativo por
+  // fetch constant: textura estavel revalida a cada 16 hits ou 4096
+  // draws, textura que muta na revalidacao vira volatil (hash sempre,
+  // ex. video YUV). Rollback: F1_R34B_NO_INVAL=0 / F1_R34B_HASH_MEMO=0.
+  // F1_R34B_VERIFY=1 re-hasheia todo memo hit e conta mismatch (serve
+  // stale que teria acontecido); mismatch usa o hash fresco.
+  static bool r34b_no_inval() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R34B_NO_INVAL");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r34b_hash_memo() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R34B_HASH_MEMO");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r34b_verify() {
+    static const bool on = std::getenv("F1_R34B_VERIFY") != nullptr;
+    return on;
+  }
+  struct HashMemo {
+    uint64_t content_key = 0;
+    std::vector<GuestRegion> regions;
+    uint64_t last_validate_draw = 0;
+    uint32_t hits_since_validate = 0;
+    bool is_volatile = false;
+  };
+  std::unordered_map<uint64_t, HashMemo> hash_memo;
+  // Rodada36 frente hash: memo por footprint SEM endereco. Medido r35:
+  // hash 17,6GB/32k calls (8,1s VM) mesmo com memo r34, porque a base
+  // da textura rotaciona entre draws (fetch_key muda = memo miss) e o
+  // conteudo e o mesmo. Chave de conteudo normalizada (sem base/mip/
+  // endereco de regiao) + fingerprint amostrado (inicio/meio/fim 4KB
+  // por regiao) servem o hit sem ler o footprint inteiro; a cada 64
+  // hits o hash completo revalida e divergencia marca a forma volatil
+  // (hash sempre). F1_R36_TEXFP=0 = chave legada com endereco.
+  // F1_R36_VERIFY=1 re-hasheia todo hit de fingerprint e conta
+  // mismatch (serve o hash fresco).
+  static bool r36_texfp() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R36_TEXFP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r36_verify() {
+    static const bool on = std::getenv("F1_R36_VERIFY") != nullptr;
+    return on;
+  }
+  struct TexFpEntry {
+    uint64_t fingerprint = 0;
+    uint64_t content_key = 0;
+    uint64_t content_hash = 0;
+    uint64_t hits = 0;
+    bool is_volatile = false;
+  };
+  std::unordered_map<uint64_t, std::vector<TexFpEntry>> tex_fp;
+  uint64_t texfp_hit = 0, texfp_miss = 0, texfp_reval = 0,
+           texfp_volatile_n = 0, texfp_verify_ok = 0,
+           texfp_verify_mismatch = 0;
+  // Rodada36 frente SSBO: mesmo fingerprint p/ o buffer de vfetch
+  // calculado (vf93 ~90k dwords copiados+swap por draw no prepare e
+  // memcpy de novo no record; census r35 ssbo_dw=3,2B). Hit reusa o
+  // shared_ptr e a chave de conteudo (VkBuffer persistente no
+  // renderer). Revalidacao a cada 64 hits: rele o guest e compara
+  // byte a byte com o cacheado; divergencia = volatil (copia sempre).
+  // F1_R36_SSBO=0 desliga.
+  static bool r36_ssbo() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R36_SSBO");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct SsboCacheEntry {
+    uint64_t fingerprint = 0;
+    uint64_t content_key = 0;
+    std::shared_ptr<const std::vector<uint32_t>> data;
+    uint64_t hits = 0;
+    bool is_volatile = false;
+  };
+  std::unordered_map<uint64_t, std::vector<SsboCacheEntry>> ssbo_cache;
+  uint64_t ssbo_cache_bytes = 0;
+  uint64_t ssbo_key_counter = 0;  // rodada40: geracao unica de chave
+  uint64_t ssbo_hit = 0, ssbo_miss = 0, ssbo_reval = 0,
+           ssbo_volatile_n = 0, ssbo_verify_ok = 0,
+           ssbo_verify_mismatch = 0;
+  uint64_t memo_hit = 0, memo_reval = 0, memo_volatile_n = 0,
+           memo_verify_ok = 0, memo_verify_mismatch = 0,
+           inval_skipped = 0, bypass_footprint = 0, bypass_readfail = 0,
+           hash_unreadable_pages = 0;
+  static uint32_t r34b_reval_hits() {
+    static const uint32_t v = [] {
+      const char* e = std::getenv("F1_R34B_REVAL");
+      long n = e ? std::atol(e) : 16;
+      return uint32_t(n < 1 ? 1 : n);
+    }();
+    return v;
+  }
+  std::vector<std::byte> hash_scratch;
+  // Rodada34: cap via env p/ medir thrash (VM new2: MB=191/192,
+  // evict=1183, miss=1282 no regime pos-menu). Default inalterado;
+  // subir default exige RSS no aparelho (decoded RGBA + VK cache).
+  static size_t tex_cache_max_entries() {
+    static const size_t v = [] {
+      const char* e = std::getenv("F1_TEX_CACHE_ENTRIES");
+      long n = e ? std::atol(e) : 128;
+      return size_t(n < 8 ? 8 : n);
+    }();
+    return v;
+  }
+  static uint64_t tex_cache_max_bytes() {
+    static const uint64_t v = [] {
+      const char* e = std::getenv("F1_TEX_CACHE_MB");
+      long n = e ? std::atol(e) : 192;
+      return uint64_t(n < 16 ? 16 : n) << 20;
+    }();
+    return v;
+  }
+
+  bool hash_regions(const std::vector<GuestRegion>& regions,
+                    uint64_t& out_hash, bool normalized = false) {
+    FastHash hash;
+    // Rodada23 frente B: chunk 256KB (era 64KB) — cada read_guest no
+    // runner paga mutex+scan de alocacoes; footprint medio ~358KB
+    // eram ~6 chamadas/hash. Hash muda de valor com o chunk (lanes
+    // por posicao no add), mas chave so vive no processo e o split
+    // e deterministico p/ mesmo tamanho. F1_HASH_CHUNK_KB=64 legado.
+    static const size_t hash_chunk = [] {
+      const char* e = std::getenv("F1_HASH_CHUNK_KB");
+      long v = e ? std::atol(e) : 256;
+      if (v < 8) v = 8;
+      if (v > 4096) v = 4096;
+      return size_t(v) * 1024;
+    }();
+    if (hash_scratch.size() < hash_chunk) hash_scratch.resize(hash_chunk);
+    // Rodada34: footprint conservador pode passar do fim da alocacao
+    // guest; read_guest falhava o chunk inteiro e o fetch caia em
+    // bypass = decode completo todo draw (765x na VM, decode_ms
+    // dominante residual). Hash tolerante: chunk que falha refina ate
+    // pagina de 4KB; pagina ilegivel entra como marker+endereco. Os
+    // bytes que o decode le sao legiveis por definicao (senao o decode
+    // falharia), entao mutacao relevante continua mudando o hash; se a
+    // alocacao aparecer depois, marker->dados muda a chave (miss).
+    // F1_R34B_HASH_TOLERANT=0 volta a falhar (bypass legado).
+    static const bool tolerant = [] {
+      const char* e = std::getenv("F1_R34B_HASH_TOLERANT");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    std::function<bool(uint32_t, uint64_t)> add_range =
+        [&](uint32_t address, uint64_t size) -> bool {
+      uint64_t done = 0;
+      while (done < size) {
+        const size_t chunk = size_t(std::min<uint64_t>(
+            size - done, hash_scratch.size()));
+        std::span<std::byte> span(hash_scratch.data(), chunk);
+        if (read_guest(address + uint32_t(done), span)) {
+          hash.add(reinterpret_cast<const uint8_t*>(hash_scratch.data()),
+                   chunk);
+        } else if (!tolerant) {
+          return false;
+        } else if (chunk > 4096) {
+          const uint64_t half = (chunk / 2) & ~uint64_t(4095);
+          if (!add_range(address + uint32_t(done), half)) return false;
+          if (!add_range(address + uint32_t(done + half), chunk - half))
+            return false;
+        } else {
+          hash.add_word(0x9e3779b97f4a7c15ull ^
+                            (normalized ? done : address + done),
+                        2);
+          ++hash_unreadable_pages;
+        }
+        done += chunk;
+      }
+      return true;
+    };
+    for (const auto& region : regions) {
+      if (!normalized) hash.add_word(region.address, 0);
+      hash.add_word(region.size, 1);
+      if (!add_range(region.address, region.size)) return false;
+    }
+    out_hash = hash.finish();
+    return true;
+  }
+  // Fingerprint amostrado das regioes: 4KB no inicio/meio/fim de cada
+  // regiao (regiao pequena = inteira). false se alguma amostra nao le
+  // (o hash tolerante completo decide, como antes).
+  bool fingerprint_regions(const std::vector<GuestRegion>& regions,
+                           uint64_t& out_fp) {
+    // Rodada38: amostra por regiao configuravel (3 amostras/regiao,
+    // read_guest+memcpy+hash por fetch/draw; texfp+ssbo ~56k hits/
+    // 90s VM = ~670MB amostrados). Revalidacao a cada 64 hits +
+    // volatilidade limitam o risco de colisao de amostra menor.
+    // Rodada38: default 512 (A/B VM prepare/draw 96,6->90,1us,
+    // hash_ms 2259->1800 em draws comparaveis; colisao de amostra
+    // detectada na revalidacao vira volatil, ssbo volatile=6).
+    // F1_R38_FP_SAMPLE=4096 = legado.
+    static const uint64_t fp_sample = [] {
+      const char* e = std::getenv("F1_R38_FP_SAMPLE");
+      long v = e ? std::atol(e) : 512;
+      if (v < 64) v = 64;
+      if (v > 65536) v = 65536;
+      return uint64_t(v);
+    }();
+    if (hash_scratch.size() < fp_sample) hash_scratch.resize(fp_sample);
+    FastHash hash;
+    for (const auto& region : regions) {
+      hash.add_word(region.size, 1);
+      const uint64_t size = region.size;
+      const uint64_t sample = std::min<uint64_t>(size, fp_sample);
+      // Rodada39 A/B: F1_R39_FP_SAMPLES=2 pula a amostra do meio
+      // (inicio/fim); revalidacao 64 hits + volatilidade sao a rede.
+      // Default 2 r39 (A/B VM drain+fp2: hash_ms 2451->1235,
+      // prepare/draw 96,6->82,3us, seq386->456; F1_R39_FP_SAMPLES=3
+      // = legado 3 amostras).
+      static const int fp_samples = [] {
+        const char* e = std::getenv("F1_R39_FP_SAMPLES");
+        return e ? std::atoi(e) : 2;
+      }();
+      const uint64_t offsets[3] = {0, (size - sample) / 2, size - sample};
+      for (int i = 0; i < 3; ++i) {
+        if (fp_samples == 2 && i == 1) continue;
+        if (i > 0 && offsets[i] == offsets[i - 1]) continue;
+        hash.add_word(offsets[i], 3);
+        std::span<std::byte> span(hash_scratch.data(), size_t(sample));
+        if (!read_guest(region.address + uint32_t(offsets[i]), span))
+          return false;
+        hash.add(reinterpret_cast<const uint8_t*>(hash_scratch.data()),
+                 size_t(sample));
+      }
+    }
+    out_fp = hash.finish();
+    return true;
+  }
+  void tex_cache_evict_for(uint64_t incoming_bytes) {
+    while (!tex_cache.empty() &&
+           (tex_cache.size() >= tex_cache_max_entries() ||
+            tex_cache_bytes + incoming_bytes > tex_cache_max_bytes())) {
+      auto lru = tex_cache.begin();
+      for (auto it = tex_cache.begin(); it != tex_cache.end(); ++it)
+        if (it->second.last_used < lru->second.last_used) lru = it;
+      tex_cache_bytes -= lru->second.bytes;
+      tex_cache.erase(lru);
+      ++tex_evict;
+    }
+  }
+  void tex_cache_invalidate_overlap(uint32_t address, uint64_t size) {
+    if (!address || size == 0) return;
+    const uint64_t begin = address & kPhysicalMask, end = begin + size;
+    auto overlaps = [&](const std::vector<GuestRegion>& regions) {
+      for (const auto& r : regions)
+        if (uint64_t(r.address) < end && begin < uint64_t(r.address) + r.size)
+          return true;
+      return false;
+    };
+    // Rodada34: memo sobreposto cai p/ revalidar no proximo fetch,
+    // EXCETO stash mode2: resolve nao escreve o guest (stale por
+    // desenho), entao o memo continua valido e derrubar so forcava
+    // re-hash do footprint inteiro todo frame. Decoded so evicta no
+    // legado (F1_R34B_NO_INVAL=0).
+    const bool guest_written = !(stash && stash->mode() == 2);
+    for (auto it = hash_memo.begin(); guest_written && it != hash_memo.end();) {
+      if (overlaps(it->second.regions))
+        it = hash_memo.erase(it);
+      else
+        ++it;
+    }
+    for (auto it = tex_cache.begin(); it != tex_cache.end();) {
+      if (overlaps(it->second.regions)) {
+        if (r34b_no_inval()) {
+          ++inval_skipped;
+          ++it;
+        } else {
+          tex_cache_bytes -= it->second.bytes;
+          it = tex_cache.erase(it);
+          ++tex_inval;
+        }
+      } else {
+        ++it;
+      }
+    }
+  }
+  void tex_cache_maybe_log() {
+    if (++tex_log_n % (r34b_verify() ? 1000 : 6000) != 0) return;
+    std::fprintf(stderr,
+        "TEX_CACHE hit=%llu miss=%llu bypass=%llu entries=%zu MB=%llu "
+        "evict=%llu inval=%llu shader_hit=%llu shader_miss=%llu "
+        "r34b[memo_hit=%llu reval=%llu volatile=%llu verify_ok=%llu "
+        "verify_mismatch=%llu inval_skipped=%llu bypass_fp=%llu "
+        "bypass_read=%llu unreadable_pg=%llu memo_entries=%zu]\n",
+        (unsigned long long)tex_hit, (unsigned long long)tex_miss,
+        (unsigned long long)tex_bypass, tex_cache.size(),
+        (unsigned long long)(tex_cache_bytes >> 20),
+        (unsigned long long)tex_evict, (unsigned long long)tex_inval,
+        (unsigned long long)shader_hit, (unsigned long long)shader_miss,
+        (unsigned long long)memo_hit, (unsigned long long)memo_reval,
+        (unsigned long long)memo_volatile_n,
+        (unsigned long long)memo_verify_ok,
+        (unsigned long long)memo_verify_mismatch,
+        (unsigned long long)inval_skipped,
+        (unsigned long long)bypass_footprint,
+        (unsigned long long)bypass_readfail, (unsigned long long)hash_unreadable_pages, hash_memo.size());
+    std::fprintf(stderr,
+        "R36_CACHE texfp[hit=%llu miss=%llu reval=%llu volatile=%llu "
+        "verify_ok=%llu verify_mismatch=%llu shapes=%zu] "
+        "ssbo[hit=%llu miss=%llu reval=%llu volatile=%llu "
+        "verify_ok=%llu verify_mismatch=%llu shapes=%zu MB=%llu]\n",
+        (unsigned long long)texfp_hit, (unsigned long long)texfp_miss,
+        (unsigned long long)texfp_reval,
+        (unsigned long long)texfp_volatile_n,
+        (unsigned long long)texfp_verify_ok,
+        (unsigned long long)texfp_verify_mismatch, tex_fp.size(),
+        (unsigned long long)ssbo_hit, (unsigned long long)ssbo_miss,
+        (unsigned long long)ssbo_reval,
+        (unsigned long long)ssbo_volatile_n,
+        (unsigned long long)ssbo_verify_ok,
+        (unsigned long long)ssbo_verify_mismatch, ssbo_cache.size(),
+        (unsigned long long)(ssbo_cache_bytes >> 20));
+  }
+  // Rodada31 frente A: alias resolve->textura host. Registro no
+  // prepare do resolve (dest/pitch/height/fmt/endian/swap); fetch
+  // cuja base == dest e geometria casa pula hash+decode e marca
+  // host_alias_key (o sink registra a fonte RT no renderer e pula
+  // readback/writeback). F1_R31A_ALIAS=1 liga; censo sempre conta
+  // fetch em dest de resolve (F1_DIAG_TIMING imprime).
+  static bool alias_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R31A_ALIAS");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct ResolveAlias {
+    uint32_t pitch = 0, height = 0, format = 0;
+    Endian endian = Endian::kNone;
+    bool swap = false;
+  };
+  std::unordered_map<uint32_t, ResolveAlias> resolve_aliases;
+  // Rodada33 frente B: stash decoded linear compartilhado com a
+  // integracao (put_rect no sink_resolve, lookup aqui no prepare).
+  std::shared_ptr<ResolveStash> stash;
+  uint64_t stash_log_n = 0;
+  void stash_maybe_log() {
+    if (!stash || !diag_timing() || ++stash_log_n % 2000 != 0) return;
+    const auto& st = stash->stats();
+    std::fprintf(stderr,
+        "R32B_STASH mode=%d put=%llu hit=%llu miss_no_entry=%llu "
+        "miss_incomplete=%llu miss_mismatch=%llu reasons[dims=%llu fmt=%llu "
+        "endian=%llu tiled=%llu mip=%llu sign=%llu dim=%llu] entries=%zu "
+        "MB=%llu evict=%llu inval=%llu reset=%llu sync=%llu sync_px=%llu "
+        "sync_cause[mismatch=%llu overlap=%llu evict=%llu]\n",
+        stash->mode(), (unsigned long long)st.put,
+        (unsigned long long)st.hit,
+        (unsigned long long)st.miss_no_entry,
+        (unsigned long long)st.miss_incomplete,
+        (unsigned long long)st.miss_mismatch,
+        (unsigned long long)st.mismatch_reason[3],
+        (unsigned long long)st.mismatch_reason[4],
+        (unsigned long long)st.mismatch_reason[5],
+        (unsigned long long)st.mismatch_reason[6],
+        (unsigned long long)st.mismatch_reason[7],
+        (unsigned long long)st.mismatch_reason[8],
+        (unsigned long long)st.mismatch_reason[9], stash->entries(),
+        (unsigned long long)(stash->bytes() >> 20),
+        (unsigned long long)st.evict, (unsigned long long)st.invalidate,
+        (unsigned long long)st.reset, (unsigned long long)st.sync,
+        (unsigned long long)st.sync_px,
+        (unsigned long long)st.sync_cause[0],
+        (unsigned long long)st.sync_cause[1],
+        (unsigned long long)st.sync_cause[2]);
+  }
+  uint64_t alias_fetch_match = 0, alias_fetch_mismatch = 0,
+           alias_used = 0, alias_log_n = 0;
+  void alias_maybe_log() {
+    if (!diag_timing() || ++alias_log_n % 6000 != 0) return;
+    std::fprintf(stderr,
+        "R31A_ALIAS dests=%zu fetch_match=%llu fetch_mismatch=%llu "
+        "used=%llu\n",
+        resolve_aliases.size(),
+        (unsigned long long)alias_fetch_match,
+        (unsigned long long)alias_fetch_mismatch,
+        (unsigned long long)alias_used);
+  }
+  // Rodada19: cache de tradução de shader por hash do ucode + opções
+  // (translate_ms=2,1s/84k draws no censo r19a; VS+PS retraduzidos a
+  // cada draw). Só sucessos; erro continua erro nomeado a cada draw.
+  std::unordered_map<uint64_t, std::shared_ptr<const TranslatedShader>>
+      shader_cache;
+  uint64_t shader_hit = 0, shader_miss = 0;
+  bool translate_cached(ShaderStage stage,
+                        const std::vector<uint32_t>& ucode,
+                        TranslatedShader& out, std::string& error,
+                        const ShaderTranslateOptions& options = {}) {
+    if (!shader_cache_on())
+      return translate_shader(stage, ucode, out, error, options);
+    FastHash hash;
+    hash.add(reinterpret_cast<const uint8_t*>(ucode.data()),
+             ucode.size() * 4);
+    uint64_t key = hash.finish();
+    key = hash_mix64(key, uint64_t(stage) + 1);
+    key = hash_mix64(key, options.screen_space_xy ? 1 : 0);
+    key = hash_mix64(key, options.screen_space_w0 ? 1 : 0);
+    key = hash_mix64(key, options.ps_zero_interpolators);
+    key = hash_mix64(key, options.ps_param_gen ? 1 : 0);
+    key = hash_mix64(key, options.ps_gamma_encode ? 1 : 0);
+    key = hash_mix64(key, options.ps_gamma_inverse ? 1 : 0);
+    key = hash_mix64(key, options.ps_force_magenta ? 1 : 0);
+    key = hash_mix64(key, options.ps_force_white ? 1 : 0);
+    key = hash_mix64(key, uint64_t(options.ps_force_interp + 1));
+    {
+      uint32_t bits;
+      std::memcpy(&bits, &options.ps_color_scale, 4);
+      key = hash_mix64(key, bits);
+    }
+    for (int i = 0; i < 2; ++i) {
+      uint32_t bits;
+      std::memcpy(&bits, &options.xy_scale[i], 4);
+      key = hash_mix64(key, bits);
+      std::memcpy(&bits, &options.xy_offset[i], 4);
+      key = hash_mix64(key, bits);
+    }
+    auto it = shader_cache.find(key);
+    if (it != shader_cache.end()) {
+      ++shader_hit;
+      out = *it->second;
+      return true;
+    }
+    ++shader_miss;
+    if (!translate_shader(stage, ucode, out, error, options)) return false;
+    if (shader_cache.size() >= 256) shader_cache.clear();
+    shader_cache.emplace(
+        key, std::make_shared<const TranslatedShader>(out));
+    return true;
+  }
+
+  uint32_t reg_read(uint32_t index) const {
+    if (overlay_map_on()) {
+      auto it = overlay_map.find(index);
+      if (it != overlay_map.end()) return it->second;
+    } else {
+      for (auto it = overlay.rbegin(); it != overlay.rend(); ++it)
+        if (it->first == index) return it->second;
+    }
+    return read_reg ? read_reg(index) : 0;
+  }
+  void reg_write(uint32_t index, uint32_t value) {
+    overlay.emplace_back(index, value);
+    overlay_map[index] = value;
+    if (index >= reg::kAluConstantBase &&
+        index < reg::kAluConstantBase + 2048) {
+      const uint32_t i = index - reg::kAluConstantBase;
+      alu_mirror[i] = value;
+      alu_mirror_valid[i / 64] |= 1ull << (i % 64);
+    } else if (index >= reg::kBoolConstantBase &&
+               index < reg::kBoolConstantBase + 8) {
+      const uint32_t i = index - reg::kBoolConstantBase;
+      bool_loop_mirror[i] = value;
+      bool_loop_valid |= 1ull << i;
+    } else if (index >= reg::kLoopConstantBase &&
+               index < reg::kLoopConstantBase + 32) {
+      const uint32_t i = 8 + (index - reg::kLoopConstantBase);
+      bool_loop_mirror[i] = value;
+      bool_loop_valid |= 1ull << i;
+    }
+    if (overlay.size() > 65536) {  // compacta mantendo o mais recente
+      std::vector<std::pair<uint32_t, uint32_t>> kept;
+      for (auto it = overlay.rbegin(); it != overlay.rend(); ++it) {
+        bool seen = false;
+        for (const auto& k : kept) if (k.first == it->first) seen = true;
+        if (!seen) kept.push_back(*it);
+      }
+      std::reverse(kept.begin(), kept.end());
+      overlay = std::move(kept);
+    }
+  }
+  ReadRegister reader() {
+    return [this](uint32_t i) { return reg_read(i); };
+  }
+
+  bool load_shader(uint32_t type, std::vector<uint32_t> ucode,
+                  std::string& error, uint32_t address = 0,
+                  const char* source = "?") {
+    // Diagnóstico rodada11: IM_LOAD distinto (dedup por type/addr/size/hash)
+    // com primeiros dwords já bswap — p/ ver se o CF está onde lemos.
+    if (std::getenv("F1_DIAG_SHADER")) {
+      uint64_t h = 1469598103934665603ull;
+      for (uint32_t w : ucode) { h ^= w; h *= 1099511628211ull; }
+      static std::set<uint64_t> seen;
+      const uint64_t key = h ^ (uint64_t(type) << 56) ^ address;
+      if (seen.insert(key).second) {
+        std::fprintf(stderr,
+            "DIAG_SHADER %s type=%u addr=0x%08x size_dwords=%zu hash=%016llx "
+            "sq_program_cntl=0x%08x ms=%lld first:",
+            source, type, address, ucode.size(),
+            (unsigned long long)h, reg_read(reg::kSqProgramCntl),
+            (long long)diag_now_ms());
+        for (size_t i = 0; i < ucode.size() && i < 12; ++i)
+          std::fprintf(stderr, " %08x", ucode[i]);
+        std::fprintf(stderr, "\n");
+        // Scan ±512KB: onde está um CF que traduz? (endereço errado?)
+        if (address && type <= 1 && ucode.size() >= 6 &&
+            std::getenv("F1_DIAG_SHADER_SCAN")) {
+          TranslatedShader trial; std::string terr;
+          const bool self_ok = translate_shader(
+              type == 0 ? ShaderStage::kVertex : ShaderStage::kPixel,
+              ucode, trial, terr);
+          std::fprintf(stderr, "DIAG_SHADER_SCAN addr=0x%08x self_ok=%d %s\n",
+                       address, self_ok ? 1 : 0, terr.c_str());
+          if (!self_ok) {
+            const int32_t kRange = std::getenv("F1_DIAG_SHADER_SCAN_RANGE")
+                ? int32_t(std::strtol(std::getenv("F1_DIAG_SHADER_SCAN_RANGE"), nullptr, 0))
+                : 512 * 1024;
+            const uint32_t base = address - kRange;
+            std::vector<std::byte> buf(size_t(2 * kRange));
+            std::vector<char> valid(size_t(2 * kRange / 4096), 0);
+            for (size_t pg = 0; pg < valid.size(); ++pg) {
+              std::span<std::byte> page(buf.data() + pg * 4096, 4096);
+              valid[pg] = read_guest(base + uint32_t(pg * 4096), page) ? 1 : 0;
+            }
+            int found = 0;
+            for (int32_t delta = -kRange; delta < kRange && found < 8; delta += 4) {
+              const size_t off = size_t(delta + kRange);
+              if (off + ucode.size() * 4 > buf.size()) continue;
+              if (!valid[off / 4096]) continue;
+              std::vector<uint32_t> cand(ucode.size());
+              for (size_t i = 0; i < cand.size(); ++i) {
+                uint32_t v; std::memcpy(&v, buf.data() + off + i * 4, 4);
+                cand[i] = __builtin_bswap32(v);
+              }
+              const uint32_t cf_op = (cand[1] >> 12) & 0xF;
+              if (cf_op < 1 || cf_op > 6) continue;
+              if ((cand[0] & 0xFFF) >= cand.size() / 3) continue;
+              TranslatedShader t2; std::string e2;
+              if (translate_shader(type == 0 ? ShaderStage::kVertex
+                                             : ShaderStage::kPixel,
+                                   cand, t2, e2)) {
+                std::fprintf(stderr,
+                    "DIAG_SHADER_SCAN_FOUND addr=0x%08x delta=%d first: %08x %08x %08x\n",
+                    address, delta, cand[0], cand[1], cand[2]);
+                ++found;
+              }
+            }
+            std::fprintf(stderr, "DIAG_SHADER_SCAN_DONE addr=0x%08x found=%d\n",
+                         address, found);
+          }
+        }
+      }
+    }
+    if (type == 0) { vs_ucode = std::move(ucode); have_vs = true; return true; }
+    if (type == 1) { ps_ucode = std::move(ucode); have_ps = true; return true; }
+    error = "IM_LOAD tipo de shader invalido: " + std::to_string(type);
+    return false;
+  }
+
+  bool prepare(const DrawPacket& packet, PreparedDraw& out,
+               std::string& error) {
+    const int64_t t0 = diag_timing() ? now_ns() : 0;
+    out = PreparedDraw{};
+    out.packet = packet;
+    out.state = decode_draw_state(reader());
+    // Rodada13: snapshot overlay-first do resolve e do MRT. O sink lia
+    // RB_COPY_*/RB_BLENDCONTROL1..3 direto do CP, mas escrita via
+    // SET_CONSTANT tipo 4 (base 0x2000) só existe neste overlay: CP=0,
+    // resolve dest=0 sempre, sem writeback p/ a textura guest.
+    out.resolve = decode_resolve_state(reader());
+    for (uint32_t i = 0; i < 4; ++i) {
+      out.blends[i] = decode_blend_state(reader(), i, out.state.blend);
+      out.color_info_raw[i] = reg_read(reg::kRbColorInfo + i);
+    }
+    out.mrt_state_valid = true;
+    const int64_t t1 = diag_timing() ? now_ns() : 0;
+    if (t0) t_state_ns += uint64_t(t1 - t0);
+    out.sequence = sequence;
+    // Gates de estado (explícitos, sem fingir suporte).
+    if (packet.viz_query & 0x100)
+      { error = "draw condicional a viz query nao suportado"; return false; }
+    if (out.state.surface.msaa_samples_log2 != 0 || out.state.raster.msaa_enable) {
+      // MSAA guest >1x: host RT é 1x nesta fase; geometria renderiza sem
+      // resolve multisample (o sink loga PM4_MSAA_1X_FALLBACK). Manter o
+      // draw é melhor p/ menu do que pular a cena inteira.
+    }
+    if (out.state.surface.edram_mode == 6) {
+      // Resolve EDRAM (RB_MODECONTROL=copy): não é draw de geometria — sem
+      // shader/vfetch/textura p/ preparar. Entrega packet+estado ao sink
+      // (edram_mode==6 é o marcador), que executa a cópia do host RT
+      // conforme o snapshot RB_COPY_* em out.resolve (overlay-first).
+      // Rodada19: writeback do resolve muta a textura guest destino;
+      // invalida entradas do cache sobrepostas ao dest (hash de conteúdo
+      // pegaria a mutação, isto cobre footprint estimado/packed tail).
+      if (out.resolve.dest_address) {
+        const uint64_t pitch = out.resolve.dest_pitch_pixels
+                                   ? out.resolve.dest_pitch_pixels
+                                   : 1280;
+        const uint64_t height =
+            out.resolve.copy_height ? out.resolve.copy_height : 720;
+        tex_cache_invalidate_overlap(
+            out.resolve.dest_address,
+            std::min<uint64_t>(pitch * height * 4, 16ull << 20));
+        // Rodada33 frente B: resolve em dest sobreposto invalida stash
+        // de outro dest (mesmo dest = banda, acumula no put_rect).
+        if (stash)
+          stash->invalidate_overlap(out.resolve.dest_address,
+                                    pitch * height * 4,
+                                    out.resolve.dest_address);
+        if (out.resolve.dest_format == 6 ||
+            out.resolve.dest_format == 14) {
+          ResolveAlias a;
+          a.pitch = uint32_t(pitch);
+          a.height = uint32_t(height);
+          a.format = out.resolve.dest_format;
+          a.endian = out.resolve.dest_endian;
+          a.swap = out.resolve.dest_swap;
+          resolve_aliases[out.resolve.dest_address] = a;
+        }
+      }
+      return true;
+    }
+    if (out.state.vs_export_mode != 0) {
+      error = "VS export mode " + std::to_string(out.state.vs_export_mode) +
+              " (sprite/edge/kill/multipass) nao suportado";
+      return false;
+    }
+    // param_gen (rodada25): r0 do PS = vPos via FragCoord.
+    // color_exp_bias aplicado como escala no PS (ps_color_scale).
+    // Alpha test fixo: estado (func/ref de RB_COLOR_CONTROL/RB_ALPHA_REF)
+    // já vem decodificado em state.raster; o backend Vulkan injeta discard
+    // no PS (apply_alpha_test_spirv). Alpha-to-mask com host RT 1x não tem
+    // máscara p/ modular: aceito e ignorado, sink loga a degradação.
+    if (!have_vs || !have_ps) {
+      error = std::string("draw sem shader carregado (VS=") +
+              (have_vs ? "ok" : "ausente") + " PS=" + (have_ps ? "ok" : "ausente") + ")";
+      return false;
+    }
+    ShaderTranslateOptions vs_options;
+    // Rodada18 frente B: vte=0x43f (w0_fmt=1, xy_fmt=0, enables de
+    // viewport ligados) cobre DOIS casos medidos na VM: UI do loading
+    // (VS sem vertex fetch, posicao gerada de constantes em screen
+    // space — sem converter pixel->clip o logo some) e quad de video
+    // YUV (VS com vertex fetch, a0=(-1,-1)..(1,1) NDC — converter
+    // colapsa o triangulo fullscreen p/ ~2px e o video nunca aparece,
+    // dump pos-draw = logo intacto mesmo sem depth test). Discriminador:
+    // enables ligados + vertex fetch => oPos clip (viewport transform
+    // do hardware); sem fetch => screen space. Sprite vte=0x400
+    // (enables desligados, oPos screen) fica no caminho screen.
+    // A decisao final e apos a 1a traducao (vertex_fetches), abaixo.
+    if ((out.state.vtx_xy_fmt || out.state.vtx_w0_fmt) &&
+        out.state.vport_x_scale != 0.0f &&
+        out.state.vport_y_scale != 0.0f) {
+      vs_options.screen_space_xy = true;
+      vs_options.xy_scale[0] = out.state.vport_x_scale;
+      vs_options.xy_scale[1] = out.state.vport_y_scale;
+      vs_options.xy_offset[0] = out.state.vport_x_offset;
+      vs_options.xy_offset[1] = out.state.vport_y_offset;
+    }
+    vs_options.screen_space_w0 = out.state.vtx_w0_fmt;
+    if (!translate_cached(ShaderStage::kVertex, vs_ucode, out.vertex_shader, error,
+                          vs_options)) {
+      // Rodada 12: na falha do VS, dump das fetch constants (endereços de
+      // textura/vértice do draw) p/ ver se referenciam a mesma região do
+      // IM_LOAD (overlap superfície/shader).
+      if (std::getenv("F1_DIAG_SHADER")) {
+        static std::set<uint64_t> seen_fetch;
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < 32 * 6; ++i) {
+          h ^= reg_read(reg::kFetchConstantBase + i);
+          h *= 1099511628211ull;
+        }
+        if (seen_fetch.insert(h).second) {
+          std::fprintf(stderr, "DIAG_FETCH_ON_VS_FAIL ms=%lld prim=%u "
+                               "num_indices=%u source=%u fetch:",
+                       (long long)diag_now_ms(), packet.prim_type,
+                       packet.num_indices, packet.source_select);
+          for (uint32_t g = 0; g < 32; ++g) {
+            const uint32_t d0 = reg_read(reg::kFetchConstantBase + g * 6);
+            if (!d0) continue;
+            std::fprintf(stderr, " [%u]=%08x %08x %08x %08x %08x %08x", g, d0,
+                         reg_read(reg::kFetchConstantBase + g * 6 + 1),
+                         reg_read(reg::kFetchConstantBase + g * 6 + 2),
+                         reg_read(reg::kFetchConstantBase + g * 6 + 3),
+                         reg_read(reg::kFetchConstantBase + g * 6 + 4),
+                         reg_read(reg::kFetchConstantBase + g * 6 + 5));
+          }
+          std::fprintf(stderr, "\n");
+        }
+      }
+      error = "VS: " + error; return false;
+    }
+    ShaderTranslateOptions ps_base_options;
+    ps_base_options.ps_param_gen = out.state.param_gen;
+    // Rodada28: F1_R28_FORCE_FROM=<sequence> limita magenta/white ao
+    // menu (sequence>=250), sem perturbar loading/video.
+    // Rodada40: env cacheado (getenv por draw no caminho quente).
+    static const uint64_t force_from = [] {
+      const char* e = std::getenv("F1_R28_FORCE_FROM");
+      return e ? std::strtoull(e, nullptr, 10) : 0;
+    }();
+    static const bool force_magenta_env =
+        std::getenv("F1_R25_FORCE_MAGENTA") != nullptr;
+    static const bool force_white_env =
+        std::getenv("F1_R25_FORCE_WHITE") != nullptr;
+    static const int force_interp_env = [] {
+      const char* e = std::getenv("F1_R28_FORCE_INTERP");
+      return e ? std::atoi(e) : -1;
+    }();
+    ps_base_options.ps_force_magenta = force_magenta_env &&
+        sequence >= force_from;
+    ps_base_options.ps_force_white = force_white_env &&
+        sequence >= force_from;
+    if (force_interp_env >= 0 && sequence >= force_from)
+      ps_base_options.ps_force_interp = force_interp_env;
+    // Rodada35 gamma: fmt1 = 8_8_8_8_GAMMA EDRAM (encode na escrita).
+    // F1_R35_GAMMA=1 par encode+decode sign3; =2 so encode
+    // (discriminador); default off ate A/B de frame provar.
+    {
+      static const int gamma_mode = [] {
+        const char* e = std::getenv("F1_R35_GAMMA");
+        return e ? std::atoi(e) : 0;
+      }();
+      ps_base_options.ps_gamma_encode =
+          gamma_mode > 0 && gamma_mode != 4 &&
+          out.state.surface.color_format == 1;
+      ps_base_options.ps_gamma_inverse =
+          gamma_mode == 3 || gamma_mode == 5;
+    }
+    ps_base_options.ps_color_scale =
+        out.state.surface.color_exp_bias >= 0
+            ? float(1 << std::min(out.state.surface.color_exp_bias, 20))
+            : 1.0f / float(1 << std::min(-out.state.surface.color_exp_bias, 20));
+    if (!translate_cached(ShaderStage::kPixel, ps_ucode, out.pixel_shader,
+                          error, ps_base_options))
+      { error = "PS: " + error; return false; }
+    // Rodada29: F1_R29_POS_MODE A/B da semantica PA_CL_VTE_CNTL.
+    // Spec R5xx: VTX_XY_FMT=0 => xy ainda NAO dividido por W0 (setup
+    // divide); VTX_W0_FMT=1 => W0 incoming NAO e 1/W0 (setup
+    // reciproca). Logo vte=0x43f (enables 0x3f, xy/z_fmt=0,
+    // w0_fmt=1) = oPos clip puro (x,y,z,w), gl_Position=oPos.
+    // Legado convertia screen->clip + invertia w salvo PS tex>=2,
+    // colapsando cena/UI com fetch p/ ~1/640 da tela (nz cena=0,
+    // UI ~15px, interp forcado 0 por nao rasterizar).
+    // mode1: clip puro se VS tem vfetch/ssbo; mode2: sem screen_xy
+    // mas mantem inversao w0; mode3: clip puro p/ todo 0x43f.
+    static const int r29_pos_mode = [] {
+      const char* e = std::getenv("F1_R29_POS_MODE");
+      return e ? std::atoi(e) : 1;  // default rodada29; 0=legado
+    }();
+    static const bool no_clip_retranslate =
+        std::getenv("F1_NO_CLIP_RETRANSLATE") != nullptr;
+    const bool r29_fetch = !out.vertex_shader.vertex_fetches.empty() ||
+                           !out.vertex_shader.ssbo_fetches.empty();
+    if (vs_options.screen_space_xy && !out.state.vtx_xy_fmt &&
+        out.state.vtx_w0_fmt && (out.state.vte_cntl & 0x3f) == 0x3f &&
+        !no_clip_retranslate &&
+        ((r29_pos_mode == 1 && r29_fetch) ||
+         (r29_pos_mode == 2 && r29_fetch) || r29_pos_mode == 3 ||
+         (r29_pos_mode == 0 &&
+          !out.vertex_shader.vertex_fetches.empty() &&
+          out.pixel_shader.texture_fetches.size() >= 2))) {
+      // oPos clip/NDC (video YUV multi-plano, PS tex>=2): retraduz
+      // sem conversao screen->clip, mantendo w0 (oPos.w=1/w). Sem o
+      // gate tex>=2, draws de UI com vertex fetch quebravam e o
+      // loading latchava preto (VM r18b; F1_NO_CLIP_RETRANSLATE
+      // restaurava logo 14690 em 76/88 latches).
+      vs_options.screen_space_xy = false;
+      if (r29_pos_mode == 1 || r29_pos_mode == 3)
+        vs_options.screen_space_w0 = false;
+      if (!translate_cached(ShaderStage::kVertex, vs_ucode,
+                            out.vertex_shader, error, vs_options)) {
+        error = "VS: " + error;
+        return false;
+      }
+    }
+    const int64_t t2 = diag_timing() ? now_ns() : 0;
+    if (t0) t_translate_ns += uint64_t(t2 - t1);
+    // MRT (oC1..3): aceito aqui; o sink grava via record_draw_mrt com
+    // blend/write-mask por target lidos dos registradores. Sink de target
+    // único rejeita com erro nomeado no record_draw.
+    if (out.state.raster.alpha_test && out.state.raster.alpha_func != 7 &&
+        !(out.pixel_shader.color_export_mask & 1u)) {
+      error = "alpha test sem export oC0 no PS (alpha indefinido)";
+      return false;
+    }
+    const uint32_t missing_interp =
+        out.pixel_shader.interpolator_mask & ~out.vertex_shader.interpolator_mask;
+    if (missing_interp) {
+      // Rodada25: nao pular o draw. ps_mask superaproxima (branching/
+      // relativo marca r0..15; medido ps=0xffff vs=0x7f interp_cntl
+      // low=0x7f) e interpolador sem produtor le 0 no hardware.
+      // Retraduz o PS sem declarar esses inputs (temp nasce 0).
+      // F1_NO_INTERP_ZERO=1 volta a rejeitar (A/B mesmo binario).
+      static const bool interp_zero_on = [] {
+        const char* e = std::getenv("F1_NO_INTERP_ZERO");
+        return !e || std::strcmp(e, "0") == 0;
+      }();
+      if (!interp_zero_on) {
+        error = "PS le interpolador nao exportado pelo VS (mask=0x" +
+                std::to_string(missing_interp) + ")";
+        return false;
+      }
+      ShaderTranslateOptions ps_options;
+      ps_options.ps_zero_interpolators = missing_interp;
+      ps_options.ps_param_gen = out.state.param_gen;
+      ps_options.ps_color_scale = ps_base_options.ps_color_scale;
+      ps_options.ps_gamma_encode = ps_base_options.ps_gamma_encode;
+      ps_options.ps_gamma_inverse = ps_base_options.ps_gamma_inverse;
+      ps_options.ps_force_magenta = ps_base_options.ps_force_magenta;
+      ps_options.ps_force_white = ps_base_options.ps_force_white;
+      ps_options.ps_force_interp = ps_base_options.ps_force_interp;
+      if (!translate_cached(ShaderStage::kPixel, ps_ucode,
+                            out.pixel_shader, error, ps_options)) {
+        error = "PS: " + error;
+        return false;
+      }
+    }
+    // Índices / contagem de vértices
+    uint32_t max_index = 0;
+    if (packet.source_select == 0) {
+      if (!decode_index_buffer(read_guest, packet, out.indices, error))
+        return false;
+      const uint32_t reset = out.state.raster.multi_prim_ib_enable
+                                 ? out.state.multi_prim_reset_index
+                                 : UINT32_MAX;
+      for (uint32_t idx : out.indices) {
+        if (idx == reset) continue;
+        max_index = std::max(max_index, idx + out.state.indx_offset);
+      }
+      out.vertex_count = out.indices.empty() ? 0 : max_index + 1;
+    } else {  // auto-index
+      out.vertex_count = packet.num_indices + out.state.indx_offset;
+    }
+    if (packet.num_indices == 0) { error = "draw com num_indices=0"; return false; }
+    if (out.vertex_count > (1u << 22)) {
+      error = "draw com vertex_count implausivel (>4M)";
+      return false;
+    }
+    const int64_t t_idx = diag_timing() ? now_ns() : 0;
+    if (t0) t_index_ns += uint64_t(t_idx - t2);
+    // Atributos
+    out.vertex_data.resize(out.vertex_shader.vertex_fetches.size());
+    for (const auto& use : out.vertex_shader.vertex_fetches) {
+      const auto constant =
+          decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
+      if (!decode_vertex_attribute(read_guest, constant, use.fetch,
+                                   out.vertex_count,
+                                   out.vertex_data[use.location], error))
+        return false;
+    }
+    const int64_t t_attr = diag_timing() ? now_ns() : 0;
+    if (t0) t_attr_ns += uint64_t(t_attr - t_idx);
+    // vfetch calculado (rodada16): buffer cru p/ SSBO, paralelo aos
+    // ssbo_fetches. O indice e calculado no shader (instancing), entao
+    // nao ha decode CPU por vertice; range e clampado no shader contra
+    // o tamanho do SSBO (OpArrayLength).
+    out.ssbo_data.resize(out.vertex_shader.ssbo_fetches.size());
+    out.ssbo_sources.resize(out.vertex_shader.ssbo_fetches.size());
+    out.ssbo_keys.assign(out.vertex_shader.ssbo_fetches.size(), 0);
+    // F1_SSBO_DEDUP=0 volta a copiar por slot (A/B mesmo binario).
+    static const bool ssbo_dedup = [] {
+      const char* e = std::getenv("F1_SSBO_DEDUP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    // Rodada23 frente B: SSBO lazy — nao le nem copia no prepare; o
+    // record le o guest direto p/ o scratch e aplica endian
+    // in-place. Censo profile120: vf93 ~90k dwords/draw, vertex_ms
+    // 40us/draw + record 53us/draw com 2 copias de 360KB. Validacao
+    // de tamanho/validade identica a read_vertex_buffer_dwords;
+    // falha de leitura vira erro de record (draw pulado, mesmo
+    // destino). A/B VM r23b 60s: lazy foi liquido NEGATIVO
+    // (vertex -24us/draw, record +60us/draw; total +34us/draw) —
+    // default DESLIGADO, F1_SSBO_LAZY=1 opt-in p/ retestar no
+    // device (memoria host-visible do Mali pode diferir do
+    // lavapipe; nao provado).
+    static const bool ssbo_lazy = [] {
+      const char* e = std::getenv("F1_SSBO_LAZY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    // Rodada38: dedup por draw com vetor pequeno (ssbo_fetches <= ~8);
+    // unordered_map por draw pagava hash+alloc de buckets em todo
+    // prepare, mesmo com 0/1 fetch.
+    struct SsboSeen {
+      uint64_t key;
+      std::shared_ptr<const std::vector<uint32_t>> data;
+      uint64_t content_key;
+    };
+    SsboSeen ssbo_seen_buf[16];
+    size_t ssbo_seen_n = 0;
+    auto ssbo_seen_put = [&](uint64_t key,
+                             std::shared_ptr<const std::vector<uint32_t>> data,
+                             uint64_t content_key) {
+      for (size_t s = 0; s < ssbo_seen_n; ++s)
+        if (ssbo_seen_buf[s].key == key) {
+          ssbo_seen_buf[s].data = std::move(data);
+          ssbo_seen_buf[s].content_key = content_key;
+          return;
+        }
+      if (ssbo_seen_n < 16)
+        ssbo_seen_buf[ssbo_seen_n++] = {key, std::move(data), content_key};
+    };
+    for (size_t i = 0; i < out.vertex_shader.ssbo_fetches.size(); ++i) {
+      const auto& use = out.vertex_shader.ssbo_fetches[i];
+      const auto constant =
+          decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
+      const uint64_t ssbo_key =
+          (uint64_t(constant.address_bytes) << 32) |
+          (uint64_t(constant.size_words) << 2) |
+          uint64_t(uint32_t(constant.endian) & 3);
+      if (ssbo_dedup) {
+        bool seen_hit = false;
+        for (size_t s = 0; s < ssbo_seen_n; ++s)
+          if (ssbo_seen_buf[s].key == ssbo_key) {
+            out.ssbo_data[i] = ssbo_seen_buf[s].data;
+            out.ssbo_keys[i] = ssbo_seen_buf[s].content_key;
+            if (!out.ssbo_data[i])
+              out.ssbo_sources[i] = {constant.address_bytes,
+                                     constant.size_words,
+                                     constant.endian, true};
+            seen_hit = true;
+            break;
+          }
+        if (seen_hit) continue;
+      }
+      static const bool diag_ssbo = std::getenv("F1_DIAG_SSBO") != nullptr;
+      if (diag_ssbo) {
+        static std::unordered_map<uint64_t, uint64_t> seen;
+        const uint64_t key = (uint64_t(constant.address_bytes) << 32) |
+                             constant.size_words;
+        if (++seen[key] <= 2)
+          std::fprintf(stderr,
+              "DIAG_SSBO addr=0x%08x size_dw=%u endian=%u vf=%u fmt=%u "
+              "stride=%u offset=%d vcount=%u indices=%zu\n",
+              constant.address_bytes, constant.size_words,
+              uint32_t(constant.endian), use.fetch.vf_index,
+              use.fetch.format, use.fetch.stride_dwords,
+              use.fetch.offset_dwords, out.vertex_count,
+              out.indices.size());
+      }
+      if (ssbo_lazy) {
+        if (!constant.valid) {
+          error = "vfetch SSBO: fetch constant invalida (type!=vertex)";
+          return false;
+        }
+        if (constant.size_words == 0 || constant.size_words > (1u << 22)) {
+          error = "vfetch SSBO: size_words implausivel (" +
+                  std::to_string(constant.size_words) + ")";
+          return false;
+        }
+        out.ssbo_sources[i] = {constant.address_bytes,
+                               constant.size_words, constant.endian, true};
+        continue;
+      }
+      // Rodada36: cache SSBO por forma+fingerprint (sem endereco).
+      uint64_t ssbo_shape = 0, ssbo_fp = 0;
+      bool ssbo_fp_ok = false;
+      bool ssbo_admit_now = false;  // rodada40: 2a ocorrencia do fp
+      if (r36_ssbo() && constant.valid && constant.size_words &&
+          constant.size_words <= (1u << 22)) {
+        ssbo_shape = hash_mix64(0x243f6a8885a308d3ull,
+                                constant.size_words);
+        ssbo_shape = hash_mix64(
+            ssbo_shape, uint64_t(uint32_t(constant.endian) & 3));
+        const std::vector<GuestRegion> region = {
+            {constant.address_bytes & kPhysicalMask,
+             uint64_t(constant.size_words) * 4}};
+        ssbo_fp_ok = fingerprint_regions(region, ssbo_fp);
+        if (ssbo_fp_ok) {
+          auto cit = ssbo_cache.find(ssbo_shape);
+          if (cit != ssbo_cache.end()) {
+            for (auto& entry : cit->second) {
+              if (entry.fingerprint != ssbo_fp || entry.is_volatile)
+                continue;
+              if (!entry.data) {  // placeholder rodada40: admitir agora
+                ssbo_admit_now = true;
+                break;
+              }
+              const bool reval =
+                  r36_verify() || (entry.hits + 1) % 64 == 0;
+              bool serve = true;
+              if (reval) {
+                std::vector<uint32_t> fresh;
+                std::string fresh_error;
+                if (!read_vertex_buffer_dwords(read_guest, constant,
+                                               fresh, fresh_error))
+                  return false;
+                const bool same =
+                    fresh.size() == entry.data->size() &&
+                    std::memcmp(fresh.data(), entry.data->data(),
+                                fresh.size() * 4) == 0;
+                if (r36_verify()) {
+                  if (same) ++ssbo_verify_ok;
+                  else ++ssbo_verify_mismatch;
+                } else {
+                  ++ssbo_reval;
+                }
+                if (!same) {
+                  entry.is_volatile = true;
+                  ++ssbo_volatile_n;
+                  serve = false;
+                }
+              }
+              if (!serve) break;
+              ++entry.hits;
+              ++ssbo_hit;
+              out.ssbo_data[i] = entry.data;
+              out.ssbo_keys[i] = entry.content_key;
+              if (ssbo_dedup)
+                ssbo_seen_put(ssbo_key, entry.data, entry.content_key);
+              break;
+            }
+          }
+          if (out.ssbo_data[i]) continue;
+          ++ssbo_miss;
+        }
+      }
+      // Rodada40: miss de SSBO grande (>64KB) nao copia no prepare;
+      // record le guest->scratch 1 copia (lazy) e so a 2a ocorrencia
+      // do mesmo fingerprint admite no cache (placeholder sem dados).
+      // A/B VM nodump90: seq444->451, steady1,50/1,57->1,60,
+      // record_ms 13,0->7,4, upload_ms 6,0->2,8, ssbo_ms 1,11->0,50
+      // (submit_wait sobe: llvmpipe vira o teto na VM; no device o
+      // corte e CPU do worker). F1_R40_SSBO_MISS_LAZY=0 = legado.
+      static const bool ssbo_miss_lazy = [] {
+        const char* e = std::getenv("F1_R40_SSBO_MISS_LAZY");
+        return !e || std::strcmp(e, "0") != 0;
+      }();
+      if (ssbo_miss_lazy && !ssbo_admit_now && constant.valid &&
+          constant.size_words > 16384) {
+        if (ssbo_fp_ok) {
+          if (ssbo_cache.size() >= 256) {
+            ssbo_cache.clear();
+            ssbo_cache_bytes = 0;
+          }
+          auto& entries = ssbo_cache[ssbo_shape];
+          bool known = false;
+          for (auto& entry : entries)
+            if (entry.fingerprint == ssbo_fp && !entry.is_volatile)
+              known = true;
+          if (!known && entries.size() < 16) {
+            SsboCacheEntry entry;
+            entry.fingerprint = ssbo_fp;
+            entry.content_key = hash_mix64(
+                hash_mix64(ssbo_shape, ssbo_fp), ++ssbo_key_counter);
+            if (!entry.content_key) entry.content_key = 1;
+            entries.push_back(std::move(entry));
+          }
+        }
+        out.ssbo_sources[i] = {constant.address_bytes,
+                               constant.size_words, constant.endian, true};
+        if (ssbo_dedup) ssbo_seen_put(ssbo_key, nullptr, 0);
+        continue;
+      }
+      auto ssbo_buf = std::make_shared<std::vector<uint32_t>>();
+      if (!read_vertex_buffer_dwords(read_guest, constant, *ssbo_buf, error))
+        return false;
+      out.ssbo_data[i] = ssbo_buf;
+      if (ssbo_fp_ok) {
+        // Geracao na chave: fingerprint igual com conteudo diferente
+        // (volatil detectado na revalidacao) nao pode reusar o
+        // VkBuffer persistente da entrada anterior.
+        const uint64_t content_key = hash_mix64(
+            hash_mix64(ssbo_shape, ssbo_fp), ++ssbo_key_counter);
+        out.ssbo_keys[i] = content_key ? content_key : 1;
+        if (ssbo_cache.size() >= 256) {
+          ssbo_cache.clear();
+          ssbo_cache_bytes = 0;
+        }
+        auto& entries = ssbo_cache[ssbo_shape];
+        bool known = false;
+        for (auto& entry : entries) {
+          if (entry.fingerprint == ssbo_fp && !entry.is_volatile) {
+            if (!entry.data)  // placeholder rodada40 admitido
+              ssbo_cache_bytes += uint64_t(constant.size_words) * 4;
+            entry.data = ssbo_buf;
+            out.ssbo_keys[i] = entry.content_key;
+            known = true;
+          }
+        }
+        if (!known && ssbo_cache_bytes < (64ull << 20)) {
+          if (entries.size() >= 8) entries.erase(entries.begin());
+          SsboCacheEntry entry;
+          entry.fingerprint = ssbo_fp;
+          entry.content_key = out.ssbo_keys[i];
+          entry.data = ssbo_buf;
+          entries.push_back(std::move(entry));
+          ssbo_cache_bytes += uint64_t(constant.size_words) * 4;
+        }
+      }
+      if (ssbo_dedup)
+        ssbo_seen_put(ssbo_key, ssbo_buf, out.ssbo_keys[i]);
+    }
+    census_vcount += out.vertex_count;
+    census_attrs += out.vertex_shader.vertex_fetches.size();
+    census_indices += out.indices.size();
+    for (size_t i = 0; i < out.ssbo_data.size(); ++i)
+      census_ssbo_dw += out.ssbo_data[i]
+                            ? out.ssbo_data[i]->size()
+                            : out.ssbo_sources[i].size_dwords;
+    const int64_t t3 = diag_timing() ? now_ns() : 0;
+    if (t0) {
+      t_vertex_ns += uint64_t(t3 - t2);
+      t_ssbo_ns += uint64_t(t3 - t_attr);
+    }
+    // Diag rodada12 (F1_DIAG_CONST=1): vec4 não-zero nos 512 slots ALU
+    // (0x4000..0x47FF) p/ mapear bancos VS/PS.
+    static const bool diag_const = std::getenv("F1_DIAG_CONST") != nullptr;
+    if (diag_const) {
+      static uint64_t const_diag_n = 0;
+      if (++const_diag_n <= 3 || const_diag_n % 100 == 0) {
+        std::fprintf(stderr, "DIAG_CONST draw=%llu prim=%u nonzero:",
+                     (unsigned long long)const_diag_n, packet.prim_type);
+        for (uint32_t i = 0; i < 512; ++i) {
+          float f[4];
+          bool nz = false;
+          for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t v = reg_read(reg::kAluConstantBase + i * 4 + c);
+            std::memcpy(&f[c], &v, 4);
+            nz = nz || v != 0;
+          }
+          if (nz)
+            std::fprintf(stderr, " c%u=(%g,%g,%g,%g)", i, f[0], f[1], f[2], f[3]);
+        }
+        std::fprintf(stderr, "\n");
+      }
+    }
+    // Constantes ALU snapshot
+    if (const_mirror_on()) {
+      std::memcpy(out.alu_constants, alu_mirror, sizeof(alu_mirror));
+      for (uint32_t w = 0; w < 2048 / 64; ++w) {
+        uint64_t missing = ~alu_mirror_valid[w];
+        while (missing) {
+          const uint32_t i = w * 64 + uint32_t(__builtin_ctzll(missing));
+          missing &= missing - 1;
+          const uint32_t v = read_reg ? read_reg(reg::kAluConstantBase + i) : 0;
+          std::memcpy(&out.alu_constants[i / 4][i % 4], &v, 4);
+        }
+      }
+    } else {
+      for (uint32_t i = 0; i < 512; ++i)
+        for (uint32_t c = 0; c < 4; ++c) {
+          const uint32_t v = reg_read(reg::kAluConstantBase + i * 4 + c);
+          std::memcpy(&out.alu_constants[i][c], &v, 4);
+        }
+    }
+    // Bool/loop constants snapshot (v194 wiring): 8 dwords de bool
+    // (256 bits) + 32 dwords de loop, na ordem do membro bool_loop[40]
+    // do UBO. Lidos sempre (barato); o upload Vulkan só anexa os 160 B
+    // quando algum shader do draw usa b#/i#.
+    if (const_mirror_on()) {
+      std::memcpy(out.bool_loop_constants.data(), bool_loop_mirror,
+                  sizeof(bool_loop_mirror));
+      uint64_t missing = ~bool_loop_valid & ((1ull << 40) - 1);
+      while (missing) {
+        const uint32_t i = uint32_t(__builtin_ctzll(missing));
+        missing &= missing - 1;
+        out.bool_loop_constants[i] = reg_read(
+            i < 8 ? reg::kBoolConstantBase + i
+                  : reg::kLoopConstantBase + (i - 8));
+      }
+    } else {
+      for (uint32_t i = 0; i < 8; ++i)
+        out.bool_loop_constants[i] = reg_read(reg::kBoolConstantBase + i);
+      for (uint32_t i = 0; i < 32; ++i)
+        out.bool_loop_constants[8 + i] = reg_read(reg::kLoopConstantBase + i);
+    }
+    const int64_t t_const_end = diag_timing() ? now_ns() : 0;
+    if (t0) t_const_ns += uint64_t(t_const_end - t3);
+    // Texturas (união VS+PS por tf_index). Rodada38: array fixo
+    // (tf_index < 32 no Xenos) sem alloc por draw.
+    uint32_t tf_indices_buf[32];
+    size_t tf_indices_n = 0;
+    auto tf_add = [&](uint32_t tf) {
+      for (size_t s = 0; s < tf_indices_n; ++s)
+        if (tf_indices_buf[s] == tf) return;
+      if (tf_indices_n < 32) tf_indices_buf[tf_indices_n++] = tf;
+    };
+    for (const auto& u : out.vertex_shader.texture_fetches)
+      tf_add(u.tf_index);
+    for (const auto& u : out.pixel_shader.texture_fetches)
+      tf_add(u.tf_index);
+    for (size_t tf_i = 0; tf_i < tf_indices_n; ++tf_i) {
+      const uint32_t tf = tf_indices_buf[tf_i];
+      PreparedTexture tex;
+      tex.constant = decode_texture_fetch_constant(reader(), tf);
+      tex.binding = 1 + tf;
+      // Rodada31 frente A: fetch do destino de resolve. Geometria
+      // estrita (dims == pitch/height do resolve, fmt 6/14/50,
+      // endian igual ao do writeback) p/ o alias ser byte-equivalente
+      // ao decode; fora disso conta mismatch e segue o caminho legado
+      // (com alias ligado a memoria guest estaria stale: mismatch
+      // alto no censo = nao ligar default).
+      if (auto ait = resolve_aliases.find(tex.constant.base_address);
+          ait != resolve_aliases.end() && tex.constant.valid) {
+        const ResolveAlias& a = ait->second;
+        const bool match =
+            tex.constant.width == a.pitch &&
+            tex.constant.height == a.height &&
+            (tex.constant.format == 6 || tex.constant.format == 14 ||
+             tex.constant.format == 50) &&
+            tex.constant.endian == a.endian &&
+            tex.constant.dimension == 1 && !tex.constant.stacked;
+        if (match) ++alias_fetch_match; else ++alias_fetch_mismatch;
+        alias_maybe_log();
+        if (match && alias_on()) {
+          ++alias_used;
+          tex.host_alias_key = tex.constant.base_address;
+          tex.host_alias_decoded_bgra = !a.swap;
+          out.textures.push_back(std::move(tex));
+          continue;
+        }
+      }
+      // Rodada33 frente B: hit no stash pula hash+decode (o buffer ja
+      // esta em ordem decodificada; renderer reusa imagem persistente
+      // por dest e re-upload so na mudanca de geracao). Mismatch com
+      // entrada existente: modo 2 sincroniza o guest antes do decode
+      // legado; sem entrada, base dentro de outra entrada idem.
+      if (stash && stash->mode() != 0 && tex.constant.valid) {
+        ResolveStash::Hit hit;
+        int reason = 1;
+        if (stash->lookup(tex.constant, hit, reason)) {
+          tex.decoded = hit.decoded;
+          tex.stash_key = tex.constant.base_address;
+          tex.stash_generation = hit.generation;
+          out.textures.push_back(std::move(tex));
+          stash_maybe_log();
+          continue;
+        }
+        if (reason >= 2) {
+          // Diag: primeiros mismatches com a fetch completa (discrimina
+          // ex. dim=cube amostrando dest de resolve -> sync por geracao).
+          static uint64_t mismatch_logged = 0;
+          if (mismatch_logged < 20 && std::getenv("F1_DIAG_TIMING")) {
+            ++mismatch_logged;
+            const auto& c = tex.constant;
+            std::fprintf(stderr,
+                "R32B_STASH_MISMATCH reason=%d base=0x%x mip=0x%x fmt=%u "
+                "%ux%u tiled=%d pitch=%u endian=%u dim=%u stack=%d/%u "
+                "packed=%d mipmax=%u sign=%u%u%u%u exp=%d\n",
+                reason, c.base_address, c.mip_address, c.format, c.width,
+                c.height, c.tiled ? 1 : 0, c.pitch_pixels,
+                uint32_t(c.endian), c.dimension, c.stacked ? 1 : 0,
+                c.depth_or_stack, c.packed_mips ? 1 : 0, c.mip_max,
+                c.sign[0], c.sign[1], c.sign[2], c.sign[3], c.exp_adjust);
+          }
+          (void)stash->sync_dest(tex.constant.base_address);
+        }
+        else {
+          // Footprint exato da fetch (base+mips): o aprox w*h*4 gerava
+          // sync falso de frame inteiro (fetch 0x1c008000+1MB vs dest
+          // 0x1c028000, 52 syncs/47Mpx na VM r33b) sem overlap real.
+          std::vector<GuestRegion> regions;
+          if (texture_footprint(tex.constant, regions)) {
+            for (const auto& r : regions)
+              stash->sync_overlapping(r.address, r.size);
+          } else {
+            stash->sync_overlapping(
+                tex.constant.base_address,
+                uint64_t(tex.constant.width) * tex.constant.height * 4);
+          }
+        }
+        stash_maybe_log();
+      }
+      // Rodada19: cache decodificado. Chave = 6 dwords crus da fetch
+      // constant + hash do footprint guest (base+mips). Hit entrega
+      // shared_ptr sem decode nem cópia; o VkImage cache do
+      // vulkan_backend usa a mesma content_key. Footprint ilegível ou
+      // F1_TEX_CACHE=0 => caminho legado abaixo, idêntico ao anterior.
+      uint64_t content_key = 0;
+      std::vector<GuestRegion> regions;
+      if (tex_cache_on() && texture_footprint(tex.constant, regions)) {
+        uint32_t fetch_dw[6];
+        for (uint32_t i = 0; i < 6; ++i)
+          fetch_dw[i] = reg_read(reg::kFetchConstantBase + tf * 6 + i);
+        // Rodada35: chave estreita. Os 6 dwords crus incluem clamp/
+        // swizzle/filtros/mip_min e bits nao usados que variam por
+        // draw sem mudar o conteudo decodificado: memo quase nunca
+        // acertava (hash 16,9GB/30k calls r34) e o VkImage cache
+        // bypassava+upload todo draw (31k bypass). Decoded depende
+        // so dos campos abaixo; swizzle/clamp/filtro/LOD sao da
+        // view/sampler e entram na chave de variante do VK cache.
+        // F1_R35_TEXKEY=0 = chave legada (6 dwords).
+        static const bool narrow_key = [] {
+          const char* e = std::getenv("F1_R35_TEXKEY");
+          return !e || std::strcmp(e, "0") != 0;
+        }();
+        const auto& tc = tex.constant;
+        const uint32_t narrow_dw[8] = {
+            tc.base_address, tc.mip_address,
+            tc.format | (uint32_t(tc.endian) << 8) |
+                (tc.tiled ? 1u << 16 : 0) | (tc.stacked ? 1u << 17 : 0) |
+                (tc.packed_mips ? 1u << 18 : 0) |
+                (tc.num_format_int ? 1u << 19 : 0) |
+                (uint32_t(tc.mip_max) << 20) |
+                (uint32_t(tc.dimension) << 24),
+            tc.width, tc.height, tc.pitch_pixels, tc.depth_or_stack,
+            tc.sign[0] | (tc.sign[1] << 2) | (tc.sign[2] << 4) |
+                (tc.sign[3] << 6) |
+                (uint32_t(tc.exp_adjust & 0x3f) << 8)};
+        auto key_from_hash = [&](uint64_t content_hash) {
+          uint64_t k = content_hash;
+          if (narrow_key) {
+            // Rodada36: com texfp a chave nao inclui base/mip (endereco
+            // rotativo, mesmo conteudo = mesma entrada decodificada).
+            const int first = r36_texfp() ? 2 : 0;
+            for (int i = first; i < 8; ++i)
+              k = hash_mix64(k, narrow_dw[i]);
+          } else {
+            for (uint32_t i = 0; i < 6; ++i) k = hash_mix64(k, fetch_dw[i]);
+          }
+          return k == 0 ? uint64_t(1) : k;
+        };
+        uint64_t fetch_key = 0x243f6a8885a308d3ull;
+        if (narrow_key) {
+          for (uint32_t v : narrow_dw) fetch_key = hash_mix64(fetch_key, v);
+          for (const auto& r : regions) {
+            fetch_key = hash_mix64(fetch_key, r.address);
+            fetch_key = hash_mix64(fetch_key, r.size);
+          }
+        } else {
+          for (uint32_t i = 0; i < 6; ++i)
+            fetch_key = hash_mix64(fetch_key, fetch_dw[i]);
+        }
+        // Rodada34: memo adaptativo. Hit estavel pula hash_regions
+        // (read_guest+memcpy+hash do footprint inteiro por draw).
+        bool memo_served = false;
+        if (r34b_hash_memo()) {
+          auto mit = hash_memo.find(fetch_key);
+          if (mit != hash_memo.end() && !mit->second.is_volatile &&
+              mit->second.hits_since_validate < r34b_reval_hits() &&
+              draws_prepared - mit->second.last_validate_draw <= 4096) {
+            ++memo_hit;
+            ++mit->second.hits_since_validate;
+            content_key = mit->second.content_key;
+            regions = mit->second.regions;
+            memo_served = true;
+            if (r34b_verify()) {
+              uint64_t fresh_hash = 0;
+              if (hash_regions(regions, fresh_hash)) {
+                const uint64_t fresh_key = key_from_hash(fresh_hash);
+                if (fresh_key == content_key) {
+                  ++memo_verify_ok;
+                } else {
+                  ++memo_verify_mismatch;
+                  std::fprintf(stderr,
+                      "R34B_VERIFY_MISMATCH tf=%u base=0x%x fmt=%u %ux%u "
+                      "memo_key=%llx fresh_key=%llx\n",
+                      tf, tex.constant.base_address, tex.constant.format,
+                      tex.constant.width, tex.constant.height,
+                      (unsigned long long)content_key,
+                      (unsigned long long)fresh_key);
+                  content_key = fresh_key;
+                  mit->second.content_key = fresh_key;
+                  mit->second.is_volatile = true;
+                  ++memo_volatile_n;
+                }
+              }
+            }
+          }
+        }
+        bool hash_ok = memo_served;
+        // Rodada36: fingerprint por forma (sem endereco) antes do hash
+        // completo. So com chave estreita (forma = campos de decode).
+        uint64_t shape_key = 0, fingerprint = 0;
+        bool fp_computed = false;
+        if (!memo_served && narrow_key && r36_texfp()) {
+          shape_key = 0x243f6a8885a308d3ull;
+          for (int i = 2; i < 8; ++i)
+            shape_key = hash_mix64(shape_key, narrow_dw[i]);
+          for (const auto& r : regions)
+            shape_key = hash_mix64(shape_key, r.size);
+          const int64_t th0 = diag_timing() ? now_ns() : 0;
+          fp_computed = fingerprint_regions(regions, fingerprint);
+          if (th0) t_hash_ns += uint64_t(now_ns() - th0);
+          if (fp_computed) {
+            auto fit = tex_fp.find(shape_key);
+            if (fit != tex_fp.end()) {
+              for (auto& entry : fit->second) {
+                if (entry.fingerprint != fingerprint ||
+                    entry.is_volatile)
+                  continue;
+                const bool reval =
+                    r36_verify() || (entry.hits + 1) % 64 == 0;
+                if (reval) {
+                  uint64_t fresh_hash = 0;
+                  if (!hash_regions(regions, fresh_hash, true))
+                    break;
+                  if (r36_verify()) {
+                    if (fresh_hash == entry.content_hash)
+                      ++texfp_verify_ok;
+                    else
+                      ++texfp_verify_mismatch;
+                  } else {
+                    ++texfp_reval;
+                  }
+                  if (fresh_hash != entry.content_hash) {
+                    // Amostra igual, conteudo diferente: forma nao e
+                    // confiavel p/ fingerprint, hash sempre.
+                    entry.is_volatile = true;
+                    ++texfp_volatile_n;
+                    break;
+                  }
+                }
+                ++entry.hits;
+                ++texfp_hit;
+                content_key = entry.content_key;
+                hash_ok = true;
+                memo_served = true;  // pula o hash completo abaixo
+                break;
+              }
+            }
+            if (!hash_ok) ++texfp_miss;
+          }
+        }
+        if (!memo_served) {
+          uint64_t content_hash = 0;
+          const int64_t th0 = diag_timing() ? now_ns() : 0;
+          hash_ok = hash_regions(regions, content_hash, r36_texfp());
+          if (th0) {
+            t_hash_ns += uint64_t(now_ns() - th0);
+            ++hash_calls;
+            for (const auto& r : regions) hash_bytes += r.size;
+          }
+          if (hash_ok) {
+            content_key = key_from_hash(content_hash);
+            if (fp_computed && shape_key) {
+              if (tex_fp.size() >= 512) tex_fp.clear();
+              auto& entries = tex_fp[shape_key];
+              bool known = false;
+              for (auto& entry : entries) {
+                if (entry.fingerprint == fingerprint) {
+                  entry.content_key = content_key;
+                  entry.content_hash = content_hash;
+                  known = true;
+                }
+              }
+              if (!known) {
+                if (entries.size() >= 8) entries.erase(entries.begin());
+                TexFpEntry entry;
+                entry.fingerprint = fingerprint;
+                entry.content_key = content_key;
+                entry.content_hash = content_hash;
+                entries.push_back(entry);
+              }
+            }
+            if (r34b_hash_memo()) {
+              if (hash_memo.size() >= 512) hash_memo.clear();
+              auto mit = hash_memo.find(fetch_key);
+              if (mit == hash_memo.end()) {
+                HashMemo memo;
+                memo.content_key = content_key;
+                memo.regions = regions;
+                memo.last_validate_draw = draws_prepared;
+                hash_memo.emplace(fetch_key, std::move(memo));
+              } else {
+                ++memo_reval;
+                if (mit->second.content_key != content_key &&
+                    !mit->second.is_volatile) {
+                  // Conteudo mutou entre revalidacoes (video/dinamica):
+                  // hash sempre daqui em diante p/ esta fetch.
+                  mit->second.is_volatile = true;
+                  ++memo_volatile_n;
+                }
+                mit->second.content_key = content_key;
+                mit->second.regions = regions;
+                mit->second.last_validate_draw = draws_prepared;
+                mit->second.hits_since_validate = 0;
+              }
+            }
+          } else {
+            ++bypass_readfail;
+          }
+        }
+        if (hash_ok) {
+          auto it = tex_cache.find(content_key);
+          if (it != tex_cache.end()) {
+            ++tex_hit;
+            it->second.last_used = ++tex_cache_clock;
+            tex.content_key = content_key;
+            tex.decoded = it->second.decoded;
+            out.textures.push_back(std::move(tex));
+            tex_cache_maybe_log();
+            continue;
+          }
+          ++tex_miss;
+        } else {
+          ++tex_bypass;
+        }
+      } else if (tex_cache_on()) {
+        ++tex_bypass;
+        ++bypass_footprint;
+        static uint64_t bypass_logged = 0;
+        if (bypass_logged < 20 && diag_timing()) {
+          ++bypass_logged;
+          const auto& c = tex.constant;
+          std::fprintf(stderr,
+              "R34B_BYPASS_FOOTPRINT tf=%u valid=%d base=0x%x mip=0x%x "
+              "fmt=%u %ux%u tiled=%d pitch=%u dim=%u stack=%d/%u "
+              "packed=%d mipmax=%u\n",
+              tf, c.valid ? 1 : 0, c.base_address, c.mip_address, c.format,
+              c.width, c.height, c.tiled ? 1 : 0, c.pitch_pixels,
+              c.dimension, c.stacked ? 1 : 0, c.depth_or_stack,
+              c.packed_mips ? 1 : 0, c.mip_max);
+        }
+      }
+      // v194 wiring: cadeia de mips completa (não só o base). rgba fica
+      // com o nível 0 p/ compat; mip_levels leva todos os níveis presentes
+      // p/ o upload Vulkan multi-nível. Sem nível 0 (base ausente, só
+      // mips), rgba = primeiro nível presente e o Vulkan sintetiza os
+      // níveis que faltam por upscale nearest (amostragem definida).
+      DecodedTextureRgba8 decoded;
+      const int64_t td0 = diag_timing() ? now_ns() : 0;
+      const bool decode_ok =
+          decode_texture_mips_rgba8(read_guest, tex.constant, decoded, error);
+      if (td0) t_decode_ns += uint64_t(now_ns() - td0);
+      if (!decode_ok)
+        return false;
+      if (decoded.levels.empty()) {
+        error = "tfetch: nenhum nivel de textura decodificado";
+        return false;
+      }
+      if (content_key != 0) {
+        auto shared =
+            std::make_shared<const DecodedTextureRgba8>(std::move(decoded));
+        uint64_t bytes = 0;
+        for (const auto& level : shared->levels) bytes += level.rgba.size();
+        if (bytes <= tex_cache_max_bytes()) {
+          tex_cache_evict_for(bytes);
+          TexCacheEntry entry;
+          entry.decoded = shared;
+          entry.regions = regions;
+          entry.bytes = bytes;
+          entry.last_used = ++tex_cache_clock;
+          tex_cache.emplace(content_key, std::move(entry));
+          tex_cache_bytes += bytes;
+        }
+        tex.content_key = content_key;
+        tex.decoded = std::move(shared);
+      } else {
+        tex.rgba = decoded.levels.front().rgba;
+        tex.mip_levels = std::move(decoded.levels);
+      }
+      out.textures.push_back(std::move(tex));
+      tex_cache_maybe_log();
+    }
+    if (t0) {
+      const int64_t t4 = now_ns();
+      t_texture_ns += uint64_t(t4 - t3);
+      t_prepare_ns += uint64_t(t4 - t0);
+    }
+    return true;
+  }
+};
+
+DrawBackend::DrawBackend(ReadRegister read_reg, ReadGuestBytes read_guest,
+                         DrawSink sink)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->read_reg = std::move(read_reg);
+  impl_->read_guest = std::move(read_guest);
+  impl_->sink = std::move(sink);
+}
+DrawBackend::~DrawBackend() = default;
+void DrawBackend::set_sink(DrawSink sink) { impl_->sink = std::move(sink); }
+void DrawBackend::set_resolve_stash(std::shared_ptr<ResolveStash> stash) {
+  impl_->stash = std::move(stash);
+}
+void DrawBackend::invalidate_overlay() { impl_->overlay_clear(); }
+uint64_t DrawBackend::draws_prepared() const noexcept { return impl_->draws_prepared; }
+uint64_t DrawBackend::draws_rejected() const noexcept { return impl_->draws_rejected; }
+bool DrawBackend::has_vertex_shader() const noexcept { return impl_->have_vs; }
+bool DrawBackend::has_pixel_shader() const noexcept { return impl_->have_ps; }
+
+bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
+                               std::span<const uint32_t> payload, bool& handled,
+                               std::string& error) {
+  handled = true;
+  auto& im = *impl_;
+  // Rodada 12: dump de pacotes type3 (contexto do IM_LOAD no IB).
+  if (std::getenv("F1_DIAG_PM4")) {
+    static uint64_t pm4_seq = 0;
+    const uint64_t s = pm4_seq++;
+    const uint64_t cap = std::getenv("F1_DIAG_PM4_CAP")
+        ? std::strtoull(std::getenv("F1_DIAG_PM4_CAP"), nullptr, 0) : 4000;
+    if (s < cap) {
+      std::fprintf(stderr, "DIAG_PM4 seq=%llu opcode=0x%02x pred=%d "
+                           "payload_dwords=%zu ms=%lld payload:",
+                   (unsigned long long)s, opcode, predicate ? 1 : 0,
+                   payload.size(), (long long)diag_now_ms());
+      for (size_t i = 0; i < payload.size() && i < 10; ++i)
+        std::fprintf(stderr, " %08x", payload[i]);
+      if (payload.size() > 10) std::fprintf(stderr, " ...");
+      std::fprintf(stderr, "\n");
+    }
+  }
+  static const bool no_bin_pred = std::getenv("F1_NO_BIN_PRED") != nullptr;
+  if (predicate &&
+      (!im.predication_result ||
+       (!no_bin_pred && (im.bin_select & im.bin_mask) == 0))) {
+    // Pacote predicado fora da banda atual: CP pula sem executar.
+    return true;
+  }
+  switch (opcode) {
+    case 0x60: case 0x61: case 0x62: case 0x63: {
+      // SET_BIN_MASK_LO/HI, SET_BIN_SELECT_LO/HI (rodada26).
+      if (payload.size() != 1) { error = "SET_BIN_*_LO/HI curto"; return false; }
+      const uint32_t v = payload[0];
+      if (opcode == 0x60) im.bin_mask = (im.bin_mask & 0xFFFFFFFF00000000ull) | v;
+      else if (opcode == 0x61) im.bin_mask = (im.bin_mask & 0xFFFFFFFFull) | (uint64_t(v) << 32);
+      else if (opcode == 0x62) im.bin_select = (im.bin_select & 0xFFFFFFFF00000000ull) | v;
+      else im.bin_select = (im.bin_select & 0xFFFFFFFFull) | (uint64_t(v) << 32);
+      return true;
+    }
+    case 0x50: case 0x51: {  // SET_BIN_MASK / SET_BIN_SELECT (hi, lo)
+      if (payload.size() != 2) { error = "SET_BIN_MASK/SELECT curto"; return false; }
+      const uint64_t v = (uint64_t(payload[0]) << 32) | payload[1];
+      if (opcode == 0x50) im.bin_mask = v; else im.bin_select = v;
+      return true;
+    }
+    case 0x20: {  // SET_PREDICATION: addr, op
+      if (payload.size() < 2) { error = "SET_PREDICATION curto"; return false; }
+      const uint32_t address = payload[0] & kPhysicalMask;
+      const uint32_t op = payload[1];
+      if (!address) {
+        im.predication_result = true;
+      } else {
+        uint32_t value = 0;
+        std::byte raw[4]{};
+        if (im.read_guest(address, raw)) {
+          std::memcpy(&value, raw, 4);
+          value = __builtin_bswap32(value);  // guest BE
+        }
+        // op bit0: inverte (predica em zero); demais bits = fonte
+        // (vizquery/memoria) nao distinguida nesta fase.
+        im.predication_result = (op & 1u) ? (value == 0) : (value != 0);
+      }
+      return true;
+    }
+    case 0x2D: {  // SET_CONSTANT
+      if (payload.empty()) { error = "SET_CONSTANT vazio"; return false; }
+      const uint32_t offset_type = payload[0];
+      uint32_t base;
+      if (!constant_base((offset_type >> 16) & 0xFF, base)) {
+        error = "SET_CONSTANT tipo desconhecido";
+        return false;
+      }
+      uint32_t index = base + (offset_type & 0x7FF);
+      // Diag rodada13: quem escreve RB_COPY_*/RB_MODECONTROL e por qual
+      // pacote (type4 overlay vs type0 CP), p/ explicar dest=0.
+      if (std::getenv("F1_DIAG_RESOLVE") &&
+          ((index < 0x2010 && index + payload.size() > 0x2000) ||
+           (index < 0x231C && index + payload.size() > 0x2318) ||
+           (index <= 0x2208 && index + payload.size() > 0x2208))) {
+        static uint64_t diag_n = 0;
+        if (++diag_n <= 40 || diag_n % 600 == 0) {
+          std::fprintf(stderr,
+                       "DIAG_SET_CONSTANT type=%u index=0x%04x payload:",
+                       (offset_type >> 16) & 0xFF, index);
+          for (size_t i = 1; i < payload.size() && i < 17; ++i)
+            std::fprintf(stderr, " %08x", payload[i]);
+          std::fprintf(stderr, " n=%llu\n", (unsigned long long)diag_n);
+        }
+      }
+      for (size_t i = 1; i < payload.size(); ++i) im.reg_write(index++, payload[i]);
+      return true;
+    }
+    case 0x55:   // SET_CONSTANT2: index absoluto 16-bit
+    case 0x56: { // SET_SHADER_CONSTANTS: idem
+      if (payload.empty()) { error = "SET_CONSTANT2 vazio"; return false; }
+      uint32_t index = payload[0] & 0xFFFF;
+      if (std::getenv("F1_DIAG_RESOLVE") &&
+          ((index < 0x2010 && index + payload.size() > 0x2000) ||
+           (index < 0x231C && index + payload.size() > 0x2318) ||
+           (index <= 0x2208 && index + payload.size() > 0x2208))) {
+        static uint64_t diag_n = 0;
+        if (++diag_n <= 40 || diag_n % 600 == 0) {
+          std::fprintf(stderr,
+                       "DIAG_SET_CONSTANT2 opcode=0x%02x index=0x%04x payload:",
+                       opcode, index);
+          for (size_t i = 1; i < payload.size() && i < 17; ++i)
+            std::fprintf(stderr, " %08x", payload[i]);
+          std::fprintf(stderr, " n=%llu\n", (unsigned long long)diag_n);
+        }
+      }
+      for (size_t i = 1; i < payload.size(); ++i) im.reg_write(index++, payload[i]);
+      return true;
+    }
+    case 0x2F: {  // LOAD_ALU_CONSTANT: addr, offset_type, size_dwords
+      if (payload.size() < 3) { error = "LOAD_ALU_CONSTANT curto"; return false; }
+      const uint32_t address = payload[0] & 0x3FFFFFFF & kPhysicalMask;
+      const uint32_t offset_type = payload[1];
+      const uint32_t size_dwords = payload[2] & 0xFFF;
+      uint32_t base;
+      if (!constant_base((offset_type >> 16) & 0xFF, base)) {
+        error = "LOAD_ALU_CONSTANT tipo desconhecido";
+        return false;
+      }
+      std::vector<std::byte> raw(size_t(size_dwords) * 4);
+      if (size_dwords && !im.read_guest(address, raw)) {
+        error = "LOAD_ALU_CONSTANT leitura guest fora de range";
+        return false;
+      }
+      // Rodada 12 controle: LOAD_ALU_CONSTANT vizinho ao IM_LOAD — prova
+      // leitura sã na mesma região/heap (dedup addr/size/hash).
+      if (std::getenv("F1_DIAG_SHADER")) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < size_dwords; ++i) {
+          uint32_t v; std::memcpy(&v, raw.data() + size_t(i) * 4, 4);
+          h ^= __builtin_bswap32(v); h *= 1099511628211ull;
+        }
+        static std::set<uint64_t> seen_alu;
+        if (seen_alu.insert(h ^ (uint64_t(address) << 1) ^ size_dwords).second) {
+          std::fprintf(stderr,
+              "DIAG_LOAD_ALU_CONSTANT addr=0x%08x size_dwords=%u "
+              "offset_type=0x%08x hash=%016llx ms=%lld first:",
+              address, size_dwords, offset_type, (unsigned long long)h,
+              (long long)diag_now_ms());
+          for (uint32_t i = 0; i < size_dwords && i < 8; ++i) {
+            uint32_t v; std::memcpy(&v, raw.data() + size_t(i) * 4, 4);
+            v = __builtin_bswap32(v);
+            float f; std::memcpy(&f, &v, 4);
+            std::fprintf(stderr, " %08x(%g)", v, double(f));
+          }
+          std::fprintf(stderr, "\n");
+        }
+      }
+      uint32_t index = base + (offset_type & 0x7FF);
+      for (uint32_t i = 0; i < size_dwords; ++i) {
+        uint32_t v;
+        std::memcpy(&v, raw.data() + size_t(i) * 4, 4);
+        im.reg_write(index++, __builtin_bswap32(v));  // guest BE
+      }
+      return true;
+    }
+    case 0x27: {  // IM_LOAD: addr|type, start<<16|size_dwords
+      if (payload.size() < 2) { error = "IM_LOAD curto"; return false; }
+      const uint32_t type = payload[0] & 3;
+      const uint32_t address = payload[0] & ~3u & kPhysicalMask;
+      const uint32_t start = payload[1] >> 16;
+      const uint32_t size_dwords = payload[1] & 0xFFFF;
+      if (start != 0) { error = "IM_LOAD start!=0 nao suportado"; return false; }
+      std::vector<std::byte> raw(size_t(size_dwords) * 4);
+      if (size_dwords && !im.read_guest(address, raw)) {
+        error = "IM_LOAD leitura guest fora de range";
+        return false;
+      }
+      std::vector<uint32_t> ucode(size_dwords);
+      for (uint32_t i = 0; i < size_dwords; ++i) {
+        uint32_t v;
+        std::memcpy(&v, raw.data() + size_t(i) * 4, 4);
+        ucode[i] = __builtin_bswap32(v);
+      }
+      return im.load_shader(type, std::move(ucode), error, address, "IM_LOAD");
+    }
+    case 0x2B: {  // IM_LOAD_IMMEDIATE: type, start<<16|size, ucode...
+      if (payload.size() < 2) { error = "IM_LOAD_IMMEDIATE curto"; return false; }
+      const uint32_t type = payload[0] & 3;
+      const uint32_t start = payload[1] >> 16;
+      const uint32_t size_dwords = payload[1] & 0xFFFF;
+      if (start != 0) { error = "IM_LOAD_IMMEDIATE start!=0 nao suportado"; return false; }
+      if (payload.size() - 2 < size_dwords) {
+        error = "IM_LOAD_IMMEDIATE payload menor que size_dwords";
+        return false;
+      }
+      std::vector<uint32_t> ucode(payload.begin() + 2,
+                                  payload.begin() + 2 + size_dwords);
+      return im.load_shader(type, std::move(ucode), error, 0, "IM_LOAD_IMMEDIATE");
+    }
+    case 0x22: case 0x36: {  // DRAW_INDX / DRAW_INDX_2
+      DrawPacket packet;
+      if (!parse_draw_packet(opcode, payload, packet, error)) {
+        ++im.draws_rejected;
+        return false;
+      }
+      // Registra VGT_DMA_*/DRAW_INITIATOR no overlay (como hardware).
+      PreparedDraw prepared;
+      if (!im.prepare(packet, prepared, error)) {
+        ++im.draws_rejected;
+        return false;
+      }
+      ++im.sequence;
+      ++im.draws_prepared;
+      if (Impl::diag_timing() && im.draws_prepared % 600 == 0)
+        std::fprintf(stderr,
+            "DIAG_TIMING_PREPARE draws=%llu overlay=%zu state_ms=%llu "
+            "translate_ms=%llu vertex_ms=%llu texture_ms=%llu "
+            "prepare_ms=%llu const_ms=%llu hash_ms=%llu hash_MB=%llu "
+            "hash_calls=%llu decode_ms=%llu vcount=%llu attrs=%llu "
+            "ssbo_dw=%llu indices=%llu index_ms=%llu attr_ms=%llu ssbo_ms=%llu\n",
+            (unsigned long long)im.draws_prepared, im.overlay.size(),
+            (unsigned long long)(im.t_state_ns / 1000000),
+            (unsigned long long)(im.t_translate_ns / 1000000),
+            (unsigned long long)(im.t_vertex_ns / 1000000),
+            (unsigned long long)(im.t_texture_ns / 1000000),
+            (unsigned long long)(im.t_prepare_ns / 1000000),
+            (unsigned long long)(im.t_const_ns / 1000000),
+            (unsigned long long)(im.t_hash_ns / 1000000),
+            (unsigned long long)(im.hash_bytes >> 20),
+            (unsigned long long)im.hash_calls,
+            (unsigned long long)(im.t_decode_ns / 1000000),
+            (unsigned long long)im.census_vcount,
+            (unsigned long long)im.census_attrs,
+            (unsigned long long)im.census_ssbo_dw,
+            (unsigned long long)im.census_indices,
+            (unsigned long long)(im.t_index_ns / 1000000),
+            (unsigned long long)(im.t_attr_ns / 1000000),
+            (unsigned long long)(im.t_ssbo_ns / 1000000));
+      if (im.sink) return im.sink(prepared, error);
+      return true;
+    }
+    case 0x34: case 0x35:
+      error = "DRAW_INDX_BIN nao suportado (predicated tiling)";
+      ++im.draws_rejected;
+      return false;
+    case 0x3B:  // INVALIDATE_STATE: overlay pode ficar stale
+      if (std::getenv("F1_DIAG_RESOLVE")) {
+        static uint64_t diag_n = 0;
+        if (++diag_n <= 20 || diag_n % 600 == 0)
+          std::fprintf(stderr,
+                       "DIAG_INVALIDATE_STATE payload=0x%08x overlay=%zu "
+                       "rb_copy_dest_overlay=0x%08x n=%llu\n",
+                       payload.empty() ? 0u : payload[0], im.overlay.size(),
+                       im.reg_read(reg::kRbCopyDestBase),
+                       (unsigned long long)diag_n);
+      }
+      im.overlay_clear();
+      im.hash_memo.clear();  // rodada34: fronteira conservadora do memo
+      handled = false;  // CP também trata (no-op lá)
+      return true;
+    default:
+      handled = false;
+      return true;
+  }
+}
+
+}  // namespace xenos_draw

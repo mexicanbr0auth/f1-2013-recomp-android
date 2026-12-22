@@ -23,8 +23,10 @@ credentials*
 id_rsa*
 id_ed25519*
 
-# --- Saída de build ---
-build/
+# --- Saída de build (build/build.py é fonte versionada) ---
+build/*
+!build/build.py
+generated/
 out/
 obj/
 *.o

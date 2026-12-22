@@ -37,17 +37,37 @@ instalada no aparelho** (aparelho segue na v225), portanto drain-event e
 renderpass-merge ainda sem prova em GPU real (TBDR). Suítes offline da
 rodada 39: todas PASS (fixture lavapipe ≠ frame do jogo).
 
-## O que este commit inicial contém
+## O que este repositório contém
 
-Somente o pacote de documentação auditado: este README, `BUILD.md`,
-`CONTRIBUTING.md`, `ISSUES.md`, `INCLUDE-EXCLUDE.md`,
-`SCRUB-AUDIT.md`, `CHECKLIST-PUBLICACAO.md`, `LICENSES/` e `.gitignore`.
+Código-fonte do port (seção B), publicado em 2026-12-22:
 
-O código-fonte **ainda não** foi incluído: a árvore atual depende de
-código PPC recompilado gerado a partir do binário do título (~283 MB de
-TUs geradas + overrides), cuja publicação é decisão separada do mantenedor
-(ver `INCLUDE-EXCLUDE.md`). Publicar docs primeiro evita vazar qualquer
-arquivo do jogo ou dado pessoal por acidente.
+- `integration/` — app Android Java nativo (SAF, HUD, controles touch),
+  host Vulkan, runner HLE (kernel/XAM/XAudio/XInput, VFS, PM4, present).
+- `renderer-draw/` — tradutor de microcode Xenos → SPIR-V 1.3 e backend
+  Vulkan 1.1 próprios, com testes.
+- `xenos-vulkan/` — base PM4/guest ring/memória e primitivas Vulkan.
+- `xexgen/` — gera a imagem mapeada a partir do XEX **do usuário**
+  (AES + LZX; fixtures de teste são sintéticas e regeneradas por script,
+  nenhum arquivo do título).
+- `guest-path/`, `tests-crash/`, `validation/` — HLE pura, testes e
+  harness offline (fixture sintética não é frame do jogo).
+- `tools/` — geradores e checkers de dispatchers de jump table
+  (scripts; as TUs geradas que eles produzem não estão aqui, ver abaixo).
+- `build/build.py` — build sanitizado: toolchain por variáveis de
+  ambiente (`ANDROID_NDK_HOME`, `ANDROID_HOME`, `JAVA_HOME`), chave de
+  debug gerada localmente, nenhuma chave/senha no repo.
+
+## O que NÃO está aqui (seção C)
+
+As ~403 TUs PPC recompiladas geradas a partir do binário do título
+(~283 MB) e os overrides gerados a partir delas **não foram publicados**
+— é código derivado do executável do título e a publicação é decisão
+separada do mantenedor, ainda pendente. Sem elas o APK completo não
+builda a partir deste repo; quem tiver a própria cópia do jogo pode
+regenerar as TUs com o recompilador da família XenonRecomp e apontar
+`F1_GENERATED_DIR` para a saída (ver `BUILD.md`). O pacote
+`dev-prebuilt` em Releases traz objetos pré-compilados para testar sem
+compilar tudo, também sem nenhum arquivo do jogo.
 
 ## Arquitetura (resumo)
 

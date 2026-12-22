@@ -1,0 +1,2 @@
+4b83d56eb9629281ece72b826314d60d73a9fd7d5c72c6ed90fcd316313944ac  out/triangle.ppm
+a4f7e32d98472edf42aaa12b7f15c2ad929b1d4fa8da553041bf9ca849eef6be  out/triangle.rgba

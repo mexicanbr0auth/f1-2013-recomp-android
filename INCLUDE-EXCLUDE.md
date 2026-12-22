@@ -1,7 +1,8 @@
 # Include / Exclude — auditoria da árvore de desenvolvimento
 
-Tamanhos medidos em 2026-12-22 na árvore local. **Commit inicial inclui
-só a seção A.** O resto é mapa para inclusão futura, com motivo.
+Tamanhos medidos em 2026-12-22 na árvore local. **Publicado: seções A+B**
+(docs + código do port, 2026-12-22). Seção C segue fora até decisão do
+mantenedor; seção D é exclusão permanente.
 
 ## A. Incluído no commit inicial (pacote limpo)
 
@@ -12,16 +13,16 @@ só a seção A.** O resto é mapa para inclusão futura, com motivo.
 | `LICENSES/` | crédito/texto de terceiros já usados ou consultados |
 | `.gitignore` | trava contra jogo/chave/build entrarem por acidente |
 
-## B. Código próprio candidato a incluir depois (scrub feito, não incluído agora)
+## B. Código próprio publicado (scrub feito)
 
 | Caminho | Tamanho | Observação |
 |---|---:|---|
-| `integration/` (app Java, host, runner HLE, PM4, present) | 4,5 MB | excluir `build-host/` (binários de teste); headers Vulkan vendorizados 1,1 MB (Apache-2.0, ver LICENSES) — decidir manter ou pegar do NDK |
-| `renderer-draw/` (tradutor Xenos→SPIR-V + backend) | 632 KB | limpo; 1 caminho local em comentário de teste p/ sanitizar |
+| `integration/` (app Java, host, runner HLE, PM4, present) | 4,5 MB | `build-host/` (binários de teste) excluído; headers Vulkan vendorizados (Apache-2.0, ver LICENSES) mantidos |
+| `renderer-draw/` (tradutor Xenos→SPIR-V + backend) | 632 KB | caminho local em comentário sanitizado |
 | `xexgen/` (gera imagem mapeada do XEX do usuário) | 788 KB | fixtures binárias sintéticas (492 KB) **não** entram; regenerar por script |
-| `guest-path/`, `tests-crash/`, `validation/` (fontes) | ~2,3 MB | excluir `validation/build/` e `validation/out/` |
-| `build/build.py` | 16 KB | contém geração de chave de debug local + senha padrão de debug — reescrever p/ env/arquivo local antes de publicar |
-| fontes `extracted/.../graphics/xenos-vulkan` usadas no host | 224 KB | renomear p/ árvore própria; resto de `extracted/` fora |
+| `guest-path/`, `tests-crash/`, `validation/` (fontes) | ~2,3 MB | `validation/build/` e `validation/out/` excluídos |
+| `build/build.py` | 16 KB | sanitizado: toolchain por env, senha da chave de debug por env/arquivo local gerado |
+| `xenos-vulkan/` (base PM4/guest/Vulkan do host) | 224 KB | árvore própria; resto da árvore de backup fora |
 
 ## C. Derivado do binário do título — decisão separada do mantenedor
 
@@ -31,8 +32,9 @@ só a seção A.** O resto é mapa para inclusão futura, com motivo.
 | Overrides de jump table/vetor (`round7/8/10/15/16/20/22`, `dispatchers/fixes`) | ~150 MB | cópias modificadas das TUs geradas; mesma decisão |
 | Patches/overrides antigos em `extracted/` usados pelo build | ~2 MB | idem; diffs pequenos poderiam ir como patch se o mantenedor decidir |
 
-Sem a seção C o APK não builda; com ela o repo passa de ~400 MB. É a
-decisão central pendente — não foi tomada neste pacote.
+Sem a seção C o APK completo não builda a partir do repo (quem tem a
+própria cópia regenera as TUs e usa `F1_GENERATED_DIR`); com ela o repo
+passa de ~400 MB. É a decisão central pendente do mantenedor.
 
 ## D. Excluído sempre
 
@@ -50,7 +52,7 @@ decisão central pendente — não foi tomada neste pacote.
 
 ## Histórico
 
-Repositório novo, sem histórico importado: commit inicial contém só a
-seção A. Nenhum commit anterior (local ou de backup) foi aproveitado,
-portanto não há histórico p/ reescrever nem dado pessoal em commit
-antigo deste repo.
+Repositório novo, sem histórico importado: commit inicial só com a
+seção A; seção B entrou em commit próprio auditado. Nenhum commit
+anterior (local ou de backup) foi aproveitado, portanto não há
+histórico p/ reescrever nem dado pessoal em commit antigo deste repo.

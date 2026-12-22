@@ -1,0 +1,2815 @@
+// Backend Vulkan 1.1: pipeline cache simples, descritores por draw,
+// uploads host-visible (correção primeiro; subalocação/staging persistente
+// é etapa de perf com frame real). Sem MSAA/bindless/interlock.
+#include "xenos_draw/vulkan_backend.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <map>
+#include <unordered_map>
+
+namespace xenos_draw {
+namespace {
+
+bool vk_ok(VkResult r, const char* what, std::string& error) {
+  if (r == VK_SUCCESS) return true;
+  error = std::string(what) + " falhou: VkResult=" + std::to_string(int(r));
+  return false;
+}
+
+VkBlendFactor blend_factor(uint32_t f, bool& ok) {
+  ok = true;
+  switch (f) {
+    case 0: return VK_BLEND_FACTOR_ZERO;
+    case 1: return VK_BLEND_FACTOR_ONE;
+    case 4: return VK_BLEND_FACTOR_SRC_COLOR;
+    case 5: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case 6: return VK_BLEND_FACTOR_SRC_ALPHA;
+    case 7: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case 8: return VK_BLEND_FACTOR_DST_COLOR;
+    case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    case 10: return VK_BLEND_FACTOR_DST_ALPHA;
+    case 11: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    case 12: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+    case 13: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 14: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    case 15: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    case 16: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    default: ok = false; return VK_BLEND_FACTOR_ONE;
+  }
+}
+VkBlendOp blend_op(uint32_t op, bool& ok) {
+  ok = true;
+  switch (op) {
+    case 0: return VK_BLEND_OP_ADD;
+    case 1: return VK_BLEND_OP_SUBTRACT;
+    case 2: return VK_BLEND_OP_MIN;
+    case 3: return VK_BLEND_OP_MAX;
+    case 4: return VK_BLEND_OP_REVERSE_SUBTRACT;
+    default: ok = false; return VK_BLEND_OP_ADD;
+  }
+}
+VkCompareOp compare_op(uint32_t f) {
+  // CompareFunction Xenos já está na ordem Vulkan (never..always).
+  return static_cast<VkCompareOp>(std::min(f, 7u));
+}
+VkStencilOp stencil_op(uint32_t op) {
+  switch (op) {
+    case 0: return VK_STENCIL_OP_KEEP;
+    case 1: return VK_STENCIL_OP_ZERO;
+    case 2: return VK_STENCIL_OP_REPLACE;
+    case 3: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+    case 4: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+    case 5: return VK_STENCIL_OP_INVERT;
+    case 6: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+    default: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+  }
+}
+VkSamplerAddressMode clamp_mode(uint32_t c) {
+  switch (c) {
+    case 0: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    case 1: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    case 2: case 4: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    case 3: case 5: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+  }
+}
+
+}  // namespace
+
+bool expand_primitives(const DrawPacket& packet, const DrawState& state,
+                       const std::vector<uint32_t>& indices,
+                       std::vector<uint32_t>& out,
+                       VkPrimitiveTopology& topology, bool& restart,
+                       std::string& error) {
+  out.clear();
+  restart = false;
+  // Rodada38: sem copia intermediaria src (era indices copiado 2x +
+  // 2 allocs por draw; census indices ~55M/90s VM). Auto-index gera
+  // direto em out; quad list le da fonte (gerada se auto-index).
+  const bool auto_index = packet.source_select == 2;
+  std::vector<uint32_t> auto_src;
+  const std::vector<uint32_t>* src_ptr = &indices;
+  if (auto_index && packet.prim_type == 13) {
+    auto_src.resize(packet.num_indices);
+    for (uint32_t i = 0; i < packet.num_indices; ++i) auto_src[i] = i;
+    src_ptr = &auto_src;
+  }
+  const std::vector<uint32_t>& src = *src_ptr;
+  auto fill_out = [&]() {
+    if (auto_index) {
+      out.resize(packet.num_indices);
+      for (uint32_t i = 0; i < packet.num_indices; ++i) out[i] = i;
+    } else {
+      out = indices;
+    }
+  };
+  const uint32_t reset = state.raster.multi_prim_ib_enable
+                             ? state.multi_prim_reset_index
+                             : UINT32_MAX;
+  auto is_reset = [&](uint32_t v) { return v == reset; };
+  switch (packet.prim_type) {
+    case 1: topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
+    case 2: topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
+    case 3: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; restart = true; break;
+    case 4: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
+    case 5: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; restart = true; break;
+    case 6: case 7:
+      topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; restart = true; break;
+    case 12: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; restart = true; break;
+    case 8:  // rectangle list: 4o canto não existe no buffer de índices;
+             // quem gera o vértice é expand_rectangle_list (record_draw).
+      error = "rectangle list requer expand_rectangle_list (geracao de 4o vertice)";
+      return false;
+    case 13: {  // quad list -> triângulos
+      topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      for (size_t i = 0; i + 3 < src.size(); i += 4) {
+        if (is_reset(src[i])) continue;
+        out.insert(out.end(), {src[i], src[i + 1], src[i + 2],
+                               src[i], src[i + 2], src[i + 3]});
+      }
+      return true;
+    }
+    case 14: {  // quad strip -> triângulos
+      topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+      restart = true;
+      fill_out();
+      break;
+    }
+    case 15:  // polygon -> fan
+      topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+      restart = true;
+      fill_out();
+      break;
+    default:
+      error = "prim_type " + std::to_string(packet.prim_type) +
+              " nao suportado (tessellation/2D copy/...)";
+      return false;
+  }
+  if (out.empty()) fill_out();
+  if (restart && reset != UINT32_MAX)
+    for (uint32_t& v : out)
+      if (v == reset) v = 0xFFFFFFFFu;
+  return true;
+}
+
+bool expand_rectangle_list(
+    const PreparedDraw& draw,
+    std::vector<std::vector<std::array<float, 4>>>& out_vertex_data,
+    std::vector<uint32_t>& out_indices, std::string& error) {
+  out_vertex_data = draw.vertex_data;
+  out_indices.clear();
+  std::vector<uint32_t> src = draw.indices;
+  if (draw.packet.source_select == 2) {  // auto-index
+    src.resize(draw.packet.num_indices);
+    for (uint32_t i = 0; i < draw.packet.num_indices; ++i) src[i] = i;
+  }
+  if (src.size() % 3 != 0) {
+    error = "rectangle list com count nao multiplo de 3 (" +
+            std::to_string(src.size()) + ")";
+    return false;
+  }
+  const uint32_t reset = draw.state.raster.multi_prim_ib_enable
+                             ? draw.state.multi_prim_reset_index
+                             : UINT32_MAX;
+  // vertex_data é indexado por vértice guest (0..vertex_count-1) e o draw
+  // indexado soma indx_offset via vertexOffset; o vértice sintético entra no
+  // fim do array e seu índice emitido compensa o offset.
+  const uint32_t base_vertex_count =
+      out_vertex_data.empty() ? draw.vertex_count
+                              : uint32_t(out_vertex_data[0].size());
+  if (draw.state.indx_offset > base_vertex_count) {
+    error = "rectangle list com indx_offset alem dos vertices decodificados";
+    return false;
+  }
+  uint32_t synthetic_count = 0;
+  for (size_t i = 0; i < src.size(); i += 3) {
+    const uint32_t a = src[i], b = src[i + 1], c = src[i + 2];
+    if (a == reset || b == reset || c == reset) {
+      error = "rectangle list com restart multi-prim nao suportado";
+      return false;
+    }
+    const uint32_t ia = a + draw.state.indx_offset;
+    const uint32_t ib = b + draw.state.indx_offset;
+    const uint32_t ic = c + draw.state.indx_offset;
+    if (ia >= base_vertex_count || ib >= base_vertex_count ||
+        ic >= base_vertex_count) {
+      error = "rectangle list com indice alem dos vertices decodificados";
+      return false;
+    }
+    // Rodada11 (evidência VM): rect a=(0,0) b=(640,0) c=(640,360) — c é o
+    // canto OPOSTO a a, b é adjacente. 4o vértice d = a + c - b = (0,360)
+    // por atributo (exato p/ posição e interpoladores afins de quad UI).
+    // A fórmula antiga b+c-a gerava paralelogramo deslocado.
+    for (auto& attribute : out_vertex_data) {
+      std::array<float, 4> d{};
+      for (int comp = 0; comp < 4; ++comp)
+        d[comp] = attribute[ia][comp] + attribute[ic][comp] - attribute[ib][comp];
+      attribute.push_back(d);
+    }
+    const uint32_t d_index =
+        base_vertex_count + synthetic_count - draw.state.indx_offset;
+    ++synthetic_count;
+    out_indices.insert(out_indices.end(), {a, b, c, a, c, d_index});
+  }
+  return true;
+}
+
+// Rodada23 integrador: alpha_ref via push constant (offset 0, float,
+// fragment). Antes o ref float animado era constante SPIR-V: variante
+// de modulo/pipeline por valor de fade, leak ate OOM na VM/device.
+bool apply_alpha_test_spirv(const std::vector<uint32_t>& spirv, uint32_t func,
+                            std::vector<uint32_t>& out,
+                            std::string& error) {
+  out = spirv;
+  if (func == 7) return true;  // always: sem discard
+  if (func > 7) {
+    error = "alpha test func invalida: " + std::to_string(func);
+    return false;
+  }
+  if (spirv.size() < 5 || spirv[0] != 0x07230203u) {
+    error = "alpha test: SPIR-V invalido";
+    return false;
+  }
+  // Opcodes SPIR-V usados aqui.
+  constexpr uint16_t kOpTypeBool = 20, kOpTypeFloat = 22, kOpTypeVector = 23,
+                     kOpTypePointer = 32, kOpConstant = 43,
+                     kOpConstantFalse = 42, kOpFunction = 54,
+                     kOpVariable = 59, kOpLoad = 61,
+                     kOpCompositeExtract = 81, kOpDecorate = 71,
+                     kOpLabel = 248, kOpBranchConditional = 250,
+                     kOpKill = 252, kOpReturn = 253,
+                     kOpSelectionMerge = 247, kOpTypeInt = 21,
+                     kOpTypeStruct = 30, kOpAccessChain = 65,
+                     kOpMemberDecorate = 72;
+  // Localiza tipos, a variável de saída Location 0 e o fim da seção de
+  // tipos/constantes/globais (primeiro OpFunction).
+  uint32_t t_bool = 0, t_float = 0, t_vec4 = 0, t_ptr_out_vec4 = 0;
+  uint32_t out_var = 0, false_const = 0;
+  size_t first_function = spirv.size();
+  size_t float_type_end = 0;
+  size_t first_type = spirv.size();
+  std::map<uint32_t, uint32_t> location_of_var;
+  std::map<uint32_t, uint32_t> var_pointer_type;
+  for (size_t i = 5; i < spirv.size();) {
+    const uint32_t word = spirv[i];
+    const uint32_t count = word >> 16;
+    const uint16_t opcode = uint16_t(word & 0xFFFF);
+    if (count == 0 || i + count > spirv.size()) {
+      error = "alpha test: SPIR-V truncado";
+      return false;
+    }
+    const uint32_t* ops = &spirv[i + 1];
+    if (opcode >= 19 && opcode <= 38 && first_type == spirv.size())
+      first_type = i;
+    switch (opcode) {
+      case kOpTypeBool: t_bool = ops[0]; break;
+      case kOpTypeFloat:
+        if (count >= 3 && ops[1] == 32) { t_float = ops[0]; float_type_end = i + count; }
+        break;
+      case kOpTypeVector:
+        if (count >= 4 && ops[1] == t_float && ops[2] == 4) t_vec4 = ops[0];
+        break;
+      case kOpTypePointer:
+        // StorageClass Output = 3.
+        if (count >= 4 && ops[1] == 3 && ops[2] == t_vec4) t_ptr_out_vec4 = ops[0];
+        break;
+      case kOpConstantFalse: false_const = ops[1]; break;
+      case kOpDecorate:
+        // Decoration Location = 30.
+        if (count >= 4 && ops[1] == 30) location_of_var[ops[0]] = ops[2];
+        break;
+      case kOpVariable:
+        if (count >= 4 && ops[2] == 3) var_pointer_type[ops[1]] = ops[0];
+        break;
+      case kOpFunction:
+        if (first_function == spirv.size()) first_function = i;
+        break;
+      default: break;
+    }
+    i += count;
+  }
+  for (const auto& [var, location] : location_of_var)
+    if (location == 0 && var_pointer_type[var] == t_ptr_out_vec4) out_var = var;
+  if (!t_bool || !t_float || !t_vec4 || !t_ptr_out_vec4 || !out_var ||
+      !float_type_end || first_function == spirv.size()) {
+    error = "alpha test requer PS com export oC0 (Location 0 vec4)";
+    return false;
+  }
+  uint32_t next_id = spirv[3];  // bound
+  auto new_id = [&]() { return next_id++; };
+  auto emit = [](std::vector<uint32_t>& dst, uint16_t opcode,
+                 std::initializer_list<uint32_t> ops) {
+    dst.push_back((uint32_t(ops.size() + 1) << 16) | opcode);
+    dst.insert(dst.end(), ops.begin(), ops.end());
+  };
+  // Push constant {float alpha_ref}: struct+ptr+var na secao de
+  // tipos/globais, decoracoes Block/Offset na secao de anotacoes.
+  const uint32_t t_int = new_id();
+  const uint32_t int_zero = new_id();
+  const uint32_t pc_struct = new_id();
+  const uint32_t pc_ptr_struct = new_id();
+  const uint32_t pc_ptr_float = new_id();
+  const uint32_t pc_var = new_id();
+  std::vector<uint32_t> constants;
+  emit(constants, kOpTypeInt, {t_int, 32, 0});
+  emit(constants, kOpConstant, {t_int, int_zero, 0});
+  if (func == 0 && !false_const) {
+    false_const = new_id();
+    emit(constants, kOpConstantFalse, {t_bool, false_const});
+  }
+  std::vector<uint32_t> decorations;
+  // Decoration Block = 2; MemberDecorate Offset = 35.
+  emit(decorations, kOpDecorate, {pc_struct, 2});
+  emit(decorations, kOpMemberDecorate, {pc_struct, 0, 35, 0});
+  std::vector<uint32_t> globals;
+  emit(globals, kOpTypeStruct, {pc_struct, t_float});
+  // StorageClass PushConstant = 9.
+  emit(globals, kOpTypePointer, {pc_ptr_struct, 9, pc_struct});
+  emit(globals, kOpTypePointer, {pc_ptr_float, 9, t_float});
+  emit(globals, kOpVariable, {pc_ptr_struct, pc_var, 9});
+  // Comparação ordenada alpha <func> ref (NaN reprova, exceto != ordenado
+  // também reprova — mesmo comportamento do compare fixo D3D p/ NaN).
+  uint16_t compare_opcode = 0;
+  switch (func) {
+    case 1: compare_opcode = 184; break;  // OpFOrdLessThan
+    case 2: compare_opcode = 180; break;  // OpFOrdEqual
+    case 3: compare_opcode = 188; break;  // OpFOrdLessThanEqual
+    case 4: compare_opcode = 186; break;  // OpFOrdGreaterThan
+    case 5: compare_opcode = 182; break;  // OpFOrdNotEqual
+    case 6: compare_opcode = 190; break;  // OpFOrdGreaterThanEqual
+    default: break;                       // 0 = never
+  }
+  // Reconstrói: header + constantes inseridas + corpo com teste antes de
+  // cada OpReturn (o tradutor emite um único return no fim do main, mas o
+  // patch não depende disso).
+  std::vector<uint32_t> result;
+  result.reserve(spirv.size() + constants.size() + decorations.size() +
+                 globals.size() + 32);
+  result.insert(result.end(), spirv.begin(), spirv.begin() + 5);
+  bool patched_return = false;
+  for (size_t i = 5; i < spirv.size();) {
+    if (i == first_type)
+      result.insert(result.end(), decorations.begin(), decorations.end());
+    if (i == first_function)
+      result.insert(result.end(), globals.begin(), globals.end());
+    const uint32_t word = spirv[i];
+    const uint32_t count = word >> 16;
+    const uint16_t opcode = uint16_t(word & 0xFFFF);
+    if (opcode == kOpReturn && i >= first_function) {
+      const uint32_t color = new_id();
+      const uint32_t alpha = new_id();
+      const uint32_t pass = (func == 0) ? false_const : new_id();
+      const uint32_t kill_label = new_id();
+      const uint32_t merge_label = new_id();
+      emit(result, kOpLoad, {t_vec4, color, out_var});
+      emit(result, kOpCompositeExtract, {t_float, alpha, color, 3});
+      if (func != 0) {
+        const uint32_t ref_ptr = new_id();
+        const uint32_t ref_val = new_id();
+        emit(result, kOpAccessChain, {pc_ptr_float, ref_ptr, pc_var, int_zero});
+        emit(result, kOpLoad, {t_float, ref_val, ref_ptr});
+        emit(result, compare_opcode, {t_bool, pass, alpha, ref_val});
+      }
+      emit(result, kOpSelectionMerge, {merge_label, 0});
+      emit(result, kOpBranchConditional, {pass, merge_label, kill_label});
+      emit(result, kOpLabel, {kill_label});
+      emit(result, kOpKill, {});
+      emit(result, kOpLabel, {merge_label});
+      patched_return = true;
+    }
+    result.insert(result.end(), spirv.begin() + i, spirv.begin() + i + count);
+    if (i + count == float_type_end)
+      result.insert(result.end(), constants.begin(), constants.end());
+    i += count;
+  }
+  if (!patched_return) {
+    error = "alpha test: PS sem OpReturn p/ injetar discard";
+    return false;
+  }
+  result[3] = next_id;  // bound atualizado
+  out = std::move(result);
+  return true;
+}
+
+void DrawResources::destroy(VkDevice device) {
+  if (descriptor_pool) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+  for (VkSampler s : samplers) vkDestroySampler(device, s, nullptr);
+  for (VkImageView v : image_views) vkDestroyImageView(device, v, nullptr);
+  for (VkImage i : images) vkDestroyImage(device, i, nullptr);
+  for (VkBuffer b : buffers) vkDestroyBuffer(device, b, nullptr);
+  for (VkDeviceMemory m : memories) vkFreeMemory(device, m, nullptr);
+  *this = DrawResources{};
+}
+
+struct VulkanDrawRenderer::Impl {
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  VkPhysicalDeviceMemoryProperties mem_props{};
+  // Rodada40: unordered_map (find por draw; std::map pagava arvore).
+  std::unordered_map<uint64_t, VkPipeline> pipelines;
+  std::unordered_map<uint64_t, VkPipelineLayout> layouts;
+  std::unordered_map<uint64_t, VkDescriptorSetLayout> set_layouts;
+  std::unordered_map<uint64_t, VkShaderModule> modules;
+  // Rodada19: cache de VkImage+view+sampler por content_key do backend
+  // (fetch constant crua + hash do conteúdo guest). Sem ele, cada draw
+  // criava imagem/memória/view/sampler + staging + copy (record 18% do
+  // wall VM r19a). Admissão só na 2ª aparição da chave: frame de vídeo
+  // YUV muda o hash a cada frame e não polui o cache. Eviction LRU só
+  // de entrada sem uso há >1024 draws (+waitIdle): a integração faz
+  // submit+wait por draw, e a guarda de idade protege cmd buffer ainda
+  // não submetido de chamador genérico. F1_TEX_CACHE=0 desliga junto
+  // com o cache decodificado do backend (A/B).
+  struct CachedTex {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    uint64_t bytes = 0;
+    uint64_t last_used_draw = 0;
+  };
+  std::unordered_map<uint64_t, CachedTex> tex_cache;
+  std::unordered_map<uint64_t, uint32_t> tex_seen;
+  uint64_t tex_cache_bytes = 0, draw_counter = 0;
+  // Rodada40 diag: sub-timers do record (F1_DIAG_TIMING).
+  uint64_t rt_expand_ns = 0, rt_pipe_ns = 0, rt_upload_ns = 0,
+           rt_tex_ns = 0, rt_desc_ns = 0, rt_cmd_ns = 0;
+  static bool diag_timing() {
+    static const bool on = std::getenv("F1_DIAG_TIMING") != nullptr;
+    return on;
+  }
+  // Rodada40: flags diag R28 cacheadas (getenv por draw removido).
+  static uint32_t diag_flags() {
+    static const uint32_t f = [] {
+      uint32_t v = 0;
+      if (std::getenv("F1_R28_NO_CULL")) v |= 1;
+      if (std::getenv("F1_R28_NO_STENCIL")) v |= 2;
+      if (std::getenv("F1_R28_NO_BLEND")) v |= 4;
+      if (std::getenv("F1_R28_MASK15")) v |= 8;
+      if (std::getenv("F1_DIAG_NO_DEPTH")) v |= 16;
+      if (std::getenv("F1_R25_NO_ALPHA_TEST")) v |= 32;
+      if (std::getenv("F1_DIAG_MEM")) v |= 64;
+      return v;
+    }();
+    return f;
+  }
+  static int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  // Rodada35 RP merge: estado do render pass aberto no cmd atual.
+  VkCommandBuffer open_rp_cmd = VK_NULL_HANDLE;
+  VkRenderPass open_rp_pass = VK_NULL_HANDLE;
+  VkFramebuffer open_rp_fb = VK_NULL_HANDLE;
+  VkExtent2D open_rp_extent{};
+  uint64_t rp_merged = 0, rp_begun = 0;
+  static bool rp_merge_on() {
+    static const bool on = [] {
+      // Rodada38: default ON (plateau fechado r37 + restore; A/B VM
+      // nodump90 steady swap t55-85: merge 47/46 vs sem 36, seq
+      // 332/323 vs 317; plateau intermitente ocorre com e sem merge).
+      // Begin/end RP por draw = tile flush TBDR no G57 + custo
+      // lavapipe. F1_R35_RP_MERGE=0 = legado.
+      const char* e = std::getenv("F1_R35_RP_MERGE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  void end_open_rp(VkCommandBuffer cmd) {
+    if (open_rp_cmd && open_rp_cmd == cmd) {
+      vkCmdEndRenderPass(cmd);
+      open_rp_cmd = VK_NULL_HANDLE;
+      open_rp_pass = VK_NULL_HANDLE;
+      open_rp_fb = VK_NULL_HANDLE;
+    }
+  }
+  uint64_t vk_tex_hit = 0, vk_tex_admit = 0, vk_tex_bypass = 0,
+           vk_tex_evict = 0, vk_tex_log_n = 0;
+  static constexpr size_t kVkTexCacheMaxEntries = 64;
+  static constexpr uint64_t kVkTexCacheMaxBytes = 128ull << 20;
+  static bool tex_cache_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_TEX_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  void destroy_tex_cache() {
+    if (!device) return;
+    for (auto& [k, v] : tex_cache) {
+      if (v.sampler) vkDestroySampler(device, v.sampler, nullptr);
+      if (v.view) vkDestroyImageView(device, v.view, nullptr);
+      if (v.image) vkDestroyImage(device, v.image, nullptr);
+      if (v.memory) vkFreeMemory(device, v.memory, nullptr);
+    }
+    tex_cache.clear();
+    tex_seen.clear();
+    tex_cache_bytes = 0;
+  }
+  // Rodada31 frente A: alias resolve->textura. Imagem propria por
+  // dest (extent do resolve), copia RT->alias gravada no record do
+  // 1o draw que amostra a geracao; view/sampler cacheados por
+  // (dest, swizzle composto, filtros/clamp). Layout da alias:
+  // UNDEFINED -> TRANSFER_DST -> SHADER_READ (fica em SHADER_READ
+  // entre geracoes; a copia seguinte parte dele).
+  struct HostAlias {
+    VkImage src = VK_NULL_HANDLE;
+    int32_t src_x = 0, src_y = 0;
+    uint32_t width = 0, height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool pending_copy = false;
+    bool ever_copied = false;
+  };
+  std::unordered_map<uint32_t, HostAlias> host_aliases;
+  struct AliasViewSampler { VkImageView view; VkSampler sampler; };
+  std::map<uint64_t, AliasViewSampler> alias_views;
+  uint64_t alias_copies = 0, alias_samples = 0;
+  // Rodada33 frente B: imagem persistente por dest de resolve (stash).
+  // Re-upload CPU->imagem so quando a geracao do stash muda; samples da
+  // mesma geracao reusam view/sampler sem upload nem alloc. Seguranca
+  // vs alias: a geracao so muda no sink_resolve, que flush+drena o
+  // batch antes do readback — nenhum batch em voo amostra a imagem
+  // quando o re-upload e gravado. LRU cap entradas/bytes
+  // (F1_R32B_STASH_ENTRIES/MB, mesmos do stash CPU) com guarda de
+  // idade + waitIdle igual ao cache de textura r19.
+  struct StashImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+    uint64_t uploaded_generation = 0;
+    bool ever_uploaded = false;
+    uint64_t bytes = 0;
+    uint64_t last_used_draw = 0;
+    std::map<uint64_t, AliasViewSampler> views;
+  };
+  std::unordered_map<uint32_t, StashImage> stash_images;
+  uint64_t stash_image_bytes = 0;
+  uint64_t stash_uploads = 0, stash_reuse = 0, stash_evict = 0,
+           stash_recreate = 0;
+  static size_t stash_max_entries() {
+    static const size_t v = [] {
+      const char* e = std::getenv("F1_R32B_STASH_ENTRIES");
+      const long n = e ? std::atol(e) : 256;
+      return size_t(n < 1 ? 1 : n);
+    }();
+    return v;
+  }
+  static uint64_t stash_max_bytes() {
+    static const uint64_t v = [] {
+      const char* e = std::getenv("F1_R32B_STASH_MB");
+      const long n = e ? std::atol(e) : 64;
+      return uint64_t(n < 4 ? 4 : n) << 20;
+    }();
+    return v;
+  }
+  void destroy_stash_image(StashImage& e) {
+    for (auto& [k, v] : e.views) {
+      if (v.sampler) vkDestroySampler(device, v.sampler, nullptr);
+      if (v.view) vkDestroyImageView(device, v.view, nullptr);
+    }
+    e.views.clear();
+    if (e.image) vkDestroyImage(device, e.image, nullptr);
+    if (e.memory) vkFreeMemory(device, e.memory, nullptr);
+    e.image = VK_NULL_HANDLE;
+    e.memory = VK_NULL_HANDLE;
+    e.ever_uploaded = false;
+    e.uploaded_generation = 0;
+  }
+  void destroy_stash_images() {
+    if (!device) return;
+    for (auto& [k, e] : stash_images) destroy_stash_image(e);
+    stash_images.clear();
+    stash_image_bytes = 0;
+  }
+  bool stash_make_room(uint64_t incoming, uint32_t keep_dest) {
+    bool waited = false;
+    while (stash_images.size() >= stash_max_entries() ||
+           stash_image_bytes + incoming > stash_max_bytes()) {
+      auto lru = stash_images.end();
+      for (auto it = stash_images.begin(); it != stash_images.end(); ++it) {
+        if (it->first == keep_dest) continue;
+        if (it->second.last_used_draw + 1024 >= draw_counter) continue;
+        if (lru == stash_images.end() ||
+            it->second.last_used_draw < lru->second.last_used_draw)
+          lru = it;
+      }
+      if (lru == stash_images.end()) return false;
+      if (!waited) { vkDeviceWaitIdle(device); waited = true; }
+      stash_image_bytes -= lru->second.bytes;
+      destroy_stash_image(lru->second);
+      stash_images.erase(lru);
+      ++stash_evict;
+    }
+    return true;
+  }
+  void destroy_host_aliases() {
+    if (!device) return;
+    for (auto& [k, v] : alias_views) {
+      if (v.sampler) vkDestroySampler(device, v.sampler, nullptr);
+      if (v.view) vkDestroyImageView(device, v.view, nullptr);
+    }
+    alias_views.clear();
+    for (auto& [k, a] : host_aliases) {
+      if (a.image) vkDestroyImage(device, a.image, nullptr);
+      if (a.memory) vkFreeMemory(device, a.memory, nullptr);
+    }
+    host_aliases.clear();
+  }
+  // true se há espaço (evictando LRU velho se preciso) p/ admitir.
+  bool tex_cache_make_room(uint64_t incoming_bytes) {
+    bool waited = false;
+    while (tex_cache.size() >= kVkTexCacheMaxEntries ||
+           tex_cache_bytes + incoming_bytes > kVkTexCacheMaxBytes) {
+      auto lru = tex_cache.end();
+      for (auto it = tex_cache.begin(); it != tex_cache.end(); ++it) {
+        if (it->second.last_used_draw + 1024 >= draw_counter) continue;
+        if (lru == tex_cache.end() ||
+            it->second.last_used_draw < lru->second.last_used_draw)
+          lru = it;
+      }
+      if (lru == tex_cache.end()) return false;  // tudo recente: bypass
+      if (!waited) {
+        vkDeviceWaitIdle(device);
+        waited = true;
+      }
+      if (lru->second.sampler)
+        vkDestroySampler(device, lru->second.sampler, nullptr);
+      if (lru->second.view) vkDestroyImageView(device, lru->second.view, nullptr);
+      if (lru->second.image) vkDestroyImage(device, lru->second.image, nullptr);
+      if (lru->second.memory) vkFreeMemory(device, lru->second.memory, nullptr);
+      tex_cache_bytes -= lru->second.bytes;
+      tex_cache.erase(lru);
+      ++vk_tex_evict;
+    }
+    return true;
+  }
+  // Rodada36: VkBuffer persistente por chave de conteudo SSBO do
+  // backend. Hit pula o memcpy do buffer inteiro (360KB vf93) p/ o
+  // scratch a cada draw. Criacao escreve 1x via mapped host-coherent
+  // antes de qualquer uso GPU; eviction LRU so sem uso ha >1024
+  // draws + waitIdle (mesma guarda do cache de textura).
+  // F1_R36_SSBO=0 desliga junto com o cache do backend.
+  struct CachedSsbo {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint64_t bytes = 0;
+    uint64_t last_used_draw = 0;
+  };
+  std::unordered_map<uint64_t, CachedSsbo> ssbo_cache;
+  uint64_t ssbo_cache_bytes = 0;
+  uint64_t vk_ssbo_hit = 0, vk_ssbo_admit = 0, vk_ssbo_evict = 0;
+  static bool ssbo_cache_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R36_SSBO");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  void destroy_ssbo_cache() {
+    if (!device) return;
+    for (auto& [k, v] : ssbo_cache) {
+      if (v.buffer) vkDestroyBuffer(device, v.buffer, nullptr);
+      if (v.memory) vkFreeMemory(device, v.memory, nullptr);
+    }
+    ssbo_cache.clear();
+    ssbo_cache_bytes = 0;
+  }
+  // Retorna buffer persistente ou VK_NULL_HANDLE (fallback scratch).
+  VkBuffer ssbo_cache_get(uint64_t key, const void* data,
+                          VkDeviceSize size, std::string& error) {
+    auto it = ssbo_cache.find(key);
+    if (it != ssbo_cache.end()) {
+      it->second.last_used_draw = draw_counter;
+      ++vk_ssbo_hit;
+      return it->second.buffer;
+    }
+    if (size > (64ull << 20)) return VK_NULL_HANDLE;
+    while (ssbo_cache.size() >= 32 ||
+           ssbo_cache_bytes + size > (64ull << 20)) {
+      auto lru = ssbo_cache.end();
+      for (auto i = ssbo_cache.begin(); i != ssbo_cache.end(); ++i) {
+        if (i->second.last_used_draw + 1024 >= draw_counter) continue;
+        if (lru == ssbo_cache.end() ||
+            i->second.last_used_draw < lru->second.last_used_draw)
+          lru = i;
+      }
+      if (lru == ssbo_cache.end()) return VK_NULL_HANDLE;
+      vkDeviceWaitIdle(device);
+      vkDestroyBuffer(device, lru->second.buffer, nullptr);
+      vkFreeMemory(device, lru->second.memory, nullptr);
+      ssbo_cache_bytes -= lru->second.bytes;
+      ssbo_cache.erase(lru);
+      ++vk_ssbo_evict;
+    }
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = std::max<VkDeviceSize>(size, 16);
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (!vk_ok(vkCreateBuffer(device, &info, nullptr, &buffer),
+               "vkCreateBuffer(ssbo-cache)", error))
+      return VK_NULL_HANDLE;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    const uint32_t type = find_memory(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool ok = type != UINT32_MAX;
+    if (ok) {
+      VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      alloc.allocationSize = req.size;
+      alloc.memoryTypeIndex = type;
+      ok = vk_ok(vkAllocateMemory(device, &alloc, nullptr, &memory),
+                 "vkAllocateMemory(ssbo-cache)", error);
+    }
+    if (ok)
+      ok = vk_ok(vkBindBufferMemory(device, buffer, memory, 0),
+                 "vkBindBufferMemory(ssbo-cache)", error);
+    if (ok && data && size) {
+      void* mapped = nullptr;
+      ok = vk_ok(vkMapMemory(device, memory, 0, size, 0, &mapped),
+                 "vkMapMemory(ssbo-cache)", error);
+      if (ok) {
+        std::memcpy(mapped, data, size_t(size));
+        vkUnmapMemory(device, memory);
+      }
+    }
+    if (!ok) {
+      if (buffer) vkDestroyBuffer(device, buffer, nullptr);
+      if (memory) vkFreeMemory(device, memory, nullptr);
+      error.clear();  // fallback scratch decide
+      return VK_NULL_HANDLE;
+    }
+    CachedSsbo entry;
+    entry.buffer = buffer;
+    entry.memory = memory;
+    entry.bytes = size;
+    entry.last_used_draw = draw_counter;
+    ssbo_cache.emplace(key, entry);
+    ssbo_cache_bytes += size;
+    ++vk_ssbo_admit;
+    if ((vk_ssbo_hit + vk_ssbo_admit) % 6000 == 0)
+      std::fprintf(stderr,
+          "R36_VK_SSBO hit=%llu admit=%llu evict=%llu entries=%zu "
+          "MB=%llu\n",
+          (unsigned long long)vk_ssbo_hit,
+          (unsigned long long)vk_ssbo_admit,
+          (unsigned long long)vk_ssbo_evict, ssbo_cache.size(),
+          (unsigned long long)(ssbo_cache_bytes >> 20));
+    return buffer;
+  }
+  void tex_cache_maybe_log() {
+    if (++vk_tex_log_n % 6000 != 0) return;
+    std::fprintf(stderr,
+        "VK_TEX_CACHE hit=%llu admit=%llu bypass=%llu entries=%zu MB=%llu "
+        "evict=%llu\n",
+        (unsigned long long)vk_tex_hit, (unsigned long long)vk_tex_admit,
+        (unsigned long long)vk_tex_bypass, tex_cache.size(),
+        (unsigned long long)(tex_cache_bytes >> 20),
+        (unsigned long long)vk_tex_evict);
+  }
+  ~Impl() {
+    if (!device) return;
+    vkDeviceWaitIdle(device);
+    destroy_scratch();
+    destroy_tex_cache();
+    destroy_ssbo_cache();
+    destroy_stash_images();
+    for (auto& [k, v] : pipelines) vkDestroyPipeline(device, v, nullptr);
+    for (auto& [k, v] : layouts) vkDestroyPipelineLayout(device, v, nullptr);
+    for (auto& [k, v] : set_layouts) vkDestroyDescriptorSetLayout(device, v, nullptr);
+    for (auto& [k, v] : modules) vkDestroyShaderModule(device, v, nullptr);
+  }
+  uint32_t find_memory(uint32_t type_bits, VkMemoryPropertyFlags want) {
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i)
+      if ((type_bits & (1u << i)) &&
+          (mem_props.memoryTypes[i].propertyFlags & want) == want)
+        return i;
+    return UINT32_MAX;
+  }
+  bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                   const void* data, DrawResources& res, VkBuffer& out_buf,
+                   std::string& error) {
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = std::max<VkDeviceSize>(size, 16);
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (!vk_ok(vkCreateBuffer(device, &info, nullptr, &out_buf),
+               "vkCreateBuffer", error))
+      return false;
+    res.buffers.push_back(out_buf);
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, out_buf, &req);
+    const uint32_t type = find_memory(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) { error = "sem memoria host-visible/coherent"; return false; }
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    VkDeviceMemory mem;
+    if (!vk_ok(vkAllocateMemory(device, &alloc, nullptr, &mem),
+               "vkAllocateMemory(buffer)", error))
+      return false;
+    res.memories.push_back(mem);
+    if (!vk_ok(vkBindBufferMemory(device, out_buf, mem, 0), "vkBindBufferMemory",
+               error))
+      return false;
+    if (data && size) {
+      void* mapped;
+      if (!vk_ok(vkMapMemory(device, mem, 0, size, 0, &mapped), "vkMapMemory",
+                 error))
+        return false;
+      std::memcpy(mapped, data, size_t(size));
+      vkUnmapMemory(device, mem);
+    }
+    return true;
+  }
+  // Rodada20 frente B: scratch persistente subalocado p/ UBO/vertex/
+  // index/SSBO/staging + descriptor pool persistente com reset.
+  // Contrato: o sink (draw_integration) faz submit+wait por draw, entao
+  // reusar o mesmo buffer/pool a cada record e seguro; chamador que
+  // grave varios draws sem submeter NAO pode usar (F1_SCRATCH_RING=0
+  // volta ao caminho legado alloc/pool por draw, A/B mesmo binario).
+  // Censo r19 final2: record 259us/draw + submit_wait 218us/draw, com
+  // vkCreateBuffer/vkAllocateMemory/vkMapMemory/pool por draw.
+  static bool scratch_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_SCRATCH_RING");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct SubAlloc {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    // Rodada23: ponteiro host mapeado (so scratch); SSBO lazy le o
+    // guest direto aqui. Legado (alloc por draw) = nullptr.
+    void* mapped = nullptr;
+  };
+  uint32_t batch_capacity_sets = 128;
+  ReadGuestBytes ssbo_reader;
+  struct RetiredScratch {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void* mapped;
+  };
+  // Rodada23 integrador: scratch+pool por slot (max 8 batches em voo).
+  struct ScratchSlot {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize cap = 0, cursor = 0;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    uint32_t pool_max_sets = 0;
+    std::vector<RetiredScratch> retired;
+  };
+  static constexpr uint32_t kScratchSlots = 8;
+  ScratchSlot scratch_slots[kScratchSlots];
+  uint32_t active_slot = 0;
+  ScratchSlot& slot() { return scratch_slots[active_slot % kScratchSlots]; }
+  // Buffers aposentados por crescimento no meio de um record: binds ja
+  // gravados apontam p/ eles; destruidos no inicio do proximo record
+  // (sink ja esperou o submit anterior).
+  // Rodada23: guarda o mapped junto — com batches async em voo, o
+  // buffer aposentado ainda pode estar sendo lido pela GPU; unmap/
+  // destroy so no flush_scratch apos o chamador drenar as fences.
+  bool batch_mode = false;
+  uint64_t scratch_grows = 0, scratch_allocs = 0;
+  void scratch_destroy_retired(ScratchSlot& sl) {
+    for (auto& r : sl.retired) {
+      if (r.mapped) vkUnmapMemory(device, r.mem);
+      if (r.buf) vkDestroyBuffer(device, r.buf, nullptr);
+      if (r.mem) vkFreeMemory(device, r.mem, nullptr);
+    }
+    sl.retired.clear();
+  }
+  void scratch_reset_slot(ScratchSlot& sl) {
+    scratch_destroy_retired(sl);
+    sl.cursor = 0;
+    if (sl.pool) vkResetDescriptorPool(device, sl.pool, 0);
+  }
+  void destroy_scratch() {
+    if (!device) return;
+    for (auto& sl : scratch_slots) {
+      scratch_destroy_retired(sl);
+      if (sl.pool) vkDestroyDescriptorPool(device, sl.pool, nullptr);
+      sl.pool = VK_NULL_HANDLE;
+      sl.pool_max_sets = 0;
+      if (sl.mapped) vkUnmapMemory(device, sl.mem);
+      sl.mapped = nullptr;
+      if (sl.buf) vkDestroyBuffer(device, sl.buf, nullptr);
+      if (sl.mem) vkFreeMemory(device, sl.mem, nullptr);
+      sl.buf = VK_NULL_HANDLE; sl.mem = VK_NULL_HANDLE;
+      sl.cap = sl.cursor = 0;
+    }
+  }
+  bool scratch_grow(VkDeviceSize need, std::string& error) {
+    ScratchSlot& sl = slot();
+    VkDeviceSize cap = sl.cap ? sl.cap : (4ull << 20);
+    while (cap < need) cap *= 2;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = cap;
+    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf;
+    if (!vk_ok(vkCreateBuffer(device, &info, nullptr, &buf),
+               "vkCreateBuffer(scratch)", error))
+      return false;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buf, &req);
+    const uint32_t type = find_memory(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) {
+      vkDestroyBuffer(device, buf, nullptr);
+      error = "scratch: sem memoria host-visible/coherent";
+      return false;
+    }
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    VkDeviceMemory mem;
+    if (!vk_ok(vkAllocateMemory(device, &alloc, nullptr, &mem),
+               "vkAllocateMemory(scratch)", error)) {
+      vkDestroyBuffer(device, buf, nullptr);
+      return false;
+    }
+    if (!vk_ok(vkBindBufferMemory(device, buf, mem, 0),
+               "vkBindBufferMemory(scratch)", error)) {
+      vkDestroyBuffer(device, buf, nullptr);
+      vkFreeMemory(device, mem, nullptr);
+      return false;
+    }
+    void* mapped = nullptr;
+    if (!vk_ok(vkMapMemory(device, mem, 0, cap, 0, &mapped),
+               "vkMapMemory(scratch)", error)) {
+      vkDestroyBuffer(device, buf, nullptr);
+      vkFreeMemory(device, mem, nullptr);
+      return false;
+    }
+    if (sl.buf)
+      sl.retired.push_back({sl.buf, sl.mem, sl.mapped});
+    sl.buf = buf; sl.mem = mem; sl.mapped = mapped;
+    sl.cap = cap; sl.cursor = 0;
+    ++scratch_grows;
+    return true;
+  }
+  // Subaloca size bytes alinhados a 256 (cobre minUniform/StorageBuffer
+  // OffsetAlignment) e copia data. Sem scratch: caminho legado.
+  bool suballoc(VkDeviceSize size, VkBufferUsageFlags usage,
+                const void* data, DrawResources& res, SubAlloc& out,
+                std::string& error) {
+    if (!scratch_on()) {
+      VkBuffer buf;
+      if (!make_buffer(size, usage, data, res, buf, error)) return false;
+      out = {buf, 0};
+      return true;
+    }
+    ScratchSlot& sl = slot();
+    const VkDeviceSize want = std::max<VkDeviceSize>(size, 16);
+    const VkDeviceSize off = (sl.cursor + 255) & ~VkDeviceSize(255);
+    if (!sl.buf || off + want > sl.cap) {
+      if (!scratch_grow(off + want, error)) return false;
+      return suballoc(size, usage, data, res, out, error);
+    }
+    if (data && size)
+      std::memcpy(static_cast<uint8_t*>(sl.mapped) + off, data,
+                  size_t(size));
+    sl.cursor = off + want;
+    ++scratch_allocs;
+    out = {sl.buf, off, static_cast<uint8_t*>(sl.mapped) + off};
+    return true;
+  }
+  bool make_image(uint32_t w, uint32_t h, VkFormat format,
+                  VkImageUsageFlags usage, VkMemoryPropertyFlags mem_want,
+                  VkImage& image, VkDeviceMemory& mem, VkImageView& view,
+                  VkImageAspectFlags aspect, std::string& error,
+                  uint32_t mip_levels = 1) {
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {w, h, 1};
+    info.mipLevels = mip_levels;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!vk_ok(vkCreateImage(device, &info, nullptr, &image), "vkCreateImage",
+               error))
+      return false;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device, image, &req);
+    uint32_t type = find_memory(req.memoryTypeBits, mem_want);
+    if (type == UINT32_MAX)
+      type = find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (type == UINT32_MAX) { error = "sem memoria p/ imagem"; return false; }
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    if (!vk_ok(vkAllocateMemory(device, &alloc, nullptr, &mem),
+               "vkAllocateMemory(image)", error))
+      return false;
+    if (!vk_ok(vkBindImageMemory(device, image, mem, 0), "vkBindImageMemory",
+               error))
+      return false;
+    VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vinfo.image = image;
+    vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vinfo.format = format;
+    vinfo.subresourceRange = {aspect, 0, mip_levels, 0, 1};
+    // Swizzle da textura é aplicado via view quando necessário (record_draw
+    // recria view com swizzle; aqui identidade).
+    return vk_ok(vkCreateImageView(device, &vinfo, nullptr, &view),
+                 "vkCreateImageView", error);
+  }
+};
+
+VulkanDrawRenderer::VulkanDrawRenderer() : impl_(std::make_unique<Impl>()) {}
+VulkanDrawRenderer::~VulkanDrawRenderer() = default;
+
+bool VulkanDrawRenderer::attach(VkPhysicalDevice physical, VkDevice device,
+                                std::string& error) {
+  if (!physical || !device) { error = "attach: device nulo"; return false; }
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(physical, &props);
+  if (props.apiVersion < VK_API_VERSION_1_1) {
+    error = "device Vulkan < 1.1 (SPIR-V 1.3/viewport negativo exigem 1.1)";
+    return false;
+  }
+  impl_->physical = physical;
+  impl_->device = device;
+  vkGetPhysicalDeviceMemoryProperties(physical, &impl_->mem_props);
+  return true;
+}
+
+void VulkanDrawRenderer::shutdown() {
+  if (impl_) { impl_->open_rp_cmd = VK_NULL_HANDLE; impl_->open_rp_pass = VK_NULL_HANDLE; impl_->open_rp_fb = VK_NULL_HANDLE; }
+  auto& im = *impl_;
+  if (!im.device) return;
+  vkDeviceWaitIdle(im.device);
+  im.destroy_tex_cache();
+  im.destroy_ssbo_cache();
+  im.destroy_host_aliases();
+  im.destroy_stash_images();
+  for (auto& [k, v] : im.pipelines) vkDestroyPipeline(im.device, v, nullptr);
+  for (auto& [k, v] : im.layouts) vkDestroyPipelineLayout(im.device, v, nullptr);
+  for (auto& [k, v] : im.set_layouts)
+    vkDestroyDescriptorSetLayout(im.device, v, nullptr);
+  for (auto& [k, v] : im.modules) vkDestroyShaderModule(im.device, v, nullptr);
+  im.pipelines.clear();
+  im.layouts.clear();
+  im.set_layouts.clear();
+  im.modules.clear();
+  im.device = VK_NULL_HANDLE;
+  im.physical = VK_NULL_HANDLE;
+}
+
+void VulkanDrawRenderer::set_host_alias(uint32_t dest, VkImage src,
+                                        int32_t src_x, int32_t src_y,
+                                        uint32_t width, uint32_t height,
+                                        VkFormat format) {
+  auto& im = *impl_;
+  auto& a = im.host_aliases[dest];
+  // Extent/formato mudaram: imagem alias velha nao serve. Destruir
+  // aqui exige GPU drenada p/ batches em voo que amostram a alias;
+  // geometria por dest e estavel no titulo (censo r31a), entao so
+  // recria com waitIdle no caso raro.
+  if (a.image && (a.width != width || a.height != height ||
+                  a.format != format)) {
+    std::fprintf(stderr,
+                 "R31A_ALIAS_RECREATE dest=0x%08x %ux%u fmt=%d -> "
+                 "%ux%u fmt=%d\n",
+                 dest, a.width, a.height, int(a.format), width, height,
+                 int(format));
+    vkDeviceWaitIdle(im.device);
+    for (auto it = im.alias_views.begin(); it != im.alias_views.end();) {
+      if (uint32_t(it->first >> 32) == dest) {
+        vkDestroySampler(im.device, it->second.sampler, nullptr);
+        vkDestroyImageView(im.device, it->second.view, nullptr);
+        it = im.alias_views.erase(it);
+      } else ++it;
+    }
+    vkDestroyImage(im.device, a.image, nullptr);
+    vkFreeMemory(im.device, a.memory, nullptr);
+    a.image = VK_NULL_HANDLE;
+    a.memory = VK_NULL_HANDLE;
+    a.ever_copied = false;
+  }
+  a.src = src;
+  a.src_x = src_x;
+  a.src_y = src_y;
+  a.width = width;
+  a.height = height;
+  a.format = format;
+  a.pending_copy = true;
+}
+
+bool VulkanDrawRenderer::host_alias_pending_src(VkImage src) const {
+  if (!src) return false;
+  for (const auto& [dest, a] : impl_->host_aliases)
+    if (a.pending_copy && a.src == src) return true;
+  return false;
+}
+
+bool VulkanDrawRenderer::create_host_rt(uint32_t width, uint32_t height,
+                                        VkFormat color_format,
+                                        VkFormat depth_format,
+                                        HostRenderTarget& out,
+                                        std::string& error) {
+  auto& im = *impl_;
+  out = HostRenderTarget{};
+  out.extent = {width, height};
+  out.color_format = color_format;
+  out.depth_format = depth_format;
+  if (!im.make_image(width, height, color_format,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out.color_image,
+                     out.color_memory, out.color_view, VK_IMAGE_ASPECT_COLOR_BIT,
+                     error))
+    return false;
+  const bool has_stencil = depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                           depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+  if (!im.make_image(width, height, depth_format,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out.depth_image,
+                     out.depth_memory, out.depth_view,
+                     VK_IMAGE_ASPECT_DEPTH_BIT |
+                         (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0),
+                     error))
+    return false;
+  VkAttachmentDescription atts[2]{};
+  atts[0].format = color_format;
+  atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+  atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  // initialLayout = finalLayout: draws do mesmo frame acumulam no RT
+  // (loadOp LOAD). Primeira utilização exige barrier UNDEFINED->TRANSFER_SRC
+  // do chamador (ver DrawIntegration/render_smoke_test).
+  atts[0].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  atts[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  atts[1].format = depth_format;
+  atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+  atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+  atts[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+  VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+  VkSubpassDescription subpass{};
+  subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+  subpass.colorAttachmentCount = 1;
+  subpass.pColorAttachments = &color_ref;
+  subpass.pDepthStencilAttachment = &depth_ref;
+  VkSubpassDependency dep{};
+  dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+  dep.dstSubpass = 0;
+  dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_TRANSFER_BIT;
+  dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+  dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_TRANSFER_READ_BIT;
+  dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+  VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+  rp.attachmentCount = 2;
+  rp.pAttachments = atts;
+  rp.subpassCount = 1;
+  rp.pSubpasses = &subpass;
+  rp.dependencyCount = 1;
+  rp.pDependencies = &dep;
+  if (!vk_ok(vkCreateRenderPass(im.device, &rp, nullptr, &out.render_pass),
+             "vkCreateRenderPass", error))
+    return false;
+  VkImageView views[2] = {out.color_view, out.depth_view};
+  VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+  fb.renderPass = out.render_pass;
+  fb.attachmentCount = 2;
+  fb.pAttachments = views;
+  fb.width = width;
+  fb.height = height;
+  fb.layers = 1;
+  return vk_ok(vkCreateFramebuffer(im.device, &fb, nullptr, &out.framebuffer),
+               "vkCreateFramebuffer", error);
+}
+
+void VulkanDrawRenderer::destroy_host_rt(HostRenderTarget& rt) {
+  VkDevice d = impl_->device;
+  if (!d) return;
+  if (rt.framebuffer) vkDestroyFramebuffer(d, rt.framebuffer, nullptr);
+  if (rt.render_pass) vkDestroyRenderPass(d, rt.render_pass, nullptr);
+  if (rt.color_view) vkDestroyImageView(d, rt.color_view, nullptr);
+  if (rt.depth_view) vkDestroyImageView(d, rt.depth_view, nullptr);
+  if (rt.color_image) vkDestroyImage(d, rt.color_image, nullptr);
+  if (rt.depth_image) vkDestroyImage(d, rt.depth_image, nullptr);
+  if (rt.color_memory) vkFreeMemory(d, rt.color_memory, nullptr);
+  if (rt.depth_memory) vkFreeMemory(d, rt.depth_memory, nullptr);
+  rt = HostRenderTarget{};
+}
+
+bool VulkanDrawRenderer::create_host_mrt(uint32_t width, uint32_t height,
+                                         VkFormat color_format,
+                                         VkFormat depth_format,
+                                         uint32_t color_target_count,
+                                         HostMultiRenderTarget& out,
+                                         std::string& error) {
+  auto& im = *impl_;
+  out = HostMultiRenderTarget{};
+  if (color_target_count == 0 ||
+      color_target_count > HostMultiRenderTarget::kMaxColorTargets) {
+    error = "create_host_mrt: color_target_count fora de 1..4";
+    return false;
+  }
+  out.extent = {width, height};
+  out.color_format = color_format;
+  out.depth_format = depth_format;
+  out.color_target_count = color_target_count;
+  for (uint32_t i = 0; i < color_target_count; ++i) {
+    if (!im.make_image(width, height, color_format,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                           VK_IMAGE_USAGE_SAMPLED_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out.color_images[i],
+                       out.color_memories[i], out.color_views[i],
+                       VK_IMAGE_ASPECT_COLOR_BIT, error))
+      return false;
+  }
+  const bool has_stencil = depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                           depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+  if (!im.make_image(width, height, depth_format,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out.depth_image,
+                     out.depth_memory, out.depth_view,
+                     VK_IMAGE_ASPECT_DEPTH_BIT |
+                         (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0),
+                     error))
+    return false;
+  // Render pass/framebuffer por contagem: draw de 1 target não carrega nem
+  // grava os auxiliares (custo TBDR no Mali), draw MRT usa o seu.
+  for (uint32_t count = 1; count <= color_target_count; ++count) {
+    std::array<VkAttachmentDescription, 5> atts{};
+    for (uint32_t i = 0; i < count; ++i) {
+      atts[i].format = color_format;
+      atts[i].samples = VK_SAMPLE_COUNT_1_BIT;
+      atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      atts[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      atts[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      atts[i].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      atts[i].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    VkAttachmentDescription& depth_att = atts[count];
+    depth_att.format = depth_format;
+    depth_att.samples = VK_SAMPLE_COUNT_1_BIT;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth_att.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth_att.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    std::array<VkAttachmentReference, 4> color_refs{};
+    for (uint32_t i = 0; i < count; ++i)
+      color_refs[i] = {i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference depth_ref{
+        count, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = count;
+    subpass.pColorAttachments = color_refs.data();
+    subpass.pDepthStencilAttachment = &depth_ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_TRANSFER_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_TRANSFER_READ_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rp.attachmentCount = count + 1;
+    rp.pAttachments = atts.data();
+    rp.subpassCount = 1;
+    rp.pSubpasses = &subpass;
+    rp.dependencyCount = 1;
+    rp.pDependencies = &dep;
+    if (!vk_ok(vkCreateRenderPass(im.device, &rp, nullptr,
+                                  &out.render_passes[count - 1]),
+               "vkCreateRenderPass(mrt)", error))
+      return false;
+    std::array<VkImageView, 5> views{};
+    for (uint32_t i = 0; i < count; ++i) views[i] = out.color_views[i];
+    views[count] = out.depth_view;
+    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fb.renderPass = out.render_passes[count - 1];
+    fb.attachmentCount = count + 1;
+    fb.pAttachments = views.data();
+    fb.width = width;
+    fb.height = height;
+    fb.layers = 1;
+    if (!vk_ok(vkCreateFramebuffer(im.device, &fb, nullptr,
+                                   &out.framebuffers[count - 1]),
+               "vkCreateFramebuffer(mrt)", error))
+      return false;
+  }
+  return true;
+}
+
+void VulkanDrawRenderer::destroy_host_mrt(HostMultiRenderTarget& mrt) {
+  VkDevice d = impl_->device;
+  if (!d) return;
+  for (VkFramebuffer fb : mrt.framebuffers)
+    if (fb) vkDestroyFramebuffer(d, fb, nullptr);
+  for (VkRenderPass rp : mrt.render_passes)
+    if (rp) vkDestroyRenderPass(d, rp, nullptr);
+  for (VkImageView v : mrt.color_views)
+    if (v) vkDestroyImageView(d, v, nullptr);
+  if (mrt.depth_view) vkDestroyImageView(d, mrt.depth_view, nullptr);
+  for (VkImage image : mrt.color_images)
+    if (image) vkDestroyImage(d, image, nullptr);
+  if (mrt.depth_image) vkDestroyImage(d, mrt.depth_image, nullptr);
+  for (VkDeviceMemory m : mrt.color_memories)
+    if (m) vkFreeMemory(d, m, nullptr);
+  if (mrt.depth_memory) vkFreeMemory(d, mrt.depth_memory, nullptr);
+  mrt = HostMultiRenderTarget{};
+}
+
+void VulkanDrawRenderer::set_batch_mode(bool on) { impl_->batch_mode = on; }
+
+void VulkanDrawRenderer::set_batch_capacity(uint32_t max_sets_hint) {
+  if (max_sets_hint > impl_->batch_capacity_sets)
+    impl_->batch_capacity_sets = max_sets_hint;
+}
+
+uint64_t VulkanDrawRenderer::scratch_used_bytes() const {
+  return uint64_t(impl_->slot().cursor);
+}
+
+void VulkanDrawRenderer::set_active_scratch_slot(uint32_t slot) {
+  impl_->active_slot = slot % Impl::kScratchSlots;
+}
+
+void VulkanDrawRenderer::reset_scratch_slot(uint32_t slot) {
+  auto& im = *impl_;
+  if (!im.device || !Impl::scratch_on()) return;
+  im.scratch_reset_slot(im.scratch_slots[slot % Impl::kScratchSlots]);
+}
+
+void VulkanDrawRenderer::set_ssbo_reader(ReadGuestBytes reader) {
+  impl_->ssbo_reader = std::move(reader);
+}
+
+void VulkanDrawRenderer::flush_scratch() {
+  auto& im = *impl_;
+  if (!im.device || !Impl::scratch_on()) return;
+  for (auto& sl : im.scratch_slots) im.scratch_reset_slot(sl);
+  // Teto de seguranca dos caches de pipeline/modulo (flush so e
+  // chamado com GPU drenada/fence esperada): variante nova sem
+  // limite = leak de codigo nativo compilado no driver.
+  if (im.pipelines.size() > 4096 || im.modules.size() > 1024) {
+    for (auto& [k, v] : im.pipelines) vkDestroyPipeline(im.device, v, nullptr);
+    im.pipelines.clear();
+    for (auto& [k, v] : im.modules) vkDestroyShaderModule(im.device, v, nullptr);
+    im.modules.clear();
+  }
+}
+
+bool VulkanDrawRenderer::record_draw(
+    VkCommandBuffer cmd, VkRenderPass render_pass, VkFramebuffer framebuffer,
+    VkExtent2D extent, VkFormat color_format, VkFormat depth_format,
+    const PreparedDraw& draw, bool clear,
+    const std::array<float, 4>& clear_color, float clear_depth,
+    DrawResources& res, std::string& error) {
+  std::array<BlendState, 4> blends{};
+  blends[0] = draw.state.blend;
+  return record_draw_impl(
+      cmd, render_pass,
+      uint64_t(color_format) | (uint64_t(depth_format) << 32), framebuffer,
+      extent, 1, blends,
+                          draw, clear, 0x1, clear_color, clear_depth, res,
+                          error);
+}
+
+void VulkanDrawRenderer::end_open_render_pass(VkCommandBuffer cmd) {
+  if (impl_) impl_->end_open_rp(cmd);
+}
+
+bool VulkanDrawRenderer::record_draw_mrt(
+    VkCommandBuffer cmd, const HostMultiRenderTarget& mrt,
+    uint32_t attachment_count, const PreparedDraw& draw,
+    const std::array<BlendState, 4>& blends, bool clear, uint32_t clear_mask,
+    const std::array<float, 4>& clear_color, float clear_depth,
+    DrawResources& res, std::string& error) {
+  if (attachment_count == 0 || attachment_count > mrt.color_target_count) {
+    error = "record_draw_mrt: attachment_count fora dos targets criados";
+    return false;
+  }
+  return record_draw_impl(
+      cmd, mrt.render_passes[attachment_count - 1],
+      uint64_t(mrt.color_format) | (uint64_t(mrt.depth_format) << 32),
+      mrt.framebuffers[attachment_count - 1], mrt.extent,
+                          attachment_count, blends, draw, clear, clear_mask,
+                          clear_color, clear_depth, res, error);
+}
+
+bool VulkanDrawRenderer::record_draw_impl(
+    VkCommandBuffer cmd, VkRenderPass render_pass, uint64_t rp_signature,
+    VkFramebuffer framebuffer,
+    VkExtent2D extent, uint32_t attachment_count,
+    const std::array<BlendState, 4>& blends, const PreparedDraw& draw,
+    bool clear, uint32_t clear_mask,
+    const std::array<float, 4>& clear_color, float clear_depth,
+    DrawResources& res, std::string& error) {
+  auto& im = *impl_;
+  if (!im.device) { error = "record_draw sem attach"; return false; }
+  ++im.draw_counter;
+  const int64_t rt0 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if ((Impl::diag_flags() & 64) && im.draw_counter % 10000 == 0) {
+    uint64_t cap = 0, retired = 0;
+    for (auto& sl : im.scratch_slots) {
+      cap += sl.cap;
+      for (auto& r : sl.retired) (void)r, retired += 1;
+    }
+    std::fprintf(stderr,
+        "DIAG_MEM draws=%llu pipelines=%zu modules=%zu layouts=%zu "
+        "set_layouts=%zu tex_cache=%zu tex_seen=%zu scratch_cap_mb=%llu "
+        "retired=%llu grows=%llu allocs=%llu\n",
+        (unsigned long long)im.draw_counter, im.pipelines.size(),
+        im.modules.size(), im.layouts.size(), im.set_layouts.size(),
+        im.tex_cache.size(), im.tex_seen.size(),
+        (unsigned long long)(cap >> 20), (unsigned long long)retired,
+        (unsigned long long)im.scratch_grows,
+        (unsigned long long)im.scratch_allocs);
+  }
+  if (Impl::scratch_on() && !im.batch_mode) {
+    im.scratch_reset_slot(im.slot());
+  }
+  const DrawState& st = draw.state;
+  if (draw.pixel_shader.color_export_mask >> attachment_count) {
+    error = "PS exporta oC" +
+            std::to_string(31 - __builtin_clz(draw.pixel_shader.color_export_mask)) +
+            " mas render pass tem " + std::to_string(attachment_count) +
+            " color attachment(s) (MRT requer record_draw_mrt)";
+    return false;
+  }
+
+  // Rodada38: buffer de indices reusado entre draws (record roda na
+  // thread worker; capacidade fica no maior draw visto).
+  static thread_local std::vector<uint32_t> indices;
+  indices.clear();
+  VkPrimitiveTopology topology;
+  bool restart = false;
+  // Rectangle list gera vértice sintético: vertex_data efetivo é cópia
+  // expandida; demais primitivas usam o vertex_data do draw direto.
+  std::vector<std::vector<std::array<float, 4>>> rect_vertex_data;
+  const std::vector<std::vector<std::array<float, 4>>>* vertex_data =
+      &draw.vertex_data;
+  if (draw.packet.prim_type == 8 &&
+      !draw.vertex_shader.ssbo_fetches.empty()) {
+    // Vertice sintetico do rectangle list nao tem indice guest:
+    // gl_VertexIndex dele nao corresponde ao r0.x do hardware.
+    error = "rectangle list com vfetch calculado (SSBO) nao suportado";
+    return false;
+  }
+  if (draw.packet.prim_type == 8) {
+    topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (!expand_rectangle_list(draw, rect_vertex_data, indices, error))
+      return false;
+    vertex_data = &rect_vertex_data;
+  } else if (!expand_primitives(draw.packet, st, draw.indices, indices,
+                                topology, restart, error)) {
+    return false;
+  }
+
+  const int64_t rt1 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.rt_expand_ns += uint64_t(rt1 - rt0);
+  // --- módulos/pipeline (cache por hash de ucode+estado+topologia+RT formats)
+  // Alpha test vira variante do módulo PS (discard injetado); a chave do
+  // cache inclui func/ref p/ não reusar módulo sem/com teste errado.
+  const bool alpha_test = st.raster.alpha_test && st.raster.alpha_func != 7 &&
+                          !((Impl::diag_flags() & 32) && draw.sequence >= 250);
+  // Rodada23 integrador: alpha_ref via push constant; variante de
+  // modulo/pipeline so por func (antes: por valor float do fade,
+  // leak de pipelines ate OOM).
+  const uint64_t alpha_key = alpha_test ? st.raster.alpha_func : 0;
+  auto get_module = [&](const TranslatedShader& sh, uint64_t variant_key,
+                        const std::vector<uint32_t>* spirv_override,
+                        VkShaderModule& mod) {
+    const uint64_t key =
+        sh.ucode_hash ^ (uint64_t(sh.stage) << 63) ^ (variant_key * 1099511628211ull);
+    auto it = im.modules.find(key);
+    if (it != im.modules.end()) { mod = it->second; return true; }
+    const std::vector<uint32_t>& spirv = spirv_override ? *spirv_override : *sh.spirv;
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = spirv.size() * 4;
+    info.pCode = spirv.data();
+    if (!vk_ok(vkCreateShaderModule(im.device, &info, nullptr, &mod),
+               "vkCreateShaderModule", error))
+      return false;
+    im.modules[key] = mod;
+    return true;
+  };
+  VkShaderModule vs_mod, ps_mod;
+  std::vector<uint32_t> ps_spirv_alpha;
+  const std::vector<uint32_t>* ps_override = nullptr;
+  // Rodada35: alpha SPIRV so no miss do modulo (antes copiava/
+  // reescrevia o SPIRV inteiro todo draw com alpha_test).
+  if (alpha_test) {
+    const uint64_t key = draw.pixel_shader.ucode_hash ^
+        (uint64_t(draw.pixel_shader.stage) << 63) ^
+        (alpha_key * 1099511628211ull);
+    if (!im.modules.count(key)) {
+      if (!apply_alpha_test_spirv(*draw.pixel_shader.spirv,
+                                  st.raster.alpha_func, ps_spirv_alpha,
+                                  error))
+        return false;
+      ps_override = &ps_spirv_alpha;
+    }
+  }
+  if (!get_module(draw.vertex_shader, 0, nullptr, vs_mod) ||
+      !get_module(draw.pixel_shader, alpha_key, ps_override, ps_mod))
+    return false;
+
+  // descriptor set layout: binding 0 UBO + 1+tf texturas + 33+slot SSBO
+  uint64_t layout_key = 0;
+  for (const auto& t : draw.textures) layout_key |= 1ull << (t.binding % 63);
+  for (const auto& u : draw.vertex_shader.ssbo_fetches)
+    layout_key |= 1ull << (u.binding % 63);
+  VkDescriptorSetLayout set_layout;
+  auto slit = im.set_layouts.find(layout_key);
+  if (slit != im.set_layouts.end()) {
+    set_layout = slit->second;
+  } else {
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    bindings.push_back({0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        nullptr});
+    for (const auto& t : draw.textures)
+      bindings.push_back({t.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                          1,
+                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                          nullptr});
+    for (const auto& u : draw.vertex_shader.ssbo_fetches)
+      bindings.push_back({u.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                          VK_SHADER_STAGE_VERTEX_BIT, nullptr});
+    VkDescriptorSetLayoutCreateInfo info{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    info.bindingCount = uint32_t(bindings.size());
+    info.pBindings = bindings.data();
+    if (!vk_ok(vkCreateDescriptorSetLayout(im.device, &info, nullptr,
+                                           &set_layout),
+               "vkCreateDescriptorSetLayout", error))
+      return false;
+    im.set_layouts[layout_key] = set_layout;
+  }
+  VkPipelineLayout pipe_layout;
+  auto plit = im.layouts.find(layout_key);
+  if (plit != im.layouts.end()) {
+    pipe_layout = plit->second;
+  } else {
+    VkPushConstantRange pc_range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+    VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    info.setLayoutCount = 1;
+    info.pSetLayouts = &set_layout;
+    info.pushConstantRangeCount = 1;
+    info.pPushConstantRanges = &pc_range;
+    if (!vk_ok(vkCreatePipelineLayout(im.device, &info, nullptr, &pipe_layout),
+               "vkCreatePipelineLayout", error))
+      return false;
+    im.layouts[layout_key] = pipe_layout;
+  }
+
+  uint64_t pipe_key = draw.vertex_shader.ucode_hash * 1099511628211ull ^
+                      draw.pixel_shader.ucode_hash ^
+                      (uint64_t(topology) << 40) ^ (uint64_t(restart) << 41) ^
+                      (uint64_t(st.blend.enable) << 42) ^
+                      (uint64_t(st.depth_stencil.depth_test) << 43) ^
+                      (uint64_t(st.depth_stencil.depth_write) << 44) ^
+                      (uint64_t(st.depth_stencil.stencil_test) << 45) ^
+                      (uint64_t(st.raster.cull_front) << 46) ^
+                      (uint64_t(st.raster.cull_back) << 47) ^
+                      (uint64_t(st.raster.front_cw) << 48) ^
+                      rp_signature;
+  // Rodada23 integrador: pipe_key usava o PONTEIRO do VkRenderPass;
+  // superficies aux recriadas (LRU cap12) geravam render pass novo
+  // p/ o mesmo estado = pipeline novo por superficie, leak ate OOM
+  // (pipelines +470/10k draws pos-video). Compatibilidade de render
+  // pass p/ pipeline = formatos/contagem de attachments (assinatura
+  // acima + attachment_count misturado abaixo).
+  // Estado fino entra no hash via mistura dos registradores relevantes:
+  auto mix = [&](uint64_t v) { pipe_key = (pipe_key ^ v) * 1099511628211ull; };
+  mix(attachment_count);
+  mix(alpha_key);
+  for (uint32_t i = 0; i < attachment_count; ++i) {
+    const BlendState& b = blends[i];
+    mix(b.src_color | (uint64_t(b.dst_color) << 8) |
+        (uint64_t(b.op_color) << 16) | (uint64_t(b.src_alpha) << 24) |
+        (uint64_t(b.dst_alpha) << 32) | (uint64_t(b.op_alpha) << 40) |
+        (uint64_t(b.write_mask) << 48) | (uint64_t(b.enable) << 56));
+  }
+  mix(st.depth_stencil.depth_func | (uint64_t(st.depth_stencil.stencil_func) << 8) |
+      (uint64_t(st.depth_stencil.stencil_fail) << 16) |
+      (uint64_t(st.depth_stencil.stencil_zpass) << 24) |
+      (uint64_t(st.depth_stencil.stencil_zfail) << 32));
+  // Rodada28: estado de pipeline que faltava na chave (reuso com
+  // stencil ref/mask/backface, blend constants ou frontFace de
+  // viewport Y positivo errados p/ o mesmo shader+estado fino).
+  {
+    const auto& ds = st.depth_stencil;
+    mix(uint64_t(ds.stencil_backface) |
+        (uint64_t(ds.stencil_func_bf) << 8) |
+        (uint64_t(ds.stencil_fail_bf) << 16) |
+        (uint64_t(ds.stencil_zpass_bf) << 24) |
+        (uint64_t(ds.stencil_zfail_bf) << 32) |
+        (uint64_t(ds.stencil_ref) << 40) |
+        (uint64_t(ds.stencil_mask) << 48) |
+        (uint64_t(ds.stencil_write_mask) << 56));
+    mix(uint64_t(ds.stencil_ref_bf) | (uint64_t(ds.stencil_mask_bf) << 8) |
+        (uint64_t(ds.stencil_write_mask_bf) << 16) |
+        (uint64_t(st.viewport.height < 0) << 24));
+    uint32_t bc[4];
+    std::memcpy(bc, st.blend.constant.data(), 16);
+    mix(uint64_t(bc[0]) | (uint64_t(bc[1]) << 32));
+    mix(uint64_t(bc[2]) | (uint64_t(bc[3]) << 32));
+    for (const auto& use : draw.vertex_shader.vertex_fetches)
+      mix(0xA77u + use.location);
+    mix(layout_key);
+    if (draw.sequence >= 250) {
+      const uint64_t diag = Impl::diag_flags() & 31;
+      mix(0xD1A6u + diag);
+    }
+  }
+  mix(draw.vertex_shader.vertex_fetches.size());
+  mix(draw.vertex_shader.ssbo_fetches.size() + 0x5353424full);
+
+  VkPipeline pipeline;
+  auto pit = im.pipelines.find(pipe_key);
+  if (pit != im.pipelines.end()) {
+    pipeline = pit->second;
+  } else {
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = ps_mod;
+    stages[1].pName = "main";
+
+    std::vector<VkVertexInputBindingDescription> vb;
+    std::vector<VkVertexInputAttributeDescription> va;
+    for (const auto& use : draw.vertex_shader.vertex_fetches) {
+      vb.push_back({use.location, 16, VK_VERTEX_INPUT_RATE_VERTEX});
+      va.push_back({use.location, use.location,
+                    VK_FORMAT_R32G32B32A32_SFLOAT, 0});
+    }
+    VkPipelineVertexInputStateCreateInfo vi{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = uint32_t(vb.size());
+    vi.pVertexBindingDescriptions = vb.data();
+    vi.vertexAttributeDescriptionCount = uint32_t(va.size());
+    vi.pVertexAttributeDescriptions = va.data();
+
+    VkPipelineInputAssemblyStateCreateInfo ia{
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = topology;
+    ia.primitiveRestartEnable = restart ? VK_TRUE : VK_FALSE;
+
+    VkPipelineViewportStateCreateInfo vp{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rs{
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = ((Impl::diag_flags() & 1) && draw.sequence >= 250) ? VK_CULL_MODE_NONE
+                  : (st.raster.cull_front && st.raster.cull_back)
+                      ? VK_CULL_MODE_FRONT_AND_BACK
+                  : st.raster.cull_front ? VK_CULL_MODE_FRONT_BIT
+                  : st.raster.cull_back  ? VK_CULL_MODE_BACK_BIT
+                                         : VK_CULL_MODE_NONE;
+    // Guest front CW (D3D) com viewport Y negativo inverte winding no
+    // framebuffer; Vulkan frontFace é em framebuffer space.
+    const bool y_flipped = st.viewport.height < 0;
+    const bool front_cw_fb = st.raster.front_cw != y_flipped;
+    rs.frontFace = front_cw_fb ? VK_FRONT_FACE_CLOCKWISE
+                               : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo ds{
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    // Diag rodada18 frente B: F1_DIAG_NO_DEPTH=1 desliga o depth test
+    // p/ discriminar quad de video YUV que nao altera o RT (depth
+    // func=6 GREATER_EQUAL, z=1, clear nosso=1.0).
+    ds.depthTestEnable =
+        (st.depth_stencil.depth_test && !((Impl::diag_flags() & 16) && draw.sequence >= 250))
+            ? VK_TRUE
+            : VK_FALSE;
+    ds.depthWriteEnable = st.depth_stencil.depth_write ? VK_TRUE : VK_FALSE;
+    ds.depthCompareOp = compare_op(st.depth_stencil.depth_func);
+    ds.stencilTestEnable =
+        (st.depth_stencil.stencil_test && !((Impl::diag_flags() & 2) && draw.sequence >= 250))
+            ? VK_TRUE
+            : VK_FALSE;
+    auto stencil_state = [&](bool bf) {
+      VkStencilOpState s{};
+      s.failOp = stencil_op(bf ? st.depth_stencil.stencil_fail_bf
+                                : st.depth_stencil.stencil_fail);
+      s.passOp = stencil_op(bf ? st.depth_stencil.stencil_zpass_bf
+                                : st.depth_stencil.stencil_zpass);
+      s.depthFailOp = stencil_op(bf ? st.depth_stencil.stencil_zfail_bf
+                                     : st.depth_stencil.stencil_zfail);
+      s.compareOp = compare_op(bf ? st.depth_stencil.stencil_func_bf
+                                   : st.depth_stencil.stencil_func);
+      s.compareMask = bf ? st.depth_stencil.stencil_mask_bf
+                         : st.depth_stencil.stencil_mask;
+      s.writeMask = bf ? st.depth_stencil.stencil_write_mask_bf
+                       : st.depth_stencil.stencil_write_mask;
+      s.reference = bf ? st.depth_stencil.stencil_ref_bf
+                       : st.depth_stencil.stencil_ref;
+      return s;
+    };
+    ds.front = stencil_state(false);
+    ds.back = stencil_state(st.depth_stencil.stencil_backface);
+
+    bool ok = true;
+    std::array<VkPipelineColorBlendAttachmentState, 4> blend_atts{};
+    for (uint32_t i = 0; i < attachment_count; ++i) {
+      const BlendState& b = blends[i];
+      VkPipelineColorBlendAttachmentState& att = blend_atts[i];
+      att.blendEnable =
+          (b.enable && !((Impl::diag_flags() & 4) && draw.sequence >= 250)) ? VK_TRUE : VK_FALSE;
+      att.srcColorBlendFactor = blend_factor(b.src_color, ok);
+      att.dstColorBlendFactor = blend_factor(b.dst_color, ok);
+      att.colorBlendOp = blend_op(b.op_color, ok);
+      att.srcAlphaBlendFactor = blend_factor(b.src_alpha, ok);
+      att.dstAlphaBlendFactor = blend_factor(b.dst_alpha, ok);
+      att.alphaBlendOp = blend_op(b.op_alpha, ok);
+      att.colorWriteMask =
+          ((Impl::diag_flags() & 8) && draw.sequence >= 250) ? 0xFu : b.write_mask;
+    }
+    if (!ok) { error = "blend factor/op Xenos desconhecido"; return false; }
+    VkPipelineColorBlendStateCreateInfo cb{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = attachment_count;
+    cb.pAttachments = blend_atts.data();
+    std::memcpy(cb.blendConstants, st.blend.constant.data(), 16);
+
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn_info{
+        VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn_info.dynamicStateCount = 2;
+    dyn_info.pDynamicStates = dyn;
+
+    VkGraphicsPipelineCreateInfo info{
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vi;
+    info.pInputAssemblyState = &ia;
+    info.pViewportState = &vp;
+    info.pRasterizationState = &rs;
+    info.pMultisampleState = &ms;
+    info.pDepthStencilState = &ds;
+    info.pColorBlendState = &cb;
+    info.pDynamicState = &dyn_info;
+    info.layout = pipe_layout;
+    info.renderPass = render_pass;
+    info.subpass = 0;
+    if (!vk_ok(vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1, &info,
+                                         nullptr, &pipeline),
+               "vkCreateGraphicsPipelines", error))
+      return false;
+    im.pipelines[pipe_key] = pipeline;
+  }
+
+  const int64_t rt2 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.rt_pipe_ns += uint64_t(rt2 - rt1);
+  // --- uploads
+  // UBO: c[512] (VS+PS) sempre; +160 B de bool_loop[40] (offset 8192) quando
+  // algum shader do draw usa b#/i# (v194 wiring — sem isso b#/i# liam
+  // fora do buffer/zero no caminho integrado).
+  const bool uses_bool_loop = draw.vertex_shader.uses_bool_loop_constants ||
+                              draw.pixel_shader.uses_bool_loop_constants;
+  const VkDeviceSize ubo_size =
+      sizeof(draw.alu_constants) +
+      (uses_bool_loop ? sizeof(draw.bool_loop_constants) : 0);
+  Impl::SubAlloc ubo_buf;
+  // Rodada21 frente B: copia direto p/ o scratch mapeado (sem vector
+  // intermediario de 8KB + segunda copia por draw). F1_RECORD_DIRECT=0
+  // volta ao caminho com ubo_data (A/B mesmo binario).
+  static const bool record_direct = [] {
+    const char* e = std::getenv("F1_RECORD_DIRECT");
+    return !e || std::strcmp(e, "0") != 0;
+  }();
+  if (record_direct && Impl::scratch_on()) {
+    if (!im.suballoc(ubo_size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr,
+                     res, ubo_buf, error))
+      return false;
+    uint8_t* dst = static_cast<uint8_t*>(ubo_buf.mapped);
+    std::memcpy(dst, draw.alu_constants, sizeof(draw.alu_constants));
+    if (uses_bool_loop)
+      std::memcpy(dst + sizeof(draw.alu_constants),
+                  draw.bool_loop_constants.data(),
+                  sizeof(draw.bool_loop_constants));
+  } else {
+    std::vector<uint8_t> ubo_data(static_cast<size_t>(ubo_size));
+    std::memcpy(ubo_data.data(), draw.alu_constants,
+                sizeof(draw.alu_constants));
+    if (uses_bool_loop)
+      std::memcpy(ubo_data.data() + sizeof(draw.alu_constants),
+                  draw.bool_loop_constants.data(),
+                  sizeof(draw.bool_loop_constants));
+    if (!im.suballoc(ubo_size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                     ubo_data.data(), res, ubo_buf, error))
+      return false;
+  }
+  std::vector<Impl::SubAlloc> vertex_buffers;
+  for (size_t loc = 0; loc < vertex_data->size(); ++loc) {
+    Impl::SubAlloc buf;
+    const auto& data = (*vertex_data)[loc];
+    if (!im.suballoc(data.size() * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                     data.data(), res, buf, error))
+      return false;
+    vertex_buffers.push_back(buf);
+  }
+  std::vector<Impl::SubAlloc> ssbo_buffers;
+  std::vector<VkDeviceSize> ssbo_sizes;
+  if (draw.ssbo_data.size() != draw.vertex_shader.ssbo_fetches.size()) {
+    error = "ssbo_data nao paralelo aos ssbo_fetches do VS";
+    return false;
+  }
+  {
+    // Slots com o mesmo shared_ptr (dedup do backend) ou mesma fonte
+    // lazy (addr/size/endian) sobem 1x so.
+    std::map<uint64_t, Impl::SubAlloc> uploaded;
+    for (size_t i = 0; i < draw.ssbo_data.size(); ++i) {
+      const auto& data_ptr = draw.ssbo_data[i];
+      const PreparedDraw::SsboSource src =
+          i < draw.ssbo_sources.size() ? draw.ssbo_sources[i]
+                                       : PreparedDraw::SsboSource{};
+      const bool lazy = !data_ptr && src.valid;
+      if (!lazy && (!data_ptr || data_ptr->empty())) {
+        error = "vfetch SSBO com buffer vazio";
+        return false;
+      }
+      const uint32_t size_dw =
+          lazy ? src.size_dwords : uint32_t(data_ptr->size());
+      const uint64_t key =
+          lazy ? ((uint64_t(src.guest_address) << 32) |
+                  (uint64_t(src.size_dwords) << 2) |
+                  uint64_t(uint32_t(src.endian) & 3))
+               : uint64_t(reinterpret_cast<uintptr_t>(data_ptr.get()));
+      auto it = uploaded.find(key);
+      if (it == uploaded.end()) {
+        Impl::SubAlloc buf;
+        const uint64_t content_key =
+            i < draw.ssbo_keys.size() ? draw.ssbo_keys[i] : 0;
+        if (!lazy && content_key && Impl::ssbo_cache_on()) {
+          std::string cache_error;
+          const VkBuffer cached = im.ssbo_cache_get(
+              content_key, data_ptr->data(), size_dw * 4ull,
+              cache_error);
+          if (cached) buf = {cached, 0, nullptr};
+        }
+        if (buf.buf) {
+          // hit/admissao no cache persistente: sem upload
+        } else if (!lazy) {
+          if (!im.suballoc(size_dw * 4ull,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           data_ptr->data(), res, buf, error))
+            return false;
+        } else if (Impl::scratch_on()) {
+          // Rodada23: guest -> scratch mapeado direto + endian
+          // in-place (1 copia; era read+swap no prepare e memcpy
+          // aqui). Falha de leitura = erro de record nomeado.
+          if (!im.ssbo_reader) {
+            error = "vfetch SSBO lazy sem reader injetado";
+            return false;
+          }
+          if (!im.suballoc(size_dw * 4ull,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nullptr,
+                           res, buf, error))
+            return false;
+          // Staging cacheado em chunks: swap in-place direto no
+          // scratch mapeado faz read-modify-write em memoria
+          // host-visible (write-combined no lavapipe: record
+          // 26->92us/draw no A/B VM r23b). Ler+swap no staging e
+          // memcpy write-only p/ o scratch volta ao custo legado
+          // sem alloc/snapshot de 360KB por draw no prepare.
+          static thread_local std::vector<uint32_t> staging;
+          constexpr uint32_t kChunkDw = 65536;  // 256KB
+          if (staging.size() < kChunkDw) staging.resize(kChunkDw);
+          uint8_t* dst = static_cast<uint8_t*>(buf.mapped);
+          for (uint32_t done = 0; done < size_dw;) {
+            const uint32_t n = std::min(kChunkDw, size_dw - done);
+            if (!im.ssbo_reader(
+                    (src.guest_address + done * 4u) & 0x1FFFFFFFu,
+                    std::span<std::byte>(
+                        reinterpret_cast<std::byte*>(staging.data()),
+                        n * 4ull))) {
+              error = "vfetch SSBO: leitura guest fora de range (addr=0x" +
+                      std::to_string(src.guest_address) + ")";
+              return false;
+            }
+            if (src.endian != Endian::kNone)
+              for (uint32_t d = 0; d < n; ++d)
+                staging[d] = gpu_swap32(staging[d], src.endian);
+            std::memcpy(dst + done * 4ull, staging.data(), n * 4ull);
+            done += n;
+          }
+        } else {
+          // Scratch desligado (A/B legado): snapshot temporario.
+          std::vector<uint32_t> tmp(size_dw);
+          if (!im.ssbo_reader ||
+              !im.ssbo_reader(
+                  src.guest_address & 0x1FFFFFFFu,
+                  std::span<std::byte>(
+                      reinterpret_cast<std::byte*>(tmp.data()),
+                      size_dw * 4ull))) {
+            error = "vfetch SSBO lazy sem reader/leitura guest";
+            return false;
+          }
+          if (src.endian != Endian::kNone)
+            for (auto& d : tmp) d = gpu_swap32(d, src.endian);
+          if (!im.suballoc(size_dw * 4ull,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, tmp.data(),
+                           res, buf, error))
+            return false;
+        }
+        it = uploaded.emplace(key, buf).first;
+      }
+      ssbo_buffers.push_back(it->second);
+      ssbo_sizes.push_back(size_dw * 4ull);
+    }
+  }
+  Impl::SubAlloc index_buf;
+  if (!indices.empty() &&
+      !im.suballoc(indices.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                   indices.data(), res, index_buf, error))
+    return false;
+
+  const int64_t rt3 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.rt_upload_ns += uint64_t(rt3 - rt2);
+  struct TexRes { VkImageView view; VkSampler sampler; uint32_t binding; };
+  // Rodada40: array fixo (tf<=32) sem alloc por draw.
+  TexRes tex_res_buf[32];
+  size_t tex_res_n = 0;
+  struct TexResVec {
+    TexRes* buf; size_t& n;
+    void push_back(TexRes t) { if (n < 32) buf[n++] = t; }
+    size_t size() const { return n; }
+    TexRes& operator[](size_t i) { return buf[i]; }
+    const TexRes& operator[](size_t i) const { return buf[i]; }
+    TexRes* begin() { return buf; } TexRes* end() { return buf + n; }
+    const TexRes* begin() const { return buf; }
+    const TexRes* end() const { return buf + n; }
+  } tex_res{tex_res_buf, tex_res_n};
+  for (const auto& tex : draw.textures) {
+    // Rodada31 frente A: textura alias de resolve. Copia pendente
+    // gravada aqui (apos os draws anteriores do batch, antes do
+    // renderpass que amostra): sem fence, sem CPU. Fonte em
+    // TRANSFER_SRC (contrato pos-renderpass), alias -> SHADER_READ.
+    if (tex.host_alias_key) {
+      auto ait = im.host_aliases.find(tex.host_alias_key);
+      if (ait == im.host_aliases.end() || !ait->second.src) {
+        error = "host alias sem fonte registrada dest=0x" +
+                std::to_string(tex.host_alias_key);
+        return false;
+      }
+      auto& a = ait->second;
+      if (!a.image) {
+        VkImageView dummy = VK_NULL_HANDLE;
+        if (!im.make_image(a.width, a.height, a.format,
+                           VK_IMAGE_USAGE_SAMPLED_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, a.image,
+                           a.memory, dummy, VK_IMAGE_ASPECT_COLOR_BIT,
+                           error))
+          return false;
+        vkDestroyImageView(im.device, dummy, nullptr);
+      }
+      if (a.pending_copy) {
+        im.end_open_rp(cmd);  // transfer fora de render pass
+        VkImageMemoryBarrier barrier{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.oldLayout = a.ever_copied
+                                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = a.image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barrier.srcAccessMask =
+            a.ever_copied ? VK_ACCESS_SHADER_READ_BIT : 0;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            a.ever_copied ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+                          : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+            &barrier);
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.srcOffset = {a.src_x, a.src_y, 0};
+        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.extent = {a.width, a.height, 1};
+        vkCmdCopyImage(cmd, a.src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       a.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                       &copy);
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &barrier);
+        a.pending_copy = false;
+        a.ever_copied = true;
+        ++im.alias_copies;
+        if (im.alias_copies % 600 == 0)
+          std::fprintf(stderr,
+                       "R31A_ALIAS_VK copies=%llu samples=%llu dests=%zu\n",
+                       (unsigned long long)im.alias_copies,
+                       (unsigned long long)im.alias_samples,
+                       im.host_aliases.size());
+      }
+      ++im.alias_samples;
+      // Swizzle composto: decode daria canais [B,G,R,A] (sem
+      // dest_swap) e o view legado aplicava o swizzle da fetch sobre
+      // eles; a alias amostra [R,G,B,A] do RT. perm mapeia indice
+      // decodificado -> indice alias.
+      const uint32_t perm[4] = {2, 1, 0, 3};
+      uint32_t comp_swizzle = 0;
+      for (uint32_t comp = 0; comp < 4; ++comp) {
+        uint32_t s = (tex.constant.swizzle >> (3 * comp)) & 7;
+        if (tex.host_alias_decoded_bgra && s < 4) s = perm[s];
+        comp_swizzle |= s << (3 * comp);
+      }
+      const uint64_t vkey =
+          (uint64_t(tex.host_alias_key) << 32) |
+          (uint64_t(comp_swizzle) << 12) |
+          (uint64_t(tex.constant.mag_filter & 1) << 11) |
+          (uint64_t(tex.constant.min_filter & 1) << 10) |
+          (uint64_t(tex.constant.clamp[0] & 7) << 7) |
+          (uint64_t(tex.constant.clamp[1] & 7) << 4) |
+          (uint64_t(tex.constant.clamp[2] & 7) << 1) |
+          uint64_t(tex.host_alias_decoded_bgra ? 1 : 0);
+      auto vit = im.alias_views.find(vkey);
+      if (vit == im.alias_views.end()) {
+        auto swz = [&](uint32_t comp) {
+          switch ((comp_swizzle >> (3 * comp)) & 7) {
+            case 0: return VK_COMPONENT_SWIZZLE_R;
+            case 1: return VK_COMPONENT_SWIZZLE_G;
+            case 2: return VK_COMPONENT_SWIZZLE_B;
+            case 3: return VK_COMPONENT_SWIZZLE_A;
+            case 4: return VK_COMPONENT_SWIZZLE_ZERO;
+            default: return VK_COMPONENT_SWIZZLE_ONE;
+          }
+        };
+        VkImageViewCreateInfo vinfo{
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vinfo.image = a.image;
+        vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vinfo.format = a.format;
+        vinfo.components = {swz(0), swz(1), swz(2), swz(3)};
+        vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view;
+        if (!vk_ok(vkCreateImageView(im.device, &vinfo, nullptr, &view),
+                   "vkCreateImageView(alias)", error))
+          return false;
+        VkSamplerCreateInfo sinfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sinfo.magFilter = tex.constant.mag_filter == 1
+                              ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sinfo.minFilter = tex.constant.min_filter == 1
+                              ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sinfo.addressModeU = clamp_mode(tex.constant.clamp[0]);
+        sinfo.addressModeV = clamp_mode(tex.constant.clamp[1]);
+        sinfo.addressModeW = clamp_mode(tex.constant.clamp[2]);
+        sinfo.minLod = 0.0f;
+        sinfo.maxLod = 0.0f;  // alias so tem nivel base
+        sinfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        VkSampler sampler;
+        if (!vk_ok(vkCreateSampler(im.device, &sinfo, nullptr, &sampler),
+                   "vkCreateSampler(alias)", error)) {
+          vkDestroyImageView(im.device, view, nullptr);
+          return false;
+        }
+        vit = im.alias_views.emplace(vkey, Impl::AliasViewSampler{view, sampler}).first;
+      }
+      tex_res.push_back({vit->second.view, vit->second.sampler, tex.binding});
+      continue;
+    }
+    // Rodada33 frente B: textura do stash de resolve. Imagem
+    // persistente por dest; re-upload so na mudanca de geracao.
+    // Sem espaco no LRU (tudo recente) cai p/ o upload legado abaixo
+    // (imagem por draw), sem marcar a geracao como subida.
+    if (tex.stash_key) {
+      const auto& levels = tex.decoded ? tex.decoded->levels
+                                       : tex.mip_levels;
+      if (levels.empty() || levels[0].level != 0 ||
+          levels[0].width != tex.constant.width ||
+          levels[0].height != tex.constant.height ||
+          levels[0].rgba.size() !=
+              size_t(tex.constant.width) * tex.constant.height * 4) {
+        error = "stash: nivel base inconsistente dest=0x" +
+                std::to_string(tex.stash_key);
+        return false;
+      }
+      auto sit = im.stash_images.find(tex.stash_key);
+      if (sit != im.stash_images.end() &&
+          (sit->second.width != tex.constant.width ||
+           sit->second.height != tex.constant.height)) {
+        std::fprintf(stderr,
+                     "R32B_STASH_RECREATE dest=0x%08x %ux%u -> %ux%u\n",
+                     tex.stash_key, sit->second.width, sit->second.height,
+                     tex.constant.width, tex.constant.height);
+        vkDeviceWaitIdle(im.device);
+        im.stash_image_bytes -= sit->second.bytes;
+        im.destroy_stash_image(sit->second);
+        im.stash_images.erase(sit);
+        ++im.stash_recreate;
+        sit = im.stash_images.end();
+      }
+      if (sit == im.stash_images.end()) {
+        const uint64_t bytes =
+            uint64_t(tex.constant.width) * tex.constant.height * 4;
+        if (bytes <= Impl::stash_max_bytes() &&
+            im.stash_make_room(bytes, tex.stash_key)) {
+          Impl::StashImage entry;
+          entry.width = tex.constant.width;
+          entry.height = tex.constant.height;
+          entry.bytes = bytes;
+          VkImageView dummy = VK_NULL_HANDLE;
+          if (!im.make_image(entry.width, entry.height,
+                             VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, entry.image,
+                             entry.memory, dummy, VK_IMAGE_ASPECT_COLOR_BIT,
+                             error))
+            return false;
+          vkDestroyImageView(im.device, dummy, nullptr);
+          sit = im.stash_images.emplace(tex.stash_key, std::move(entry))
+                    .first;
+          im.stash_image_bytes += bytes;
+        }
+      }
+      if (sit != im.stash_images.end()) {
+        auto& e = sit->second;
+        e.last_used_draw = im.draw_counter;
+        if (!e.ever_uploaded ||
+            e.uploaded_generation != tex.stash_generation) {
+          im.end_open_rp(cmd);  // transfer fora de render pass
+          Impl::SubAlloc staging;
+          if (!im.suballoc(levels[0].rgba.size(),
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           levels[0].rgba.data(), res, staging, error))
+            return false;
+          VkImageMemoryBarrier barrier{
+              VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+          barrier.oldLayout = e.ever_uploaded
+                                  ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                  : VK_IMAGE_LAYOUT_UNDEFINED;
+          barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          barrier.image = e.image;
+          barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          barrier.srcAccessMask =
+              e.ever_uploaded ? VK_ACCESS_SHADER_READ_BIT : 0;
+          barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          vkCmdPipelineBarrier(
+              cmd,
+              e.ever_uploaded ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)
+                              : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+              &barrier);
+          VkBufferImageCopy copy{};
+          copy.bufferOffset = staging.off;
+          copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+          copy.imageExtent = {e.width, e.height, 1};
+          vkCmdCopyBufferToImage(cmd, staging.buf, e.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                 &copy);
+          barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+          vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                               0, 0, nullptr, 0, nullptr, 1, &barrier);
+          e.ever_uploaded = true;
+          e.uploaded_generation = tex.stash_generation;
+          ++im.stash_uploads;
+        } else {
+          ++im.stash_reuse;
+        }
+        if ((im.stash_uploads + im.stash_reuse) % 6000 == 0)
+          std::fprintf(stderr,
+                       "R32B_STASH_VK uploads=%llu reuse=%llu dests=%zu "
+                       "MB=%llu evict=%llu recreate=%llu\n",
+                       (unsigned long long)im.stash_uploads,
+                       (unsigned long long)im.stash_reuse,
+                       im.stash_images.size(),
+                       (unsigned long long)(im.stash_image_bytes >> 20),
+                       (unsigned long long)im.stash_evict,
+                       (unsigned long long)im.stash_recreate);
+        const uint64_t vkey =
+            (uint64_t(tex.constant.swizzle) << 12) |
+            (uint64_t(tex.constant.mag_filter & 1) << 11) |
+            (uint64_t(tex.constant.min_filter & 1) << 10) |
+            (uint64_t(tex.constant.clamp[0] & 7) << 7) |
+            (uint64_t(tex.constant.clamp[1] & 7) << 4) |
+            (uint64_t(tex.constant.clamp[2] & 7) << 1);
+        auto vit = e.views.find(vkey);
+        if (vit == e.views.end()) {
+          auto swz = [&](uint32_t comp) {
+            switch ((tex.constant.swizzle >> (3 * comp)) & 7) {
+              case 0: return VK_COMPONENT_SWIZZLE_R;
+              case 1: return VK_COMPONENT_SWIZZLE_G;
+              case 2: return VK_COMPONENT_SWIZZLE_B;
+              case 3: return VK_COMPONENT_SWIZZLE_A;
+              case 4: return VK_COMPONENT_SWIZZLE_ZERO;
+              default: return VK_COMPONENT_SWIZZLE_ONE;
+            }
+          };
+          VkImageViewCreateInfo vinfo{
+              VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+          vinfo.image = e.image;
+          vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+          vinfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+          vinfo.components = {swz(0), swz(1), swz(2), swz(3)};
+          vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          VkImageView view;
+          if (!vk_ok(vkCreateImageView(im.device, &vinfo, nullptr, &view),
+                     "vkCreateImageView(stash)", error))
+            return false;
+          VkSamplerCreateInfo sinfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+          sinfo.magFilter = tex.constant.mag_filter == 1
+                                ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+          sinfo.minFilter = tex.constant.min_filter == 1
+                                ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+          sinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+          sinfo.addressModeU = clamp_mode(tex.constant.clamp[0]);
+          sinfo.addressModeV = clamp_mode(tex.constant.clamp[1]);
+          sinfo.addressModeW = clamp_mode(tex.constant.clamp[2]);
+          sinfo.minLod = 0.0f;
+          sinfo.maxLod = 0.0f;  // stash so tem nivel base (lookup exige)
+          sinfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+          VkSampler sampler;
+          if (!vk_ok(vkCreateSampler(im.device, &sinfo, nullptr, &sampler),
+                     "vkCreateSampler(stash)", error)) {
+            vkDestroyImageView(im.device, view, nullptr);
+            return false;
+          }
+          vit = e.views.emplace(vkey, Impl::AliasViewSampler{view, sampler})
+                    .first;
+        }
+        tex_res.push_back({vit->second.view, vit->second.sampler,
+                           tex.binding});
+        continue;
+      }
+    }
+    // Rodada19: níveis vêm do cache decodificado (tex.decoded) ou do
+    // caminho legado (mip_levels/rgba). Hit no cache de VkImage pula
+    // criação/upload inteiro; admissão só na 2ª aparição da chave.
+    const std::vector<TextureLevelRgba8>& levels_src =
+        tex.decoded ? tex.decoded->levels : tex.mip_levels;
+    uint32_t level_count = 1;
+    if (!levels_src.empty()) {
+      uint32_t max_level = 0;
+      for (const auto& l : levels_src) max_level = std::max(max_level, l.level);
+      level_count = max_level + 1;
+    }
+    // Rodada35: variante view/sampler na chave (content_key estreita
+    // nao inclui swizzle/clamp/filtro/LOD; entry guarda view+sampler
+    // bakados, reusar com variante errada amostrar errado).
+    uint64_t variant_key = uint64_t(level_count) * 1099511628211ull;
+    {
+      auto mix = [&variant_key](uint64_t v) {
+        variant_key ^= v + 0x9e3779b97f4a7c15ull + (variant_key << 6) +
+                       (variant_key >> 2);
+      };
+      mix(tex.constant.swizzle);
+      mix(tex.constant.clamp[0] | (tex.constant.clamp[1] << 3) |
+          (tex.constant.clamp[2] << 6));
+      mix(tex.constant.mag_filter | (tex.constant.min_filter << 2) |
+          (tex.constant.mip_filter << 4) | (tex.constant.mip_min << 6) |
+          (tex.constant.mip_max << 10));
+      mix(tex.constant.sign[0] | (tex.constant.sign[1] << 2) |
+          (tex.constant.sign[2] << 4) | (tex.constant.sign[3] << 6));
+    }
+    const uint64_t cache_key =
+        (tex.content_key && Impl::tex_cache_on())
+            ? (tex.content_key ^ variant_key)
+            : 0;
+    bool admit_to_cache = false;
+    if (cache_key) {
+      auto it = im.tex_cache.find(cache_key);
+      if (it != im.tex_cache.end()) {
+        ++im.vk_tex_hit;
+        it->second.last_used_draw = im.draw_counter;
+        tex_res.push_back({it->second.view, it->second.sampler, tex.binding});
+        im.tex_cache_maybe_log();
+        continue;
+      }
+      if (im.tex_seen.size() > 4096) im.tex_seen.clear();
+      const uint32_t seen = im.tex_seen[cache_key]++;
+      const uint64_t est_bytes =
+          uint64_t(tex.constant.width) * tex.constant.height * 4 * 4 / 3;
+      if (seen >= 1 && est_bytes <= Impl::kVkTexCacheMaxBytes &&
+          im.tex_cache_make_room(est_bytes)) {
+        admit_to_cache = true;
+        ++im.vk_tex_admit;
+      } else {
+        ++im.vk_tex_bypass;
+      }
+    }
+    // Níveis a subir (v194 wiring): cadeia do backend quando presente;
+    // senão só o base (tex.rgba, caminho legado/teste manual). Níveis
+    // ausentes na cadeia (base ausente/gap) são sintetizados por upscale
+    // nearest do nível presente mais próximo p/ amostragem definida —
+    // nunca nível UNDEFINED amostrado. Sem cópia dos níveis presentes:
+    // data aponta p/ a cadeia (owned só no nível sintetizado).
+    struct LevelUpload {
+      uint32_t level, width, height;
+      const uint8_t* data = nullptr;
+      size_t size = 0;
+      std::vector<uint8_t> owned;
+    };
+    std::vector<LevelUpload> uploads;
+    if (!levels_src.empty()) {
+      for (uint32_t level = 0; level < level_count; ++level) {
+        const uint32_t w = std::max(tex.constant.width >> level, 1u);
+        const uint32_t h = std::max(tex.constant.height >> level, 1u);
+        const TextureLevelRgba8* found = nullptr;
+        const TextureLevelRgba8* nearest = nullptr;
+        for (const auto& l : levels_src) {
+          if (l.level == level) found = &l;
+          if (!nearest || std::abs(int(l.level) - int(level)) <
+                              std::abs(int(nearest->level) - int(level)))
+            nearest = &l;
+        }
+        LevelUpload up;
+        up.level = level;
+        up.width = w;
+        up.height = h;
+        if (found && found->width == w && found->height == h &&
+            found->rgba.size() == size_t(w) * h * 4) {
+          up.data = found->rgba.data();
+          up.size = found->rgba.size();
+        } else if (nearest && !nearest->rgba.empty()) {
+          up.owned.resize(size_t(w) * h * 4);
+          for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+              const uint32_t sx = std::min(x * nearest->width / w,
+                                           nearest->width - 1);
+              const uint32_t sy = std::min(y * nearest->height / h,
+                                           nearest->height - 1);
+              std::memcpy(&up.owned[(size_t(y) * w + x) * 4],
+                          &nearest->rgba[(size_t(sy) * nearest->width + sx) * 4],
+                          4);
+            }
+          up.data = up.owned.data();
+          up.size = up.owned.size();
+        } else {
+          error = "textura sem pixels p/ upload (binding " +
+                  std::to_string(tex.binding) + ")";
+          return false;
+        }
+        uploads.push_back(std::move(up));
+      }
+    } else {
+      if (tex.rgba.size() !=
+          size_t(tex.constant.width) * tex.constant.height * 4) {
+        error = "textura base com tamanho de rgba inconsistente (binding " +
+                std::to_string(tex.binding) + ")";
+        return false;
+      }
+      LevelUpload up;
+      up.level = 0;
+      up.width = tex.constant.width;
+      up.height = tex.constant.height;
+      up.data = tex.rgba.data();
+      up.size = tex.rgba.size();
+      uploads.push_back(std::move(up));
+    }
+
+    VkImage image;
+    VkDeviceMemory mem;
+    VkImageView view;
+    if (!im.make_image(tex.constant.width, tex.constant.height,
+                       VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, image, mem, view,
+                       VK_IMAGE_ASPECT_COLOR_BIT, error, level_count))
+      return false;
+    if (!admit_to_cache) {
+      res.images.push_back(image);
+      res.memories.push_back(mem);
+    }
+    // view com swizzle do fetch constant, cobrindo todos os níveis
+    vkDestroyImageView(im.device, view, nullptr);
+    auto swz = [&](uint32_t comp) {
+      switch ((tex.constant.swizzle >> (3 * comp)) & 7) {
+        case 0: return VK_COMPONENT_SWIZZLE_R;
+        case 1: return VK_COMPONENT_SWIZZLE_G;
+        case 2: return VK_COMPONENT_SWIZZLE_B;
+        case 3: return VK_COMPONENT_SWIZZLE_A;
+        case 4: return VK_COMPONENT_SWIZZLE_ZERO;
+        default: return VK_COMPONENT_SWIZZLE_ONE;
+      }
+    };
+    VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vinfo.image = image;
+    vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vinfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vinfo.components = {swz(0), swz(1), swz(2), swz(3)};
+    vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, 1};
+    if (!vk_ok(vkCreateImageView(im.device, &vinfo, nullptr, &view),
+               "vkCreateImageView(tex)", error)) {
+      if (admit_to_cache) {
+        res.images.push_back(image);
+        res.memories.push_back(mem);
+      }
+      return false;
+    }
+    if (!admit_to_cache) res.image_views.push_back(view);
+
+    // Staging único com todos os níveis concatenados + 1 copy por nível.
+    size_t staging_size = 0;
+    for (const auto& up : uploads) staging_size += up.size;
+    std::vector<VkBufferImageCopy> copies;
+    size_t staging_offset = 0;
+    for (const auto& up : uploads) {
+      VkBufferImageCopy copy{};
+      copy.bufferOffset = staging_offset;
+      copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, up.level, 0, 1};
+      copy.imageExtent = {up.width, up.height, 1};
+      copies.push_back(copy);
+      staging_offset += up.size;
+    }
+    Impl::SubAlloc staging;
+    if (record_direct && Impl::scratch_on()) {
+      if (!im.suballoc(staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       nullptr, res, staging, error))
+        return false;
+      uint8_t* dst = static_cast<uint8_t*>(staging.mapped);
+      size_t off = 0;
+      for (const auto& up : uploads) {
+        std::memcpy(dst + off, up.data, up.size);
+        off += up.size;
+      }
+    } else {
+      std::vector<uint8_t> staging_data(staging_size);
+      size_t off = 0;
+      for (const auto& up : uploads) {
+        std::memcpy(staging_data.data() + off, up.data, up.size);
+        off += up.size;
+      }
+      if (!im.suballoc(staging_data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       staging_data.data(), res, staging, error))
+        return false;
+    }
+    for (auto& copy : copies) copy.bufferOffset += staging.off;
+    im.end_open_rp(cmd);  // transfer fora de render pass
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, 1};
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &barrier);
+    vkCmdCopyBufferToImage(cmd, staging.buf, image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           uint32_t(copies.size()), copies.data());
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    VkSamplerCreateInfo sinfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sinfo.magFilter = tex.constant.mag_filter == 1 ? VK_FILTER_LINEAR
+                                                   : VK_FILTER_NEAREST;
+    sinfo.minFilter = tex.constant.min_filter == 1 ? VK_FILTER_LINEAR
+                                                   : VK_FILTER_NEAREST;
+    sinfo.mipmapMode = tex.constant.mip_filter == 1
+                           ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                           : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sinfo.addressModeU = clamp_mode(tex.constant.clamp[0]);
+    sinfo.addressModeV = clamp_mode(tex.constant.clamp[1]);
+    sinfo.addressModeW = clamp_mode(tex.constant.clamp[2]);
+    // LOD clampado aos níveis realmente subidos, respeitando mip_min:
+    // minLod = min(mip_min, último nível); maxLod = mip_max clampado em
+    // [minLod, último nível] (mip_max=0 com cadeia presente = só base,
+    // como o hardware; sem cadeia, 0).
+    const float last_level = float(level_count - 1);
+    sinfo.minLod = std::min(float(tex.constant.mip_min), last_level);
+    sinfo.maxLod = std::clamp(float(tex.constant.mip_max), sinfo.minLod,
+                              last_level);
+    sinfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    VkSampler sampler;
+    if (!vk_ok(vkCreateSampler(im.device, &sinfo, nullptr, &sampler),
+               "vkCreateSampler", error)) {
+      if (admit_to_cache) {
+        res.images.push_back(image);
+        res.memories.push_back(mem);
+        res.image_views.push_back(view);
+      }
+      return false;
+    }
+    if (admit_to_cache) {
+      Impl::CachedTex entry;
+      entry.image = image;
+      entry.memory = mem;
+      entry.view = view;
+      entry.sampler = sampler;
+      entry.bytes =
+          uint64_t(tex.constant.width) * tex.constant.height * 4 * 4 / 3;
+      entry.last_used_draw = im.draw_counter;
+      im.tex_cache_bytes += entry.bytes;
+      im.tex_cache.emplace(cache_key, entry);
+    } else {
+      res.samplers.push_back(sampler);
+    }
+    tex_res.push_back({view, sampler, tex.binding});
+    im.tex_cache_maybe_log();
+  }
+  const int64_t rt4 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.rt_tex_ns += uint64_t(rt4 - rt3);
+  // descritores
+  VkDescriptorPoolSize pool_sizes[3] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+       std::max<uint32_t>(uint32_t(tex_res.size()), 1)},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       std::max<uint32_t>(uint32_t(ssbo_buffers.size()), 1)}};
+  VkDescriptorPoolCreateInfo pool_info{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pool_info.maxSets = 1;
+  pool_info.poolSizeCount = 3;
+  pool_info.pPoolSizes = pool_sizes;
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  if (Impl::scratch_on()) {
+    // Batch: 1 set por draw do batch (cap 128 no sink) + folga de
+    // samplers/SSBO por set. Pool pequeno legado e recriado se o batch
+    // ligar depois (so acontece apos flush/wait do chamador).
+    // Pool do slot ativo: cabe 1 batch (batch_capacity_sets e o hint
+    // por slot; minimo 128). Reset ao reutilizar o slot apos fence.
+    auto& sl = im.slot();
+    const uint32_t want_sets =
+        im.batch_mode ? std::max(128u, im.batch_capacity_sets) : 1;
+    if (sl.pool && sl.pool_max_sets < want_sets) {
+      vkDestroyDescriptorPool(im.device, sl.pool, nullptr);
+      sl.pool = VK_NULL_HANDLE;
+      sl.pool_max_sets = 0;
+    }
+    if (!sl.pool) {
+      VkDescriptorPoolSize sizes[3] = {
+          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, want_sets},
+          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+           im.batch_mode ? want_sets * 32u : 128u},
+          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           im.batch_mode ? want_sets * 8u : 64u}};
+      VkDescriptorPoolCreateInfo pi{
+          VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+      pi.maxSets = want_sets;
+      pi.poolSizeCount = 3;
+      pi.pPoolSizes = sizes;
+      if (!vk_ok(vkCreateDescriptorPool(im.device, &pi, nullptr,
+                                        &sl.pool),
+                 "vkCreateDescriptorPool(scratch)", error))
+        return false;
+      sl.pool_max_sets = want_sets;
+    }
+    pool = sl.pool;
+  } else {
+    if (!vk_ok(vkCreateDescriptorPool(im.device, &pool_info, nullptr,
+                                      &res.descriptor_pool),
+               "vkCreateDescriptorPool", error))
+      return false;
+    pool = res.descriptor_pool;
+  }
+  VkDescriptorSetAllocateInfo alloc_info{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  alloc_info.descriptorPool = pool;
+  alloc_info.descriptorSetCount = 1;
+  alloc_info.pSetLayouts = &set_layout;
+  VkDescriptorSet set;
+  if (!vk_ok(vkAllocateDescriptorSets(im.device, &alloc_info, &set),
+             "vkAllocateDescriptorSets", error))
+    return false;
+  // Rodada40: arrays de pilha (tex<=32, ssbo<=64) sem alloc por draw.
+  VkDescriptorBufferInfo ubo_info{ubo_buf.buf, ubo_buf.off, ubo_size};
+  VkDescriptorImageInfo image_infos[32];
+  VkDescriptorBufferInfo ssbo_infos[64];
+  VkWriteDescriptorSet writes[1 + 32 + 64];
+  size_t writes_n = 0;
+  VkWriteDescriptorSet ubo_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  ubo_write.dstSet = set;
+  ubo_write.dstBinding = 0;
+  ubo_write.descriptorCount = 1;
+  ubo_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  ubo_write.pBufferInfo = &ubo_info;
+  writes[writes_n++] = ubo_write;
+  for (size_t i = 0; i < tex_res.size(); ++i)
+    image_infos[i] = {tex_res[i].sampler, tex_res[i].view,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  for (size_t i = 0; i < tex_res.size(); ++i) {
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.dstBinding = tex_res[i].binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &image_infos[i];
+    writes[writes_n++] = w;
+  }
+  if (ssbo_buffers.size() > 64) {
+    error = "ssbo_fetches > 64 nao suportado";
+    return false;
+  }
+  const size_t ssbo_n = ssbo_buffers.size();
+  for (size_t i = 0; i < ssbo_n; ++i)
+    ssbo_infos[i] = {ssbo_buffers[i].buf, ssbo_buffers[i].off, ssbo_sizes[i]};
+  for (size_t i = 0; i < ssbo_n; ++i) {
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.dstBinding = draw.vertex_shader.ssbo_fetches[i].binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &ssbo_infos[i];
+    writes[writes_n++] = w;
+  }
+  vkUpdateDescriptorSets(im.device, uint32_t(writes_n), writes, 0, nullptr);
+
+  const int64_t rt5 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.rt_desc_ns += uint64_t(rt5 - rt4);
+  // --- render pass + draw
+  std::array<VkClearValue, 5> clears{};
+  for (uint32_t i = 0; i < attachment_count; ++i)
+    clears[i].color = {{clear_color[0], clear_color[1], clear_color[2],
+                        clear_color[3]}};
+  clears[attachment_count].depthStencil = {clear_depth, 0};
+  // loadOp do render pass do chamador decide clear real; p/ host RT criado
+  // aqui loadOp=LOAD, então clear explícito via vkCmdClearAttachments.
+  VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  begin.renderPass = render_pass;
+  begin.framebuffer = framebuffer;
+  begin.renderArea = {{0, 0}, extent};
+  begin.clearValueCount = attachment_count + 1;
+  begin.pClearValues = clears.data();
+  // Rodada35 RP merge: mesmo alvo/cmd mantem o render pass aberto
+  // (begin/end por draw = tile flush TBDR + custo lavapipe; batch
+  // medio 16 draws). Clear continua via ClearAttachments dentro.
+  const bool rp_reuse = Impl::rp_merge_on() && im.batch_mode &&
+      im.open_rp_cmd == cmd && im.open_rp_pass == render_pass &&
+      im.open_rp_fb == framebuffer &&
+      im.open_rp_extent.width == extent.width &&
+      im.open_rp_extent.height == extent.height;
+  if (rp_reuse) {
+    ++im.rp_merged;
+  } else {
+    im.end_open_rp(cmd);
+    vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    ++im.rp_begun;
+    if (Impl::rp_merge_on() && im.batch_mode) {
+      im.open_rp_cmd = cmd;
+      im.open_rp_pass = render_pass;
+      im.open_rp_fb = framebuffer;
+      im.open_rp_extent = extent;
+    }
+  }
+  if (clear) {
+    std::array<VkClearAttachment, 5> atts{};
+    uint32_t att_count = 0;
+    for (uint32_t i = 0; i < attachment_count; ++i) {
+      if (!(clear_mask & (1u << i))) continue;
+      atts[att_count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      atts[att_count].colorAttachment = i;
+      atts[att_count].clearValue = clears[i];
+      ++att_count;
+    }
+    atts[att_count].aspectMask =
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    atts[att_count].clearValue = clears[attachment_count];
+    ++att_count;
+    VkClearRect rect{{{0, 0}, extent}, 0, 1};
+    vkCmdClearAttachments(cmd, att_count, atts.data(), 1, &rect);
+  }
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  if (alpha_test)
+    vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4,
+                       &st.raster.alpha_ref);
+  VkViewport viewport;
+  if (st.viewport.width != 0 && st.viewport.height != 0) {
+    viewport = {st.viewport.x, st.viewport.y, st.viewport.width,
+                st.viewport.height, st.viewport.min_depth,
+                st.viewport.max_depth};
+  } else {
+    viewport = {0, 0, float(extent.width), float(extent.height), 0, 1};
+  }
+  vkCmdSetViewport(cmd, 0, 1, &viewport);
+  VkRect2D scissor;
+  if (st.scissor.width && st.scissor.height) {
+    scissor.offset = {st.scissor.x, st.scissor.y};
+    scissor.extent = {std::min(st.scissor.width, extent.width),
+                      std::min(st.scissor.height, extent.height)};
+  } else {
+    scissor = {{0, 0}, extent};
+  }
+  vkCmdSetScissor(cmd, 0, 1, &scissor);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0,
+                          1, &set, 0, nullptr);
+  if (!vertex_buffers.empty()) {
+    std::vector<VkBuffer> bufs;
+    std::vector<VkDeviceSize> offsets;
+    for (const auto& v : vertex_buffers) {
+      bufs.push_back(v.buf);
+      offsets.push_back(v.off);
+    }
+    vkCmdBindVertexBuffers(cmd, 0, uint32_t(bufs.size()), bufs.data(),
+                           offsets.data());
+  }
+  if (index_buf.buf) {
+    vkCmdBindIndexBuffer(cmd, index_buf.buf, index_buf.off,
+                         VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(cmd, uint32_t(indices.size()), 1, 0,
+                     int32_t(st.indx_offset), 0);
+  } else {
+    vkCmdDraw(cmd, draw.packet.num_indices, 1, st.indx_offset, 0);
+  }
+  if (!Impl::rp_merge_on() || !im.batch_mode) vkCmdEndRenderPass(cmd);
+  // Com merge o RP fica aberto; flush do chamador fecha via
+  // end_open_render_pass antes do submit.
+  if (rt0) {
+    im.rt_cmd_ns += uint64_t(Impl::now_ns() - rt5);
+    if (im.draw_counter % 6000 == 0)
+      std::fprintf(stderr,
+          "DIAG_TIMING_RECORD draws=%llu expand_ms=%llu pipe_ms=%llu "
+          "upload_ms=%llu tex_ms=%llu desc_ms=%llu cmd_ms=%llu\n",
+          (unsigned long long)im.draw_counter,
+          (unsigned long long)(im.rt_expand_ns / 1000000),
+          (unsigned long long)(im.rt_pipe_ns / 1000000),
+          (unsigned long long)(im.rt_upload_ns / 1000000),
+          (unsigned long long)(im.rt_tex_ns / 1000000),
+          (unsigned long long)(im.rt_desc_ns / 1000000),
+          (unsigned long long)(im.rt_cmd_ns / 1000000));
+  }
+  return true;
+}
+
+}  // namespace xenos_draw
