@@ -1,0 +1,59 @@
+# --- Arquivos do jogo: NUNCA versionar (usuário fornece a própria cópia) ---
+*.xex
+*.nfs
+*.bik
+mapped_guest.bin
+mapped_guest.meta
+selected_title.xex
+game/
+save/
+cache/
+video/
+
+# --- Chaves e credenciais ---
+*.keystore
+*.jks
+*.pem
+*.key
+*.p12
+.env
+.env.*
+credentials*
+*secret*
+id_rsa*
+id_ed25519*
+
+# --- Saída de build ---
+build/
+out/
+obj/
+*.o
+*.so
+*.a
+*.apk
+*.aab
+*.dex
+*.spv
+__pycache__/
+*.pyc
+
+# --- Teste local / logs / frames ---
+vm-test/
+*.log
+runner.log
+frame*.png
+device-*.png
+*.ppm
+*.rgba
+
+# --- Backups e duplicatas ---
+*.zip
+extracted/
+CHECKPOINT.md
+
+# --- IDE / SO ---
+.idea/
+.vscode/
+.gradle/
+local.properties
+.DS_Store
