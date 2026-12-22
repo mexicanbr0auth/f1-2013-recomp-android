@@ -1,11 +1,10 @@
 # Build
 
-> **Limite honesto:** o código do port (app/host/runner/renderer/xexgen)
-> está neste repositório, mas o build completo do APK ainda **não é
-> reproduzível só a partir dele**: as TUs PPC recompiladas geradas a
-> partir do binário do título (seção C, ~283 MB) não foram publicadas —
-> decisão pendente do mantenedor, ver `INCLUDE-EXCLUDE.md`. Quem tiver
-> a própria cópia pode regenerá-las e apontar `F1_GENERATED_DIR`.
+> **Seção C publicada (2026-12-22):** as TUs PPC geradas e overrides
+> estão em `generated/` neste repositório, então o build completo do
+> APK é reproduzível a partir dele (toolchain + arquivos do jogo do
+> próprio usuário em runtime; nenhum arquivo do título no repo).
+> `F1_GENERATED_DIR` continua aceito para apontar outra árvore gerada.
 
 ## Toolchain (versões usadas)
 
@@ -21,7 +20,7 @@
 
 ```sh
 export ANDROID_NDK_HOME=<ndk r27d> ANDROID_HOME=<sdk> JAVA_HOME=<jdk17>
-export F1_GENERATED_DIR=<TUs PPC geradas da sua cópia>   # seção C, fora do repo
+# F1_GENERATED_DIR opcional: padrão é generated/ deste repo (seção C)
 python3 guest-path/filter-traps.py   # gera traps filtrado (imports já implementados no runner saem)
 python3 build/build.py host          # libf1host.so + libf1lzx.so (CMake/Ninja, NDK)
 python3 build/build.py ppc --jobs 2  # 403 TUs PPC + mapping + fragmentos (resumível)

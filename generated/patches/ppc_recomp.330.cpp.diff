@@ -1,0 +1,426 @@
+--- ppc_recomp.330.cpp
++++ ppc_recomp.330.cpp
+@@ -20734,6 +20734,7 @@
+ 	PPC_STORE_U32(ctx.r31.u32 + 88, ctx.r3.u32);
+ 	// stw r11,80(r31)
+ 	PPC_STORE_U32(ctx.r31.u32 + 80, ctx.r11.u32);
++loc_82F3AD04:
+ 	// li r3,-1
+ 	ctx.r3.s64 = -1;
+ loc_82F3AD08:
+@@ -20767,13 +20768,63 @@
+ 	// mtctr r12
+ 	ctx.ctr.u64 = ctx.r12.u64;
+ 	// bctr 
+-	PPC_CALL_INDIRECT_FUNC(ctx.ctr.u32);
++	switch (ctx.ctr.u32) {
++	case 0x82F3ACE4: goto loc_82F3ACE4;
++	case 0x82F3AD04: goto loc_82F3AD04;
++	case 0x82F3AD44: goto loc_82F3AD44;
++	case 0x82F3AD4C: goto loc_82F3AD4C;
++	case 0x82F3AEFC: goto loc_82F3AEFC;
++	case 0x82F3AF04: goto loc_82F3AF04;
++	case 0x82F3AF0C: goto loc_82F3AF0C;
++	case 0x82F3AF14: goto loc_82F3AF14;
++	case 0x82F3AF1C: goto loc_82F3AF1C;
++	case 0x82F3AF24: goto loc_82F3AF24;
++	case 0x82F3AF2C: goto loc_82F3AF2C;
++	case 0x82F3AF34: goto loc_82F3AF34;
++	case 0x82F3AF88: goto loc_82F3AF88;
++	case 0x82F3B018: goto loc_82F3B018;
++	case 0x82F3B098: goto loc_82F3B098;
++	case 0x82F3B118: goto loc_82F3B118;
++	case 0x82F3B3F8: goto loc_82F3B3F8;
++	case 0x82F3B438: goto loc_82F3B438;
++	case 0x82F3B5A8: goto loc_82F3B5A8;
++	case 0x82F3B604: goto loc_82F3B604;
++	case 0x82F3B684: goto loc_82F3B684;
++	case 0x82F3B774: goto loc_82F3B774;
++	case 0x82F3B8A8: goto loc_82F3B8A8;
++	case 0x82F3B8DC: goto loc_82F3B8DC;
++	case 0x82F3B928: goto loc_82F3B928;
++	case 0x82F3B968: goto loc_82F3B968;
++	case 0x82F3BAA8: goto loc_82F3BAA8;
++	case 0x82F3BBAC: goto loc_82F3BBAC;
++	case 0x82F3BBEC: goto loc_82F3BBEC;
++	case 0x82F3BC60: goto loc_82F3BC60;
++	case 0x82F3BD58: goto loc_82F3BD58;
++	case 0x82F3BD98: goto loc_82F3BD98;
++	case 0x82F3BE0C: goto loc_82F3BE0C;
++	case 0x82F3C030: goto loc_82F3C030;
++	case 0x82F3C0C4: goto loc_82F3C0C4;
++	case 0x82F3C1BC: goto loc_82F3C1BC;
++	case 0x82F3C23C: goto loc_82F3C23C;
++	case 0x82F3C6E8: goto loc_82F3C6E8;
++	case 0x82F3C798: goto loc_82F3C798;
++	case 0x82F3CCEC: goto loc_82F3CCEC;
++	case 0x82F3CF18: goto loc_82F3CF18;
++	case 0x82F3D084: goto loc_82F3D084;
++	case 0x82F3D220: goto loc_82F3D220;
++	case 0x82F3D274: goto loc_82F3D274;
++	case 0x82F3D394: goto loc_82F3D394;
++	default:
++		PPC_CALL_INDIRECT_FUNC(ctx.ctr.u32);
++		return;
++	}
+ 	return;
+ loc_82F3AD44:
+ 	// li r3,386
+ 	ctx.r3.s64 = 386;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AD4C:
+ 	// lbz r11,49(r31)
+ 	ctx.r11.u64 = PPC_LOAD_U8(ctx.r31.u32 + 49);
+ 	// extsb. r10,r11
+@@ -21012,34 +21063,42 @@
+ 	ctx.r3.s64 = 371;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AEFC:
+ 	// li r3,376
+ 	ctx.r3.s64 = 376;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF04:
+ 	// li r3,377
+ 	ctx.r3.s64 = 377;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF0C:
+ 	// li r3,378
+ 	ctx.r3.s64 = 378;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF14:
+ 	// li r3,379
+ 	ctx.r3.s64 = 379;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF1C:
+ 	// li r3,380
+ 	ctx.r3.s64 = 380;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF24:
+ 	// li r3,381
+ 	ctx.r3.s64 = 381;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF2C:
+ 	// li r3,382
+ 	ctx.r3.s64 = 382;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3AF34:
+ 	// lwz r3,48(r31)
+ 	ctx.r3.u64 = PPC_LOAD_U32(ctx.r31.u32 + 48);
+ 	// lis r11,-32235
+@@ -21080,8 +21139,58 @@
+ 	// mtctr r12
+ 	ctx.ctr.u64 = ctx.r12.u64;
+ 	// bctr 
+-	PPC_CALL_INDIRECT_FUNC(ctx.ctr.u32);
++	switch (ctx.ctr.u32) {
++	case 0x82F3ACE4: goto loc_82F3ACE4;
++	case 0x82F3AD04: goto loc_82F3AD04;
++	case 0x82F3AD44: goto loc_82F3AD44;
++	case 0x82F3AD4C: goto loc_82F3AD4C;
++	case 0x82F3AEFC: goto loc_82F3AEFC;
++	case 0x82F3AF04: goto loc_82F3AF04;
++	case 0x82F3AF0C: goto loc_82F3AF0C;
++	case 0x82F3AF14: goto loc_82F3AF14;
++	case 0x82F3AF1C: goto loc_82F3AF1C;
++	case 0x82F3AF24: goto loc_82F3AF24;
++	case 0x82F3AF2C: goto loc_82F3AF2C;
++	case 0x82F3AF34: goto loc_82F3AF34;
++	case 0x82F3AF88: goto loc_82F3AF88;
++	case 0x82F3B018: goto loc_82F3B018;
++	case 0x82F3B098: goto loc_82F3B098;
++	case 0x82F3B118: goto loc_82F3B118;
++	case 0x82F3B3F8: goto loc_82F3B3F8;
++	case 0x82F3B438: goto loc_82F3B438;
++	case 0x82F3B5A8: goto loc_82F3B5A8;
++	case 0x82F3B604: goto loc_82F3B604;
++	case 0x82F3B684: goto loc_82F3B684;
++	case 0x82F3B774: goto loc_82F3B774;
++	case 0x82F3B8A8: goto loc_82F3B8A8;
++	case 0x82F3B8DC: goto loc_82F3B8DC;
++	case 0x82F3B928: goto loc_82F3B928;
++	case 0x82F3B968: goto loc_82F3B968;
++	case 0x82F3BAA8: goto loc_82F3BAA8;
++	case 0x82F3BBAC: goto loc_82F3BBAC;
++	case 0x82F3BBEC: goto loc_82F3BBEC;
++	case 0x82F3BC60: goto loc_82F3BC60;
++	case 0x82F3BD58: goto loc_82F3BD58;
++	case 0x82F3BD98: goto loc_82F3BD98;
++	case 0x82F3BE0C: goto loc_82F3BE0C;
++	case 0x82F3C030: goto loc_82F3C030;
++	case 0x82F3C0C4: goto loc_82F3C0C4;
++	case 0x82F3C1BC: goto loc_82F3C1BC;
++	case 0x82F3C23C: goto loc_82F3C23C;
++	case 0x82F3C6E8: goto loc_82F3C6E8;
++	case 0x82F3C798: goto loc_82F3C798;
++	case 0x82F3CCEC: goto loc_82F3CCEC;
++	case 0x82F3CF18: goto loc_82F3CF18;
++	case 0x82F3D084: goto loc_82F3D084;
++	case 0x82F3D220: goto loc_82F3D220;
++	case 0x82F3D274: goto loc_82F3D274;
++	case 0x82F3D394: goto loc_82F3D394;
++	default:
++		PPC_CALL_INDIRECT_FUNC(ctx.ctr.u32);
++		return;
++	}
+ 	return;
++loc_82F3AF88:
+ 	// lis r10,-32255
+ 	ctx.r10.s64 = -2113863680;
+ 	// mr r11,r3
+@@ -21161,6 +21270,7 @@
+ 	ctx.r3.s64 = 257;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B018:
+ 	// lis r10,-32256
+ 	ctx.r10.s64 = -2113929216;
+ 	// mr r11,r3
+@@ -21230,6 +21340,7 @@
+ 	ctx.r3.s64 = 261;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B098:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -21299,6 +21410,7 @@
+ 	ctx.r3.s64 = 262;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B118:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -21698,6 +21810,7 @@
+ 	ctx.r3.s64 = 272;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B3F8:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -21732,6 +21845,7 @@
+ 	ctx.r3.s64 = 268;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B438:
+ 	// lis r10,-32256
+ 	ctx.r10.s64 = -2113929216;
+ 	// mr r11,r3
+@@ -21982,6 +22096,7 @@
+ 	ctx.r6.s64 = ctx.r11.s64 + 7712;
+ 	// b 0x82f3d340
+ 	goto loc_82F3D340;
++loc_82F3B604:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -22051,6 +22166,7 @@
+ 	ctx.r3.s64 = 276;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B684:
+ 	// lis r10,-32237
+ 	ctx.r10.s64 = -2112684032;
+ 	// mr r11,r3
+@@ -22180,6 +22296,7 @@
+ 	ctx.r3.s64 = 281;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B774:
+ 	// lis r10,-32256
+ 	ctx.r10.s64 = -2113929216;
+ 	// mr r11,r3
+@@ -22347,6 +22464,7 @@
+ 	if (ctx.cr6.eq) goto loc_82F3B880;
+ 	// b 0x82f3b5a0
+ 	goto loc_82F3B5A0;
++loc_82F3B8A8:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -22374,6 +22492,7 @@
+ 	if (ctx.cr6.eq) goto loc_82F3B8B4;
+ 	// b 0x82f3b5a0
+ 	goto loc_82F3B5A0;
++loc_82F3B8DC:
+ 	// lwz r11,92(r31)
+ 	ctx.r11.u64 = PPC_LOAD_U32(ctx.r31.u32 + 92);
+ 	// cmpwi cr6,r11,0
+@@ -22414,6 +22533,7 @@
+ 	ctx.r3.s64 = 286;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B928:
+ 	// lis r10,-32240
+ 	ctx.r10.s64 = -2112880640;
+ 	// mr r11,r3
+@@ -22448,6 +22568,7 @@
+ 	ctx.r3.s64 = 287;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3B968:
+ 	// lis r10,-32237
+ 	ctx.r10.s64 = -2112684032;
+ 	// mr r11,r3
+@@ -22622,6 +22743,7 @@
+ 	ctx.r3.s64 = 292;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3BAA8:
+ 	// lis r10,-32255
+ 	ctx.r10.s64 = -2113863680;
+ 	// mr r11,r3
+@@ -22762,6 +22884,7 @@
+ 	ctx.r3.s64 = 295;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3BBAC:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -22796,6 +22919,7 @@
+ 	ctx.r3.s64 = 296;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3BBEC:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -22858,6 +22982,7 @@
+ 	if (ctx.cr6.eq) goto loc_82F3BC38;
+ 	// b 0x82f3b5a0
+ 	goto loc_82F3B5A0;
++loc_82F3BC60:
+ 	// lis r10,-32237
+ 	ctx.r10.s64 = -2112684032;
+ 	// mr r11,r3
+@@ -22992,6 +23117,7 @@
+ 	ctx.r3.s64 = 299;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3BD58:
+ 	// lis r10,-32256
+ 	ctx.r10.s64 = -2113929216;
+ 	// mr r11,r3
+@@ -23026,6 +23152,7 @@
+ 	ctx.r3.s64 = 300;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3BD98:
+ 	// lis r10,-32250
+ 	ctx.r10.s64 = -2113536000;
+ 	// mr r11,r3
+@@ -23088,6 +23215,7 @@
+ 	if (ctx.cr6.eq) goto loc_82F3BDE4;
+ 	// b 0x82f3b5a0
+ 	goto loc_82F3B5A0;
++loc_82F3BE0C:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -23389,6 +23517,7 @@
+ 	sub_82F31680(ctx, base);
+ 	// b 0x82f3b5a8
+ 	goto loc_82F3B5A8;
++loc_82F3C030:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -23469,6 +23598,7 @@
+ 	if (!ctx.cr0.eq) goto loc_82F3B5A8;
+ 	// b 0x82f3c00c
+ 	goto loc_82F3C00C;
++loc_82F3C0C4:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -23603,6 +23733,7 @@
+ 	ctx.r3.s64 = 311;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3C1BC:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -23672,6 +23803,7 @@
+ 	ctx.r3.s64 = 310;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3C23C:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -24324,6 +24456,7 @@
+ 	ctx.r3.s64 = 322;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3C6E8:
+ 	// lis r10,-32255
+ 	ctx.r10.s64 = -2113863680;
+ 	// mr r11,r3
+@@ -24418,6 +24551,7 @@
+ 	ctx.r3.s64 = 314;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3C798:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -25165,6 +25299,7 @@
+ 	ctx.r6.s64 = ctx.r11.s64 + 6928;
+ 	// b 0x82f3c01c
+ 	goto loc_82F3C01C;
++loc_82F3CCEC:
+ 	// lwz r11,92(r31)
+ 	ctx.r11.u64 = PPC_LOAD_U32(ctx.r31.u32 + 92);
+ 	// cmpwi cr6,r11,0
+@@ -25465,6 +25600,7 @@
+ 	ctx.r3.s64 = 340;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3CF18:
+ 	// lis r10,-32256
+ 	ctx.r10.s64 = -2113929216;
+ 	// mr r11,r3
+@@ -25662,6 +25798,7 @@
+ 	if (ctx.cr6.eq) goto loc_82F3D05C;
+ 	// b 0x82f3b5a0
+ 	goto loc_82F3B5A0;
++loc_82F3D084:
+ 	// lis r10,-32241
+ 	ctx.r10.s64 = -2112946176;
+ 	// mr r11,r3
+@@ -25887,6 +26024,7 @@
+ 	ctx.r6.s64 = ctx.r11.s64 + 6800;
+ 	// b 0x82f3c01c
+ 	goto loc_82F3C01C;
++loc_82F3D220:
+ 	// lwz r11,92(r31)
+ 	ctx.r11.u64 = PPC_LOAD_U32(ctx.r31.u32 + 92);
+ 	// cmpwi cr6,r11,0
+@@ -25932,6 +26070,7 @@
+ 	if (!ctx.cr0.eq) goto loc_82F3B5A8;
+ 	// b 0x82f3d20c
+ 	goto loc_82F3D20C;
++loc_82F3D274:
+ 	// lis r10,-32235
+ 	ctx.r10.s64 = -2112552960;
+ 	// mr r11,r3
+@@ -26092,6 +26231,7 @@
+ 	ctx.r3.s64 = ctx.r11.s64 + 384;
+ 	// b 0x82f3ad08
+ 	goto loc_82F3AD08;
++loc_82F3D394:
+ 	// li r3,383
+ 	ctx.r3.s64 = 383;
+ 	// b 0x82f3ad08

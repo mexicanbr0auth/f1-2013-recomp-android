@@ -51,23 +51,33 @@ Código-fonte do port (seção B), publicado em 2026-12-22:
   nenhum arquivo do título).
 - `guest-path/`, `tests-crash/`, `validation/` — HLE pura, testes e
   harness offline (fixture sintética não é frame do jogo).
-- `tools/` — geradores e checkers de dispatchers de jump table
-  (scripts; as TUs geradas que eles produzem não estão aqui, ver abaixo).
+- `tools/` — geradores e checkers de dispatchers de jump table.
+- `generated/` — seção C completa (ver abaixo): TUs PPC geradas,
+  overrides, mapping/fragmentos, headers smoke e SIMDe (MIT).
 - `build/build.py` — build sanitizado: toolchain por variáveis de
   ambiente (`ANDROID_NDK_HOME`, `ANDROID_HOME`, `JAVA_HOME`), chave de
   debug gerada localmente, nenhuma chave/senha no repo.
 
-## O que NÃO está aqui (seção C)
+## Seção C — TUs geradas (publicada em 2026-12-22)
 
-As ~403 TUs PPC recompiladas geradas a partir do binário do título
-(~283 MB) e os overrides gerados a partir delas **não foram publicados**
-— é código derivado do executável do título e a publicação é decisão
-separada do mantenedor, ainda pendente. Sem elas o APK completo não
-builda a partir deste repo; quem tiver a própria cópia do jogo pode
-regenerar as TUs com o recompilador da família XenonRecomp e apontar
-`F1_GENERATED_DIR` para a saída (ver `BUILD.md`). O pacote
-`dev-prebuilt` em Releases traz objetos pré-compilados para testar sem
-compilar tudo, também sem nenhum arquivo do jogo.
+`generated/` traz o conjunto completo e editável que o build usa:
+
+- 403 TUs PPC recompiladas (`ppc_recomp.0.cpp` … `ppc_recomp.402.cpp`)
+  + `ppc_func_mapping.cpp` + headers (`ppc_config.h`, `ppc_context.h`,
+  `ppc_recomp_shared.h`) — código gerado a partir do executável do
+  título por recompilador estático da família XenonRecomp.
+- `generated/overrides/` — 132 TUs efetivas com correções de jump
+  table/VMX128 (round8/10/15/16/20/22) + mapping e fragmentos da
+  rodada 20; `build/build.py` (`OVERRIDE_SRC`) diz qual arquivo vale
+  para cada TU. Editar override = editar o arquivo que compila.
+- `generated/patches/` + `generated/audit/` — override 336, diffs da
+  TU 330 e override 339 usados pelo build.
+- `generated/smoke/` (headers de runtime guest) e `generated/simde/`
+  (SIMDe, MIT, com `COPYING`).
+
+Nenhum arquivo do jogo (XEX/assets/vídeos/imagem mapeada) está aqui —
+o usuário fornece a própria cópia. O pacote `dev-prebuilt` em
+Releases continua útil para testar sem compilar as ~405 TUs.
 
 ## Arquitetura (resumo)
 

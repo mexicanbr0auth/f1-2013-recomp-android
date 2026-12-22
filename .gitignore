@@ -26,7 +26,7 @@ id_ed25519*
 # --- Saída de build (build/build.py é fonte versionada) ---
 build/*
 !build/build.py
-generated/
+# generated/ (seção C) É versionado desde 2026-12-22
 out/
 obj/
 *.o

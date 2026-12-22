@@ -24,17 +24,22 @@ mantenedor; seção D é exclusão permanente.
 | `build/build.py` | 16 KB | sanitizado: toolchain por env, senha da chave de debug por env/arquivo local gerado |
 | `xenos-vulkan/` (base PM4/guest/Vulkan do host) | 224 KB | árvore própria; resto da árvore de backup fora |
 
-## C. Derivado do binário do título — decisão separada do mantenedor
+## C. Derivado do binário do título — PUBLICADO em 2026-12-22
 
-| Caminho | Tamanho | Motivo de segurar |
-|---|---:|---|
-| TUs PPC recompiladas geradas (403 + mapping + headers) | 283 MB | código gerado a partir do executável do título; publicar é decisão jurídica/projeto separada, não entra por inércia |
-| Overrides de jump table/vetor (`round7/8/10/15/16/20/22`, `dispatchers/fixes`) | ~150 MB | cópias modificadas das TUs geradas; mesma decisão |
-| Patches/overrides antigos em `extracted/` usados pelo build | ~2 MB | idem; diffs pequenos poderiam ir como patch se o mantenedor decidir |
+Decisão do mantenedor: enviar o que faltava. Publicado em `generated/`:
 
-Sem a seção C o APK completo não builda a partir do repo (quem tem a
-própria cópia regenera as TUs e usa `F1_GENERATED_DIR`); com ela o repo
-passa de ~400 MB. É a decisão central pendente do mantenedor.
+| Caminho no repo | Conteúdo |
+|---|---|
+| `generated/ppc_recomp.0..402.cpp` + `ppc_func_mapping.cpp` + 3 headers | 403 TUs PPC geradas + mapping (~295 MB) |
+| `generated/overrides/round8,10,15,16,20,22/` | 132 overrides efetivos do `OVERRIDE_SRC` + mapping/fragmentos rodada 20 + headers VMX128 (~133 MB) |
+| `generated/patches/`, `generated/audit/` | override 336, diffs TU 330, override 339 |
+| `generated/smoke/` | headers de runtime guest usados pelo runner |
+| `generated/simde/` | SIMDe (MIT) vendorizado, com COPYING |
+
+Scrub conferido na árvore publicada: zero dado pessoal, zero arquivo
+do jogo/XEX/assets, zero chave/token, zero caminho local/rota de
+acesso. Overrides antigos não referenciados pelo build atual e
+duplicatas da árvore de backup continuam fora.
 
 ## D. Excluído sempre
 

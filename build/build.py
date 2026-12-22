@@ -9,8 +9,8 @@ Modes:
   apk      package APK from --host/--runner inputs (default: new host + OLD runner fallback)
   partial  host + sample + apk(hybrid, labelled)
 
-Generated PPC TUs (section C) are local inputs under generated/ (or
-F1_GENERATED_DIR) and are not in this repository. Outputs only under build/.
+Generated PPC TUs (section C) live under generated/ in this repository
+(F1_GENERATED_DIR can point elsewhere). Outputs only under build/.
 RAM guard: PPC compiles default --jobs 1 (VM ~7.8GiB, often <1GiB available).
 """
 import argparse, hashlib, json, os, resource, secrets, shutil, subprocess, sys, time
@@ -30,7 +30,7 @@ JDK = _env_path("JAVA_HOME")
 NINJA = Path(os.environ.get("NINJA", "ninja"))
 CXX = NDK / "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
 LIBCXX = NDK / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-GEN = _env_path("F1_GENERATED_DIR", str(ROOT / "generated"))  # TUs PPC geradas locais (seção C, fora do repo)
+GEN = _env_path("F1_GENERATED_DIR", str(ROOT / "generated"))  # TUs PPC geradas (seção C, no repo)
 AUDIT = _env_path("F1_AUDIT_DIR", str(ROOT / "generated/audit"))
 PATCHES = _env_path("F1_PATCHES_DIR", str(ROOT / "generated/patches"))
 SMOKE = _env_path("F1_SMOKE_DIR", str(ROOT / "generated/smoke"))
@@ -38,7 +38,7 @@ GFX_INC = ROOT / "xenos-vulkan/include"
 INTEGRATION = ROOT / "integration"
 APP = INTEGRATION / "app"  # v195: app próprio (SAF + gera .bin do XEX do usuário)
 DRAW_INC = ROOT / "renderer-draw/include"
-SIMDE = _env_path("F1_SIMDE_DIR", str(ROOT / "generated/simde"))  # SIMDe (MIT), fornecido localmente
+SIMDE = _env_path("F1_SIMDE_DIR", str(ROOT / "generated/simde"))  # SIMDe (MIT), vendorizado em generated/simde
 RUNNER_SRC = INTEGRATION / "runner/diag-runner-v197.cpp"  # v194 + input IPC touch + XAudio->AAudio + stall diag (rodada 6)
 TRAPS_SRC = BUILD / "patched/traps-v194.cpp"  # gerado por guest-path/filter-traps.py (205 implementados removidos; restam RtlCaptureContext/RtlUnwind/__C_specific_handler)
 OLD_RUNNER = _env_path("F1_OLD_RUNNER_SO", str(OUT / "libf1runner.so"))
@@ -76,7 +76,7 @@ OVERRIDE_SRC = {
  252: ROOT/"generated/overrides/round10/ppc_recomp.252.rodada10-jumptable-fix.cpp",
  269: ROOT/"generated/overrides/round10/ppc_recomp.269.rodada10-jumptable-fix.cpp",
  242: ROOT/"generated/overrides/round10/ppc_recomp.242.rodada10-jumptable-fix.cpp",
- 228: ROOT/"round8/fixes/ppc_recomp.228.v199-jumptable-fix.cpp",
+ 228: ROOT/"generated/overrides/round8/ppc_recomp.228.v199-jumptable-fix.cpp",
  230: ROOT/"generated/overrides/round10/ppc_recomp.230.rodada10-callback-guard.cpp",
  270: ROOT/"generated/overrides/round10/ppc_recomp.270.rodada10-jumptable-fix.cpp",
  # rodada15: TU172 switch absoluto sub_82883DF0, case 0x82883E50 sem
