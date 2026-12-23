@@ -23,6 +23,72 @@ int64_t diag_now_ms() {
       .count();
 }
 
+// Rodada44 frente A: corte nowrite antecipado p/ o prepare. O corte
+// r43 no sink ja evitava o record do dummy p1 (aux 58% + FRONT
+// ~128/swap, censo r43), mas o prepare ainda pagava translate
+// (hash do ucode), snapshot de constantes, indice/atributo e
+// textura por dummy. Aqui o draw p1 sem nenhuma escrita
+// guest-visivel vira stub leve (vertex_count=0, marcador impossivel
+// num prepare real com num_indices>=1) e o sink faz so a
+// bookkeeping (latch/last_surf/guest_rect; clear/virgin diferidos
+// p/ o proximo draw real da superficie). Predicado mais estrito que
+// o do sink: write_mask=0 nos 4 targets (export do PS ainda nao
+// traduzido), depth_write=0, stencil_test=0, alpha_to_mask=0,
+// viz_query=0 e sem alloc export (memexport) no CF de VS/PS —
+// memexport e a unica escrita guest fora de cor/depth/stencil.
+// Rollback: F1_R44_PREP_NOWRITE=0 volta ao corte so no sink (r43,
+// FRONT p1 volta a gravar); F1_R43_SKIP_NOWRITE=0 desliga os dois.
+bool r44_prep_nowrite_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("F1_R44_PREP_NOWRITE");
+    if (e && std::strcmp(e, "0") == 0) return false;
+    const char* r43 = std::getenv("F1_R43_SKIP_NOWRITE");
+    return !r43 || std::strcmp(r43, "0") != 0;
+  }();
+  return on;
+}
+// Scan da regiao CF (mesmo cf_bound do translator em shader.cpp):
+// alloc (opcode 12) com tipo 3 = memexport, rejeitado na traducao.
+bool ucode_has_memexport(const std::vector<uint32_t>& ucode) {
+  if (ucode.empty() || ucode.size() % 3 != 0) return true;  // legado erra
+  const uint32_t instr_count = uint32_t(ucode.size() / 3);
+  auto bits = [](uint32_t v, int lo, int n) {
+    return (v >> lo) & ((1u << n) - 1u);
+  };
+  // unpack_cf de shader.cpp: 2 CFs por instrucao de 3 dwords.
+  auto cf_opcode = [&](uint32_t i, int half, uint32_t& dword1) {
+    const uint32_t* d = &ucode[i * 3];
+    if (half == 0) {
+      dword1 = d[1] & 0xFFFF;
+      return bits(d[1], 12, 4);
+    }
+    dword1 = d[2] >> 16;
+    return bits(d[2], 28, 4);
+  };
+  uint32_t cf_bound = instr_count;
+  for (uint32_t i = 0; i < cf_bound; ++i) {
+    for (int half = 0; half < 2; ++half) {
+      uint32_t dword1 = 0;
+      const uint32_t op = cf_opcode(i, half, dword1);
+      if ((op >= 1 && op <= 6) || op == 13 || op == 14) {
+        const uint32_t* d = &ucode[i * 3];
+        const uint32_t dword0 =
+            half == 0 ? d[0] : ((d[1] >> 16) | (d[2] << 16));
+        cf_bound = std::min(cf_bound, bits(dword0, 0, 12));
+      }
+    }
+  }
+  if (cf_bound == 0 || cf_bound > instr_count) return true;
+  for (uint32_t i = 0; i < cf_bound; ++i) {
+    for (int half = 0; half < 2; ++half) {
+      uint32_t dword1 = 0;
+      if (cf_opcode(i, half, dword1) == 12 && bits(dword1, 9, 2) == 3)
+        return true;
+    }
+  }
+  return false;
+}
+
 // Rodada19: hash rápido de conteúdo guest (4 lanes, multiply-rotate).
 // Valida o cache de textura a cada draw: vídeo YUV e resolve mutam a
 // memória guest in-place com a mesma fetch constant, então chave sem
@@ -251,6 +317,88 @@ struct DrawBackend::Impl {
   uint64_t alu_mirror_valid[2048 / 64]{};
   uint32_t bool_loop_mirror[40]{};
   uint64_t bool_loop_valid = 0;
+  // Rodada44 frente C (patch separado, VM only): parar de materializar
+  // constantes/hash por draw. Medido r43int nodump90: const_ms=1461/
+  // 142800 draws (10,2us/draw) e hash_ms=1544 (10,8us/draw, so
+  // fingerprint de textura; hash_calls=200). Causa const: nao e o
+  // memcpy 8KB, e o fill dos slots nao-overlay via read_reg (ate
+  // 2048/draw) repetido em TODO draw; INVALIDATE_STATE (29k/90s)
+  // limpa mirror_valid e o fill recomeca. Causa hash: memo r34
+  // morria no INVALIDATE (memo_hit=250, entries=0) e hit de
+  // fingerprint r36 nao refrescava o memo, entao todo fetch pagava
+  // fingerprint (texfp_hit=59,5k; ssbo_hit=30,6k idem sem memo).
+  // Cortes: (a) constantes so materializam os vec4 que VS/PS leem
+  // (mascara do translator, dinamico = banco inteiro), fill exato
+  // por draw sem cache — cache CP foi testado e REJEITADO no
+  // verify (mismatch 206k dwords/66k draws: escrita type-0 direta
+  // no CP entre INVALIDATEs muta c1/c2/c258...); bool/loop so
+  // materializa se algum shader usa b#/i# (exato: upload ja gateava).
+  // (b) memo de hash sobrevive ao INVALIDATE (estado PM4, nao mutacao
+  // de memoria guest; tex_fp/ssbo_cache ja sobreviviam) e hit de
+  // fingerprint refresca o memo tex; SSBO ganha memo por endereco
+  // analogo. Janela 16 hits/4096 draws = mesma classe r34 promovida;
+  // invalidacao exata por resolve sobreposto ja existia p/ tex e
+  // passa a cobrir o memo SSBO. Rollback: F1_R44C_CONST_USED=0 /
+  // F1_R44C_HASH_MEMO=0 (legado byte a byte nos dois caminhos).
+  static bool r44c_const_used() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R44C_CONST_USED");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r44c_hash_memo() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R44C_HASH_MEMO");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r44c_verify() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R44C_VERIFY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  uint64_t r44c_const_used_vec4 = 0;
+  uint64_t r44c_const_fill_dw = 0, r44c_bool_skip = 0,
+           r44c_tex_memo_refresh = 0, r44c_ssbo_memo_hit = 0,
+           r44c_ssbo_memo_verify_ok = 0,
+           r44c_ssbo_memo_verify_mismatch = 0,
+           r44c_ssbo_memo_volatile = 0, r44c_ssbo_memo_inval = 0,
+           t_ssbo_fp_ns = 0, ssbo_fp_calls = 0;
+  struct SsboMemo {
+    std::shared_ptr<const std::vector<uint32_t>> data;
+    uint64_t content_key = 0;
+    uint64_t fingerprint = 0;
+    uint32_t guest_begin = 0;
+    uint64_t guest_size = 0;
+    uint64_t last_validate_draw = 0;
+    uint32_t hits_since_validate = 0;
+    bool is_volatile = false;
+    // v2: verify90 ssbo_memo_verify_mismatch=203/18475 hits (buffer
+    // dinamico muta dentro da janela). Memo so serve apos 2 checks
+    // de fingerprint consecutivos iguais e sem nenhuma mudanca de
+    // fingerprint no endereco (mudou uma vez = dinamico, fp sempre).
+    uint32_t stable = 0;
+    uint32_t changes = 0;
+  };
+  std::unordered_map<uint64_t, SsboMemo> ssbo_memo;
+  void ssbo_memo_refresh(uint64_t key, SsboMemo memo) {
+    if (ssbo_memo.size() >= 512 && !ssbo_memo.count(key))
+      ssbo_memo.clear();
+    auto it = ssbo_memo.find(key);
+    if (it != ssbo_memo.end() && !it->second.is_volatile) {
+      if (it->second.fingerprint == memo.fingerprint) {
+        memo.stable = it->second.stable + 1;
+        memo.changes = it->second.changes;
+      } else {
+        memo.changes = it->second.changes + 1;
+      }
+    }
+    ssbo_memo[key] = std::move(memo);
+  }
   void overlay_clear() {
     overlay.clear();
     overlay_map.clear();
@@ -484,6 +632,167 @@ struct DrawBackend::Impl {
            attr_volatile_n = 0, attr_verify_ok = 0,
            attr_verify_mismatch = 0, attr_inval = 0,
            attr_hit_vcount = 0;
+  // Rodada45 frente A (vertex/index no prepare). Medido r44int
+  // nodump90: prepare 34,0us/draw; vertex 19,1 (index 7,3 =
+  // 1065ms/94,2M indices, attr 9,6, ssbo 2,2). Indice era o unico
+  // sem cache: decode_index_buffer (read_guest + swap por indice,
+  // 16-bit relendo o dword a cada indice) + scan de max_index a
+  // CADA draw, mesmo mesh repetido (attr hit=40k, shapes=97).
+  // Cache de indices decodificados no mesmo desenho do attr r41:
+  // forma sem endereco (num/index32/endian) + fingerprint amostrado
+  // do footprint guest, admissao na 2a ocorrencia, revalidacao a
+  // cada 64 hits (decode fresco + memcmp), divergencia = volatil,
+  // invalidacao por resolve sobreposto. Hit = memcpy uint32[num]
+  // (ABI PreparedDraw.indices e vector; shared_ptr+chave de
+  // conteudo tipo SSBO exigiria vulkan_backend/draw_integration,
+  // outras frentes) + vertex_count dos 2 maiores valores distintos
+  // cacheados (sem scan; reset/indx_offset aplicados por draw,
+  // semantica identica ao scan legado). Validacao
+  // needed_words>index_num_words e num pequeno/ilegivel caem no
+  // decode legado (erro nomeado exato). Escrita guest CPU/DMA sem
+  // hook: rede = fingerprint+revalidacao, mesma classe promovida
+  // p/ attr/ssbo/texfp, NAO e exato.
+  // Rollback: F1_R45_INDEX_CACHE=0 (legado byte a byte);
+  // F1_R45_INDEX_VERIFY=1 re-decodifica todo hit, serve o fresco
+  // e conta mismatch (correcao, nao performance).
+  static bool r45_index_cache() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_INDEX_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r45_index_verify() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_INDEX_VERIFY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // Pool de buffers do PreparedDraw entre draws (indices +
+  // vertex_data): sink e sincrono (const&, copia o que retém), o
+  // original volta p/ o pool e o proximo prepare reusa a
+  // capacidade (assign/resize sem alloc). Nao evita a copia de
+  // materializacao da ABI, so alloc/free+page-fault por draw.
+  // F1_R45_BUF_POOL=0 desliga.
+  static bool r45_buf_pool() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_BUF_POOL");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct IndexCacheEntry {
+    uint64_t fingerprint = 0;
+    // nullptr = placeholder (1a ocorrencia, ainda nao admitido).
+    std::shared_ptr<const std::vector<uint32_t>> data;
+    uint32_t top1 = 0, top2 = 0;  // 2 maiores distintos (p/ reset)
+    bool has_top2 = false;
+    uint64_t hits = 0;
+    bool is_volatile = false;
+    uint32_t guest_begin = 0;
+    uint64_t guest_size = 0;
+  };
+  std::unordered_map<uint64_t, std::vector<IndexCacheEntry>> index_cache;
+  uint64_t index_cache_bytes = 0;
+  uint64_t idx_lookups = 0, idx_hit = 0, idx_miss = 0, idx_admit = 0,
+           idx_bypass_small = 0, idx_bypass_indices = 0, idx_reval = 0,
+           idx_volatile_n = 0, idx_verify_ok = 0,
+           idx_verify_mismatch = 0, idx_inval = 0, idx_hit_indices = 0;
+  // Sub-timers r45 (so com F1_DIAG_TIMING): fp = fingerprint,
+  // copy = memcpy do hit p/ o PreparedDraw, decode = caminho
+  // legado (read+swap; no indice inclui o scan de max).
+  uint64_t t_idx_fp_ns = 0, t_idx_copy_ns = 0, t_idx_decode_ns = 0,
+           t_attr_fp_ns = 0, t_attr_copy_ns = 0, t_attr_decode_ns = 0;
+  std::vector<uint32_t> pool_indices;
+  std::vector<std::vector<std::array<float, 4>>> pool_vertex;
+  std::vector<std::vector<std::array<float, 4>>> pool_vertex_spare;
+  // Sink sincrono ja copiou o que retem: capacidades voltam.
+  void reclaim_pool(PreparedDraw& draw) {
+    if (!r45_buf_pool()) return;
+    if (draw.indices.capacity() > pool_indices.capacity() &&
+        draw.indices.capacity() <= (4u << 20))
+      pool_indices = std::move(draw.indices);
+    pool_vertex = std::move(draw.vertex_data);
+  }
+  // Rodada45 memo por endereco (attr+index): sub-timers do A/B
+  // mostraram fingerprint dominando — attr_fp ~930ms/44,7k lookups
+  // (~21us/fp) e idx_fp ~365ms/12k (~30us/fp), porque cada amostra
+  // e um read_guest (resolucao fisico->guest com scan de alocacoes
+  // no runner). Mesmo desenho do memo SSBO r44c: serve sem
+  // fingerprint so apos stable>=2 validacoes consecutivas iguais
+  // e changes=0 no endereco, janela 16 hits/4096 draws, resolve
+  // sobreposto invalida, revalidacao cai no caminho fingerprint
+  // (que refresca o memo). Mutacao CPU/DMA dentro da janela e a
+  // mesma classe de risco do ssbo/tex memo; verify mede.
+  // Rollback: F1_R45_VTX_MEMO=0; F1_R45_MEMO_VERIFY=1 confere o
+  // fingerprint em todo serve de memo (mismatch = volatil + serve
+  // pelo caminho fingerprint, contando).
+  static bool r45_vtx_memo() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_VTX_MEMO");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r45_memo_verify() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_MEMO_VERIFY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct AttrMemo {
+    std::shared_ptr<const std::vector<std::array<float, 4>>> data;
+    uint64_t fingerprint = 0;
+    uint32_t guest_begin = 0;
+    uint64_t guest_size = 0;
+    uint64_t last_validate_draw = 0;
+    uint32_t hits_since_validate = 0;
+    uint32_t stable = 0, changes = 0;
+    bool is_volatile = false;
+  };
+  std::unordered_map<uint64_t, AttrMemo> attr_memo;
+  uint64_t attr_memo_hit = 0, attr_memo_verify_ok = 0,
+           attr_memo_verify_mismatch = 0, attr_memo_volatile = 0,
+           attr_memo_inval = 0;
+  struct IndexMemo {
+    std::shared_ptr<const std::vector<uint32_t>> data;
+    uint64_t fingerprint = 0;
+    uint32_t top1 = 0, top2 = 0;
+    bool has_top2 = false;
+    uint32_t guest_begin = 0;
+    uint64_t guest_size = 0;
+    uint64_t last_validate_draw = 0;
+    uint32_t hits_since_validate = 0;
+    uint32_t stable = 0, changes = 0;
+    bool is_volatile = false;
+  };
+  std::unordered_map<uint64_t, IndexMemo> index_memo;
+  uint64_t idx_memo_hit = 0, idx_memo_verify_ok = 0,
+           idx_memo_verify_mismatch = 0, idx_memo_volatile = 0,
+           idx_memo_inval = 0;
+  template <typename Memo>
+  void memo_refresh(std::unordered_map<uint64_t, Memo>& map, uint64_t key,
+                    Memo memo) {
+    if (map.size() >= 512 && !map.count(key)) map.clear();
+    auto it = map.find(key);
+    if (it != map.end() && !it->second.is_volatile) {
+      if (it->second.fingerprint == memo.fingerprint) {
+        memo.stable = it->second.stable + 1;
+        memo.changes = it->second.changes;
+      } else {
+        memo.changes = it->second.changes + 1;
+      }
+    }
+    map[key] = std::move(memo);
+  }
+  template <typename Memo>
+  bool memo_serveable(const Memo& m) const {
+    return !m.is_volatile && m.data && m.stable >= 2 && m.changes == 0 &&
+           m.hits_since_validate < r34b_reval_hits() &&
+           draws_prepared - m.last_validate_draw <= 4096;
+  }
   static uint32_t r34b_reval_hits() {
     static const uint32_t v = [] {
       const char* e = std::getenv("F1_R34B_REVAL");
@@ -650,8 +959,18 @@ struct DrawBackend::Impl {
       const VertexFetchConstant& constant,
       const VertexAttributeFetch& fetch, uint32_t vertex_count,
       std::vector<std::array<float, 4>>& out, std::string& error) {
+    // Rodada45: sub-timer do decode legado (miss/bypass/reval).
+    auto legacy_decode = [&](const VertexFetchConstant& c,
+                             const VertexAttributeFetch& f, uint32_t vc,
+                             std::vector<std::array<float, 4>>& dst,
+                             std::string& err) {
+      const int64_t td0 = diag_timing() ? now_ns() : 0;
+      const bool ok = decode_vertex_attribute(read_guest, c, f, vc, dst, err);
+      if (td0) t_attr_decode_ns += uint64_t(now_ns() - td0);
+      return ok;
+    };
     if (!r41_attr_cache())
-      return decode_vertex_attribute(read_guest, constant, fetch,
+      return legacy_decode(constant, fetch,
                                      vertex_count, out, error);
     attr_cache_maybe_log();
     const uint32_t fmt_bytes = vertex_format_bytes(fetch.format);
@@ -669,7 +988,7 @@ struct DrawBackend::Impl {
         fetch.offset_dwords < 0 ||
         last_dword > int64_t(constant.size_words)) {
       ++attr_bypass_small;
-      return decode_vertex_attribute(read_guest, constant, fetch,
+      return legacy_decode( constant, fetch,
                                      vertex_count, out, error);
     }
     const uint64_t footprint =
@@ -683,7 +1002,7 @@ struct DrawBackend::Impl {
     if (footprint == 0 || footprint > (16ull << 20) ||
         uint64_t(guest_begin) + footprint > (uint64_t(kPhysicalMask) + 1)) {
       ++attr_bypass_small;
-      return decode_vertex_attribute(read_guest, constant, fetch,
+      return legacy_decode( constant, fetch,
                                      vertex_count, out, error);
     }
     uint64_t shape = hash_mix64(0x9e3779b97f4a7c15ull, fetch.format);
@@ -694,12 +1013,61 @@ struct DrawBackend::Impl {
     shape = hash_mix64(shape, fetch.is_normalized ? 1 : 0);
     shape = hash_mix64(shape, uint64_t(uint32_t(constant.endian) & 3));
     shape = hash_mix64(shape, vertex_count);
+    // Rodada45 memo por endereco: serve sem fingerprint na janela.
+    const uint64_t memo_key =
+        hash_mix64(hash_mix64(shape, guest_begin), footprint);
+    auto refresh_memo = [&](const std::shared_ptr<
+                                const std::vector<std::array<float, 4>>>& data,
+                            uint64_t fp) {
+      if (!r45_vtx_memo() || !data) return;
+      AttrMemo memo;
+      memo.data = data;
+      memo.fingerprint = fp;
+      memo.guest_begin = guest_begin;
+      memo.guest_size = footprint;
+      memo.last_validate_draw = draws_prepared;
+      memo_refresh(attr_memo, memo_key, std::move(memo));
+    };
+    if (r45_vtx_memo()) {
+      auto mit = attr_memo.find(memo_key);
+      if (mit != attr_memo.end() && memo_serveable(mit->second)) {
+        bool serve = true;
+        if (r45_memo_verify()) {
+          uint64_t fresh_fp = 0;
+          const std::vector<GuestRegion> region = {{guest_begin, footprint}};
+          const int64_t tf0 = diag_timing() ? now_ns() : 0;
+          const bool fp_ok = fingerprint_regions(region, fresh_fp);
+          if (tf0) t_attr_fp_ns += uint64_t(now_ns() - tf0);
+          if (fp_ok && fresh_fp == mit->second.fingerprint) {
+            ++attr_memo_verify_ok;
+          } else {
+            ++attr_memo_verify_mismatch;
+            mit->second.is_volatile = true;
+            ++attr_memo_volatile;
+            serve = false;
+          }
+        }
+        if (serve) {
+          ++mit->second.hits_since_validate;
+          ++attr_memo_hit;
+          ++attr_hit;
+          attr_hit_vcount += vertex_count;
+          const int64_t tcp0 = diag_timing() ? now_ns() : 0;
+          out = *mit->second.data;
+          if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
+          return true;
+        }
+      }
+    }
     uint64_t fingerprint = 0;
     const std::vector<GuestRegion> region = {{guest_begin, footprint}};
-    if (!fingerprint_regions(region, fingerprint)) {
+    const int64_t tfp0 = diag_timing() ? now_ns() : 0;
+    const bool attr_fp_ok = fingerprint_regions(region, fingerprint);
+    if (tfp0) t_attr_fp_ns += uint64_t(now_ns() - tfp0);
+    if (!attr_fp_ok) {
       // Amostra ilegivel: legado (bulk ou por-vertice) decide.
       ++attr_bypass_small;
-      return decode_vertex_attribute(read_guest, constant, fetch,
+      return legacy_decode( constant, fetch,
                                      vertex_count, out, error);
     }
     auto cit = attr_cache.find(shape);
@@ -708,7 +1076,7 @@ struct DrawBackend::Impl {
         if (entry.fingerprint != fingerprint) continue;
         if (entry.is_volatile) {
           ++attr_miss;
-          return decode_vertex_attribute(read_guest, constant, fetch,
+          return legacy_decode( constant, fetch,
                                          vertex_count, out, error);
         }
         if (!entry.data) break;  // placeholder: admitir abaixo
@@ -716,7 +1084,7 @@ struct DrawBackend::Impl {
         const bool reval = verify || (entry.hits + 1) % 64 == 0;
         if (reval) {
           std::vector<std::array<float, 4>> fresh;
-          if (!decode_vertex_attribute(read_guest, constant, fetch,
+          if (!legacy_decode( constant, fetch,
                                        vertex_count, fresh, error))
             return false;
           const bool same =
@@ -745,6 +1113,7 @@ struct DrawBackend::Impl {
             attr_hit_vcount += vertex_count;
             entry.guest_begin = guest_begin;
             entry.guest_size = footprint;
+            refresh_memo(entry.data, fingerprint);
             out = std::move(fresh);
             return true;
           }
@@ -754,14 +1123,17 @@ struct DrawBackend::Impl {
         attr_hit_vcount += vertex_count;
         entry.guest_begin = guest_begin;
         entry.guest_size = footprint;
-        out = *entry.data;  // alloc+memcpy float4[vc] (ABI atual)
+        refresh_memo(entry.data, fingerprint);
+        const int64_t tcp0 = diag_timing() ? now_ns() : 0;
+        out = *entry.data;  // alloc (pool reusa)+memcpy float4[vc]
+        if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
         return true;
       }
     }
     // Miss ou placeholder (2a ocorrencia): decodifica legado e so
     // admite na 2a, copiando p/ o cache (one-off nao paga a copia).
     ++attr_miss;
-    if (!decode_vertex_attribute(read_guest, constant, fetch,
+    if (!legacy_decode( constant, fetch,
                                  vertex_count, out, error))
       return false;
     const uint64_t decoded_bytes =
@@ -783,6 +1155,7 @@ struct DrawBackend::Impl {
         entry.guest_size = footprint;
         attr_cache_bytes += decoded_bytes;
         ++attr_admit;
+        refresh_memo(entry.data, fingerprint);
       }
       return true;
     }
@@ -796,6 +1169,240 @@ struct DrawBackend::Impl {
     placeholder.fingerprint = fingerprint;
     placeholder.guest_begin = guest_begin;
     placeholder.guest_size = footprint;
+    entries.push_back(std::move(placeholder));
+    return true;
+  }
+  // Rodada45: indice decodificado com cache (ver membros
+  // index_cache). OFF/pequeno/invalido = decode legado + scan.
+  bool decode_index_maybe_cached(const DrawPacket& packet, uint32_t reset,
+                                 uint32_t indx_offset,
+                                 std::vector<uint32_t>& out,
+                                 uint32_t& vertex_count, std::string& error) {
+    uint32_t top1 = 0, top2 = 0;
+    bool has_top2 = false;
+    auto legacy = [&](std::vector<uint32_t>& dst,
+                      uint32_t& vc) -> bool {
+      const int64_t td0 = diag_timing() ? now_ns() : 0;
+      const bool ok = decode_index_buffer(read_guest, packet, dst, error);
+      if (ok) {
+        uint32_t max_index = 0;
+        top1 = top2 = 0;
+        has_top2 = false;
+        bool has_top1 = false;
+        for (uint32_t idx : dst) {
+          if (!has_top1 || idx > top1) {
+            if (has_top1) { top2 = top1; has_top2 = true; }
+            top1 = idx;
+            has_top1 = true;
+          } else if (idx < top1 && (!has_top2 || idx > top2)) {
+            top2 = idx; has_top2 = true;
+          }
+          if (idx == reset) continue;
+          max_index = std::max(max_index, idx + indx_offset);
+        }
+        vc = dst.empty() ? 0 : max_index + 1;
+      }
+      if (td0) t_idx_decode_ns += uint64_t(now_ns() - td0);
+      return ok;
+    };
+    const uint32_t elem = packet.index32 ? 4 : 2;
+    const uint64_t bytes = uint64_t(packet.num_indices) * elem;
+    const uint64_t needed_words = (bytes + 1) / 2;
+    const uint32_t base = packet.index_base & ~(elem - 1) & kPhysicalMask;
+    if (!r45_index_cache() || packet.num_indices < 128 ||
+        needed_words > packet.index_num_words || bytes > (16ull << 20) ||
+        uint64_t(base) + bytes > (uint64_t(kPhysicalMask) + 1)) {
+      if (r45_index_cache()) {
+        ++idx_bypass_small;
+        idx_bypass_indices += packet.num_indices;
+      }
+      return legacy(out, vertex_count);
+    }
+    if (++idx_lookups % 6000 == 0)
+      std::fprintf(stderr,
+          "R45_INDEX_CACHE hit=%llu miss=%llu admit=%llu "
+          "bypass_small=%llu bypass_indices=%llu reval=%llu "
+          "volatile=%llu verify_ok=%llu verify_mismatch=%llu "
+          "inval=%llu hit_indices=%llu shapes=%zu MB=%llu\n",
+          (unsigned long long)idx_hit, (unsigned long long)idx_miss,
+          (unsigned long long)idx_admit,
+          (unsigned long long)idx_bypass_small,
+          (unsigned long long)idx_bypass_indices,
+          (unsigned long long)idx_reval,
+          (unsigned long long)idx_volatile_n,
+          (unsigned long long)idx_verify_ok,
+          (unsigned long long)idx_verify_mismatch,
+          (unsigned long long)idx_inval,
+          (unsigned long long)idx_hit_indices, index_cache.size(),
+          (unsigned long long)(index_cache_bytes >> 20));
+    uint64_t shape = hash_mix64(0x9e3779b97f4a7c15ull, packet.num_indices);
+    shape = hash_mix64(shape, packet.index32 ? 1 : 0);
+    shape = hash_mix64(shape, uint64_t(uint32_t(packet.index_endian) & 3));
+    auto vc_from_tops = [&](uint32_t t1, uint32_t t2, bool has2) {
+      // Identico ao scan: max(idx+offset) fora o reset, init 0.
+      if (t1 != reset) return t1 + indx_offset + 1;
+      if (has2) return t2 + indx_offset + 1;
+      return 1u;  // todos == reset
+    };
+    // Rodada45 memo por endereco: serve sem fingerprint na janela.
+    const uint64_t memo_key = hash_mix64(hash_mix64(shape, base), bytes);
+    auto refresh_memo = [&](const IndexCacheEntry& entry, uint64_t fp) {
+      if (!r45_vtx_memo() || !entry.data) return;
+      IndexMemo memo;
+      memo.data = entry.data;
+      memo.fingerprint = fp;
+      memo.top1 = entry.top1;
+      memo.top2 = entry.top2;
+      memo.has_top2 = entry.has_top2;
+      memo.guest_begin = base;
+      memo.guest_size = bytes;
+      memo.last_validate_draw = draws_prepared;
+      memo_refresh(index_memo, memo_key, std::move(memo));
+    };
+    if (r45_vtx_memo()) {
+      auto mit = index_memo.find(memo_key);
+      if (mit != index_memo.end() && memo_serveable(mit->second)) {
+        bool serve = true;
+        if (r45_memo_verify()) {
+          uint64_t fresh_fp = 0;
+          const std::vector<GuestRegion> region = {{base, bytes}};
+          const int64_t tf0 = diag_timing() ? now_ns() : 0;
+          const bool fp_ok = fingerprint_regions(region, fresh_fp);
+          if (tf0) t_idx_fp_ns += uint64_t(now_ns() - tf0);
+          if (fp_ok && fresh_fp == mit->second.fingerprint) {
+            ++idx_memo_verify_ok;
+          } else {
+            ++idx_memo_verify_mismatch;
+            mit->second.is_volatile = true;
+            ++idx_memo_volatile;
+            serve = false;
+          }
+        }
+        if (serve) {
+          ++mit->second.hits_since_validate;
+          ++idx_memo_hit;
+          ++idx_hit;
+          idx_hit_indices += packet.num_indices;
+          const int64_t tc0 = diag_timing() ? now_ns() : 0;
+          out = *mit->second.data;
+          if (tc0) t_idx_copy_ns += uint64_t(now_ns() - tc0);
+          vertex_count = vc_from_tops(mit->second.top1, mit->second.top2,
+                                      mit->second.has_top2);
+          return true;
+        }
+      }
+    }
+    uint64_t fingerprint = 0;
+    {
+      const std::vector<GuestRegion> region = {{base, bytes}};
+      const int64_t tf0 = diag_timing() ? now_ns() : 0;
+      const bool fp_ok = fingerprint_regions(region, fingerprint);
+      if (tf0) t_idx_fp_ns += uint64_t(now_ns() - tf0);
+      if (!fp_ok) {  // amostra ilegivel: legado decide o erro
+        ++idx_bypass_small;
+        idx_bypass_indices += packet.num_indices;
+        return legacy(out, vertex_count);
+      }
+    }
+    auto cit = index_cache.find(shape);
+    if (cit != index_cache.end()) {
+      for (auto& entry : cit->second) {
+        if (entry.fingerprint != fingerprint) continue;
+        if (entry.is_volatile) {
+          ++idx_miss;
+          return legacy(out, vertex_count);
+        }
+        if (!entry.data) break;  // placeholder: admitir abaixo
+        const bool verify = r45_index_verify();
+        const bool reval = verify || (entry.hits + 1) % 64 == 0;
+        if (reval) {
+          std::vector<uint32_t> fresh;
+          uint32_t fresh_vc = 0;
+          if (!legacy(fresh, fresh_vc)) return false;
+          const bool same =
+              fresh.size() == entry.data->size() &&
+              std::memcmp(fresh.data(), entry.data->data(),
+                          fresh.size() * 4) == 0 &&
+              fresh_vc == vc_from_tops(entry.top1, entry.top2,
+                                       entry.has_top2);
+          if (verify) {
+            if (same) ++idx_verify_ok;
+            else ++idx_verify_mismatch;
+          } else {
+            ++idx_reval;
+          }
+          if (!same) {
+            entry.is_volatile = true;
+            ++idx_volatile_n;
+            index_cache_bytes -= uint64_t(entry.data->size()) * 4;
+            entry.data.reset();
+            ++idx_miss;
+            out = std::move(fresh);
+            vertex_count = fresh_vc;
+            return true;
+          }
+          if (verify) {  // correcao: serve o fresco
+            ++entry.hits;
+            ++idx_hit;
+            idx_hit_indices += packet.num_indices;
+            entry.guest_begin = base;
+            entry.guest_size = bytes;
+            refresh_memo(entry, fingerprint);
+            out = std::move(fresh);
+            vertex_count = fresh_vc;
+            return true;
+          }
+        }
+        ++entry.hits;
+        ++idx_hit;
+        idx_hit_indices += packet.num_indices;
+        entry.guest_begin = base;
+        entry.guest_size = bytes;
+        refresh_memo(entry, fingerprint);
+        const int64_t tc0 = diag_timing() ? now_ns() : 0;
+        out = *entry.data;  // alloc (pool reusa) + memcpy uint32[num]
+        if (tc0) t_idx_copy_ns += uint64_t(now_ns() - tc0);
+        vertex_count = vc_from_tops(entry.top1, entry.top2, entry.has_top2);
+        return true;
+      }
+    }
+    // Miss ou placeholder (2a ocorrencia): decodifica legado e so
+    // admite na 2a (one-off nao paga a copia p/ o cache).
+    ++idx_miss;
+    if (!legacy(out, vertex_count)) return false;
+    const uint64_t decoded_bytes = uint64_t(out.size()) * 4;
+    if (index_cache.size() >= 256 && cit == index_cache.end()) {
+      index_cache.clear();
+      index_cache_bytes = 0;
+      cit = index_cache.end();
+    }
+    auto& entries = index_cache[shape];
+    for (auto& entry : entries) {
+      if (entry.fingerprint != fingerprint || entry.is_volatile) continue;
+      if (!entry.data &&
+          index_cache_bytes + decoded_bytes <= (32ull << 20)) {
+        entry.data =
+            std::make_shared<const std::vector<uint32_t>>(out);
+        entry.top1 = top1;
+        entry.top2 = top2;
+        entry.has_top2 = has_top2;
+        entry.guest_begin = base;
+        entry.guest_size = bytes;
+        index_cache_bytes += decoded_bytes;
+        ++idx_admit;
+        refresh_memo(entry, fingerprint);
+      }
+      return true;
+    }
+    if (entries.size() >= 8) {
+      if (entries.front().data)
+        index_cache_bytes -= uint64_t(entries.front().data->size()) * 4;
+      entries.erase(entries.begin());
+    }
+    IndexCacheEntry placeholder;
+    placeholder.fingerprint = fingerprint;
+    placeholder.guest_begin = base;
+    placeholder.guest_size = bytes;
     entries.push_back(std::move(placeholder));
     return true;
   }
@@ -832,6 +1439,18 @@ struct DrawBackend::Impl {
       else
         ++it;
     }
+    // Rodada44 frente C: memo SSBO sobreposto ao dest do resolve cai
+    // (mesma regra do memo tex acima; stash mode2 nao escreve guest).
+    for (auto it = ssbo_memo.begin();
+         guest_written && it != ssbo_memo.end();) {
+      const uint64_t b = it->second.guest_begin;
+      if (b < end && begin < b + it->second.guest_size) {
+        it = ssbo_memo.erase(it);
+        ++r44c_ssbo_memo_inval;
+      } else {
+        ++it;
+      }
+    }
     for (auto it = tex_cache.begin(); it != tex_cache.end();) {
       if (overlaps(it->second.regions)) {
         if (r34b_no_inval()) {
@@ -862,6 +1481,45 @@ struct DrawBackend::Impl {
                                 sizeof(std::array<float, 4>);
           entries.erase(entries.begin() + i);
           ++attr_inval;
+        } else {
+          ++i;
+        }
+      }
+    }
+    // Rodada45: memo attr/index sobreposto cai (conservador).
+    for (auto it = attr_memo.begin(); it != attr_memo.end();) {
+      const uint64_t b = it->second.guest_begin;
+      if (it->second.guest_size && b < end &&
+          begin < b + it->second.guest_size) {
+        it = attr_memo.erase(it);
+        ++attr_memo_inval;
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = index_memo.begin(); it != index_memo.end();) {
+      const uint64_t b = it->second.guest_begin;
+      if (it->second.guest_size && b < end &&
+          begin < b + it->second.guest_size) {
+        it = index_memo.erase(it);
+        ++idx_memo_inval;
+      } else {
+        ++it;
+      }
+    }
+    // Rodada45: idem p/ o cache de indices (conservador, stash
+    // mode2 incluso; custo e so um miss).
+    for (auto& shape_entries : index_cache) {
+      auto& entries = shape_entries.second;
+      for (size_t i = 0; i < entries.size();) {
+        const auto& entry = entries[i];
+        if (entry.guest_size &&
+            uint64_t(entry.guest_begin) < end &&
+            begin < uint64_t(entry.guest_begin) + entry.guest_size) {
+          if (entry.data)
+            index_cache_bytes -= uint64_t(entry.data->size()) * 4;
+          entries.erase(entries.begin() + i);
+          ++idx_inval;
         } else {
           ++i;
         }
@@ -1144,6 +1802,20 @@ struct DrawBackend::Impl {
                std::string& error) {
     const int64_t t0 = diag_timing() ? now_ns() : 0;
     out = PreparedDraw{};
+    // Rodada45: buffers do pool (capacidade do draw anterior;
+    // conteudo limpo aqui, preenchido abaixo ou fica vazio em
+    // stub/resolve/auto-index como no legado).
+    if (r45_buf_pool()) {
+      out.indices = std::move(pool_indices);
+      out.indices.clear();
+      // vertex_data fica VAZIO (stub/resolve/erro = legado); os
+      // buffers internos esperam no spare ate a secao de atributos.
+      for (auto& inner : pool_vertex) {
+        if (pool_vertex_spare.size() < 16)
+          pool_vertex_spare.push_back(std::move(inner));
+      }
+      pool_vertex.clear();
+    }
     out.packet = packet;
     out.state = decode_draw_state(reader());
     // Rodada13: snapshot overlay-first do resolve e do MRT. O sink lia
@@ -1218,6 +1890,34 @@ struct DrawBackend::Impl {
       error = std::string("draw sem shader carregado (VS=") +
               (have_vs ? "ok" : "ausente") + " PS=" + (have_ps ? "ok" : "ausente") + ")";
       return false;
+    }
+    // Rodada44 frente A: stub nowrite p1 (ver r44_prep_nowrite_on).
+    // Depois dos gates de viz/resolve/vs_export/sem-shader p/ o erro
+    // legado desses casos nao mudar; antes de translate/const/
+    // indice/atributo/textura, que e o custo que o corte economiza.
+    // Erros de traducao/leitura de IB/textura de um p1 sem escrita
+    // deixam de ser reportados (draw nao escreveria nada; no legado
+    // era so log+skip, sem efeito guest).
+    if (r44_prep_nowrite_on() && packet.prim_type == 1 &&
+        packet.num_indices == 1 && packet.viz_query == 0 &&
+        !out.state.depth_stencil.depth_write &&
+        !out.state.depth_stencil.stencil_test &&
+        !out.state.raster.alpha_to_mask &&
+        out.blends[0].write_mask == 0 && out.blends[1].write_mask == 0 &&
+        out.blends[2].write_mask == 0 && out.blends[3].write_mask == 0 &&
+        !ucode_has_memexport(vs_ucode) &&
+        !ucode_has_memexport(ps_ucode)) {
+      out.vertex_count = 0;  // marcador de stub p/ o sink
+      static uint64_t prep_cut_n = 0;
+      if (++prep_cut_n == 1 || prep_cut_n % 6000 == 0)
+        std::fprintf(stderr,
+            "R44_PREP_CUT_NOWRITE n=%llu pitch=%u fmt=%u msaa=%u\n",
+            (unsigned long long)prep_cut_n,
+            out.state.surface.pitch_pixels,
+            out.state.surface.color_format,
+            out.state.surface.msaa_samples_log2);
+      if (t0) t_prepare_ns += uint64_t(now_ns() - t0);
+      return true;
     }
     ShaderTranslateOptions vs_options;
     // Rodada18 frente B: vte=0x43f (w0_fmt=1, xy_fmt=0, enables de
@@ -1399,19 +2099,15 @@ struct DrawBackend::Impl {
         return false;
       }
     }
-    // Índices / contagem de vértices
-    uint32_t max_index = 0;
+    // Índices / contagem de vértices (rodada45: cache de indices
+    // decodificados; F1_R45_INDEX_CACHE=0 = decode+scan legado).
     if (packet.source_select == 0) {
-      if (!decode_index_buffer(read_guest, packet, out.indices, error))
-        return false;
       const uint32_t reset = out.state.raster.multi_prim_ib_enable
                                  ? out.state.multi_prim_reset_index
                                  : UINT32_MAX;
-      for (uint32_t idx : out.indices) {
-        if (idx == reset) continue;
-        max_index = std::max(max_index, idx + out.state.indx_offset);
-      }
-      out.vertex_count = out.indices.empty() ? 0 : max_index + 1;
+      if (!decode_index_maybe_cached(packet, reset, out.state.indx_offset,
+                                     out.indices, out.vertex_count, error))
+        return false;
     } else {  // auto-index
       out.vertex_count = packet.num_indices + out.state.indx_offset;
     }
@@ -1424,7 +2120,27 @@ struct DrawBackend::Impl {
     if (t0) t_index_ns += uint64_t(t_idx - t2);
     // Atributos (rodada41: cache opt-in F1_R41_ATTR_CACHE=1, default
     // OFF = decode legado; ver decode_attr_maybe_cached).
-    out.vertex_data.resize(out.vertex_shader.vertex_fetches.size());
+    // Rodada45 pool: extras vao p/ o spare em vez de destruir a
+    // capacidade; faltantes voltam do spare.
+    if (r45_buf_pool()) {
+      const size_t want = out.vertex_shader.vertex_fetches.size();
+      while (out.vertex_data.size() > want) {
+        if (pool_vertex_spare.size() < 8)
+          pool_vertex_spare.push_back(std::move(out.vertex_data.back()));
+        out.vertex_data.pop_back();
+      }
+      while (out.vertex_data.size() < want) {
+        if (!pool_vertex_spare.empty()) {
+          out.vertex_data.push_back(std::move(pool_vertex_spare.back()));
+          pool_vertex_spare.pop_back();
+        } else {
+          out.vertex_data.emplace_back();
+        }
+      }
+      for (auto& inner : out.vertex_data) inner.clear();
+    } else {
+      out.vertex_data.resize(out.vertex_shader.vertex_fetches.size());
+    }
     for (const auto& use : out.vertex_shader.vertex_fetches) {
       const auto constant =
           decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
@@ -1536,6 +2252,52 @@ struct DrawBackend::Impl {
                                constant.size_words, constant.endian, true};
         continue;
       }
+      // Rodada44 frente C: memo SSBO por endereco (addr/size/endian)
+      // serve sem fingerprint dentro da janela r34 (16 hits/4096
+      // draws); revalidacao cai no caminho r36 abaixo, que refresca
+      // o memo no hit/admissao e marca volatil se o conteudo mutou.
+      // Resolve sobreposto invalida (tex_cache_invalidate_overlap).
+      if (r44c_hash_memo() && r36_ssbo() && constant.valid &&
+          constant.size_words && constant.size_words <= (1u << 22)) {
+        auto mit = ssbo_memo.find(ssbo_key);
+        if (mit != ssbo_memo.end() && !mit->second.is_volatile &&
+            mit->second.data && mit->second.stable >= 2 &&
+            mit->second.changes == 0 &&
+            mit->second.hits_since_validate < r34b_reval_hits() &&
+            draws_prepared - mit->second.last_validate_draw <= 4096) {
+          bool serve_memo = true;
+          if (r44c_verify()) {
+            const std::vector<GuestRegion> region = {
+                {constant.address_bytes & kPhysicalMask,
+                 uint64_t(constant.size_words) * 4}};
+            uint64_t fresh_fp = 0;
+            const int64_t th0 = diag_timing() ? now_ns() : 0;
+            const bool fp_ok = fingerprint_regions(region, fresh_fp);
+            if (th0) {
+              t_ssbo_fp_ns += uint64_t(now_ns() - th0);
+              ++ssbo_fp_calls;
+            }
+            if (fp_ok && fresh_fp == mit->second.fingerprint) {
+              ++r44c_ssbo_memo_verify_ok;
+            } else {
+              ++r44c_ssbo_memo_verify_mismatch;
+              mit->second.is_volatile = true;
+              ++r44c_ssbo_memo_volatile;
+              serve_memo = false;  // caminho r36 decide com fp fresco
+            }
+          }
+          if (serve_memo) {
+            ++mit->second.hits_since_validate;
+            ++r44c_ssbo_memo_hit;
+            out.ssbo_data[i] = mit->second.data;
+            out.ssbo_keys[i] = mit->second.content_key;
+            if (ssbo_dedup)
+              ssbo_seen_put(ssbo_key, mit->second.data,
+                            mit->second.content_key);
+            continue;
+          }
+        }
+      }
       // Rodada36: cache SSBO por forma+fingerprint (sem endereco).
       uint64_t ssbo_shape = 0, ssbo_fp = 0;
       bool ssbo_fp_ok = false;
@@ -1549,7 +2311,14 @@ struct DrawBackend::Impl {
         const std::vector<GuestRegion> region = {
             {constant.address_bytes & kPhysicalMask,
              uint64_t(constant.size_words) * 4}};
-        ssbo_fp_ok = fingerprint_regions(region, ssbo_fp);
+        {
+          const int64_t th0 = diag_timing() ? now_ns() : 0;
+          ssbo_fp_ok = fingerprint_regions(region, ssbo_fp);
+          if (th0) {
+            t_ssbo_fp_ns += uint64_t(now_ns() - th0);
+            ++ssbo_fp_calls;
+          }
+        }
         if (ssbo_fp_ok) {
           auto cit = ssbo_cache.find(ssbo_shape);
           if (cit != ssbo_cache.end()) {
@@ -1583,11 +2352,27 @@ struct DrawBackend::Impl {
                   entry.is_volatile = true;
                   ++ssbo_volatile_n;
                   serve = false;
+                  // r44c: conteudo mutou sob o mesmo endereco/fp.
+                  if (auto mit = ssbo_memo.find(ssbo_key);
+                      mit != ssbo_memo.end() && !mit->second.is_volatile) {
+                    mit->second.is_volatile = true;
+                    ++r44c_ssbo_memo_volatile;
+                  }
                 }
               }
               if (!serve) break;
               ++entry.hits;
               ++ssbo_hit;
+              if (r44c_hash_memo()) {
+                SsboMemo memo;
+                memo.data = entry.data;
+                memo.content_key = entry.content_key;
+                memo.fingerprint = ssbo_fp;
+                memo.guest_begin = constant.address_bytes & kPhysicalMask;
+                memo.guest_size = uint64_t(constant.size_words) * 4;
+                memo.last_validate_draw = draws_prepared;
+                ssbo_memo_refresh(ssbo_key, std::move(memo));
+              }
               out.ssbo_data[i] = entry.data;
               out.ssbo_keys[i] = entry.content_key;
               if (ssbo_dedup)
@@ -1672,6 +2457,16 @@ struct DrawBackend::Impl {
           ssbo_cache_bytes += uint64_t(constant.size_words) * 4;
         }
       }
+      if (r44c_hash_memo() && ssbo_fp_ok && out.ssbo_keys[i]) {
+        SsboMemo memo;
+        memo.data = ssbo_buf;
+        memo.content_key = out.ssbo_keys[i];
+        memo.fingerprint = ssbo_fp;
+        memo.guest_begin = constant.address_bytes & kPhysicalMask;
+        memo.guest_size = uint64_t(constant.size_words) * 4;
+        memo.last_validate_draw = draws_prepared;
+        ssbo_memo_refresh(ssbo_key, std::move(memo));
+      }
       if (ssbo_dedup)
         ssbo_seen_put(ssbo_key, ssbo_buf, out.ssbo_keys[i]);
     }
@@ -1709,8 +2504,45 @@ struct DrawBackend::Impl {
         std::fprintf(stderr, "\n");
       }
     }
-    // Constantes ALU snapshot
-    if (const_mirror_on()) {
+    // Constantes ALU snapshot. Rodada44 frente C: materializa so os
+    // vec4 que VS/PS leem (alu_const_used do translator; leitura
+    // dinamica c[base+aL/a0] = banco inteiro do stage). Fill exato
+    // por draw: overlay (mirror) ou read_reg do CP, sem cache —
+    // cache CP servia stale (verify mismatch 206k dwords/66k draws,
+    // escrita type-0 entre INVALIDATEs). Slot nao usado fica 0 no
+    // PreparedDraw (zero-init) e o shader nao le; upload UBO 8KB no
+    // record continua (vulkan_backend, fora desta frente).
+    // F1_R44C_CONST_USED=0 = fill legado dos 512 vec4.
+    if (const_mirror_on() && r44c_const_used()) {
+      uint64_t used[8]{};
+      for (int w = 0; w < 4; ++w) {
+        used[w] = out.vertex_shader.alu_const_dynamic
+                      ? ~0ull
+                      : out.vertex_shader.alu_const_used[w];
+        used[4 + w] = out.pixel_shader.alu_const_dynamic
+                          ? ~0ull
+                          : out.pixel_shader.alu_const_used[w];
+      }
+      for (uint32_t w = 0; w < 8; ++w) {
+        uint64_t bits = used[w];
+        while (bits) {
+          const uint32_t slot = w * 64 + uint32_t(__builtin_ctzll(bits));
+          bits &= bits - 1;
+          ++r44c_const_used_vec4;
+          for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t i = slot * 4 + c;
+            uint32_t v;
+            if (alu_mirror_valid[i / 64] & (1ull << (i % 64))) {
+              v = alu_mirror[i];
+            } else {
+              v = read_reg ? read_reg(reg::kAluConstantBase + i) : 0;
+              ++r44c_const_fill_dw;
+            }
+            std::memcpy(&out.alu_constants[slot][c], &v, 4);
+          }
+        }
+      }
+    } else if (const_mirror_on()) {
       std::memcpy(out.alu_constants, alu_mirror, sizeof(alu_mirror));
       for (uint32_t w = 0; w < 2048 / 64; ++w) {
         uint64_t missing = ~alu_mirror_valid[w];
@@ -1719,6 +2551,7 @@ struct DrawBackend::Impl {
           missing &= missing - 1;
           const uint32_t v = read_reg ? read_reg(reg::kAluConstantBase + i) : 0;
           std::memcpy(&out.alu_constants[i / 4][i % 4], &v, 4);
+          ++r44c_const_fill_dw;
         }
       }
     } else {
@@ -1730,9 +2563,13 @@ struct DrawBackend::Impl {
     }
     // Bool/loop constants snapshot (v194 wiring): 8 dwords de bool
     // (256 bits) + 32 dwords de loop, na ordem do membro bool_loop[40]
-    // do UBO. Lidos sempre (barato); o upload Vulkan só anexa os 160 B
-    // quando algum shader do draw usa b#/i#.
-    if (const_mirror_on()) {
+    // do UBO. Rodada44 frente C: sem b#/i# em nenhum shader nao
+    // materializa (upload ja gateava pelo mesmo flag; exato).
+    if (const_mirror_on() && r44c_const_used() &&
+        !out.vertex_shader.uses_bool_loop_constants &&
+        !out.pixel_shader.uses_bool_loop_constants) {
+      ++r44c_bool_skip;
+    } else if (const_mirror_on()) {
       std::memcpy(out.bool_loop_constants.data(), bool_loop_mirror,
                   sizeof(bool_loop_mirror));
       uint64_t missing = ~bool_loop_valid & ((1ull << 40) - 1);
@@ -1921,7 +2758,11 @@ struct DrawBackend::Impl {
             memo_served = true;
             if (r34b_verify()) {
               uint64_t fresh_hash = 0;
-              if (hash_regions(regions, fresh_hash)) {
+              // Rodada44 frente C: content_key r36 vem do hash
+              // normalizado (sem endereco); verify legado hasheava
+              // com endereco e mismatchava 113/113 memo hits,
+              // marcando tudo volatil. Mesmo modo do caminho real.
+              if (hash_regions(regions, fresh_hash, r36_texfp())) {
                 const uint64_t fresh_key = key_from_hash(fresh_hash);
                 if (fresh_key == content_key) {
                   ++memo_verify_ok;
@@ -1991,6 +2832,25 @@ struct DrawBackend::Impl {
                 content_key = entry.content_key;
                 hash_ok = true;
                 memo_served = true;  // pula o hash completo abaixo
+                // Rodada44 frente C: hit de fingerprint (conteudo
+                // validado neste draw) refresca o memo por endereco;
+                // sem isto o memo nunca revalidava e todo fetch
+                // pagava fingerprint (hash 10,8us/draw r43int,
+                // memo_hit=250). Volatil nao refresca (hash sempre).
+                if (r44c_hash_memo() && r34b_hash_memo()) {
+                  auto mit = hash_memo.find(fetch_key);
+                  if (mit == hash_memo.end() || !mit->second.is_volatile) {
+                    if (hash_memo.size() >= 512 &&
+                        mit == hash_memo.end())
+                      hash_memo.clear();
+                    HashMemo memo;
+                    memo.content_key = content_key;
+                    memo.regions = regions;
+                    memo.last_validate_draw = draws_prepared;
+                    hash_memo[fetch_key] = std::move(memo);
+                    ++r44c_tex_memo_refresh;
+                  }
+                }
                 break;
               }
             }
@@ -2359,6 +3219,7 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
       // Registra VGT_DMA_*/DRAW_INITIATOR no overlay (como hardware).
       PreparedDraw prepared;
       if (!im.prepare(packet, prepared, error)) {
+        im.reclaim_pool(prepared);
         ++im.draws_rejected;
         return false;
       }
@@ -2389,8 +3250,51 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
             (unsigned long long)(im.t_index_ns / 1000000),
             (unsigned long long)(im.t_attr_ns / 1000000),
             (unsigned long long)(im.t_ssbo_ns / 1000000));
-      if (im.sink) return im.sink(prepared, error);
-      return true;
+      if (Impl::diag_timing() && im.draws_prepared % 6000 == 0)
+        std::fprintf(stderr,
+            "R44C_CONST_HASH const_fill_dw=%llu const_used_vec4=%llu "
+            "bool_skip=%llu "
+            "tex_memo_refresh=%llu ssbo_memo_hit=%llu "
+            "ssbo_memo_verify_ok=%llu ssbo_memo_verify_mismatch=%llu "
+            "ssbo_memo_volatile=%llu ssbo_memo_inval=%llu "
+            "ssbo_fp_ms=%llu ssbo_fp_calls=%llu\n",
+            (unsigned long long)im.r44c_const_fill_dw,
+            (unsigned long long)im.r44c_const_used_vec4,
+            (unsigned long long)im.r44c_bool_skip,
+            (unsigned long long)im.r44c_tex_memo_refresh,
+            (unsigned long long)im.r44c_ssbo_memo_hit,
+            (unsigned long long)im.r44c_ssbo_memo_verify_ok,
+            (unsigned long long)im.r44c_ssbo_memo_verify_mismatch,
+            (unsigned long long)im.r44c_ssbo_memo_volatile,
+            (unsigned long long)im.r44c_ssbo_memo_inval,
+            (unsigned long long)(im.t_ssbo_fp_ns / 1000000),
+            (unsigned long long)im.ssbo_fp_calls);
+      if (Impl::diag_timing() && im.draws_prepared % 6000 == 0)
+        std::fprintf(stderr,
+            "R45_VTXIDX idx_fp_ms=%llu idx_copy_ms=%llu "
+            "idx_decode_ms=%llu attr_fp_ms=%llu attr_copy_ms=%llu "
+            "attr_decode_ms=%llu attr_memo[hit=%llu vok=%llu "
+            "vmis=%llu vol=%llu inval=%llu] idx_memo[hit=%llu "
+            "vok=%llu vmis=%llu vol=%llu inval=%llu]\n",
+            (unsigned long long)(im.t_idx_fp_ns / 1000000),
+            (unsigned long long)(im.t_idx_copy_ns / 1000000),
+            (unsigned long long)(im.t_idx_decode_ns / 1000000),
+            (unsigned long long)(im.t_attr_fp_ns / 1000000),
+            (unsigned long long)(im.t_attr_copy_ns / 1000000),
+            (unsigned long long)(im.t_attr_decode_ns / 1000000),
+            (unsigned long long)im.attr_memo_hit,
+            (unsigned long long)im.attr_memo_verify_ok,
+            (unsigned long long)im.attr_memo_verify_mismatch,
+            (unsigned long long)im.attr_memo_volatile,
+            (unsigned long long)im.attr_memo_inval,
+            (unsigned long long)im.idx_memo_hit,
+            (unsigned long long)im.idx_memo_verify_ok,
+            (unsigned long long)im.idx_memo_verify_mismatch,
+            (unsigned long long)im.idx_memo_volatile,
+            (unsigned long long)im.idx_memo_inval);
+      const bool sink_ok = im.sink ? im.sink(prepared, error) : true;
+      im.reclaim_pool(prepared);
+      return sink_ok;
     }
     case 0x34: case 0x35:
       error = "DRAW_INDX_BIN nao suportado (predicated tiling)";
@@ -2408,7 +3312,13 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
                        (unsigned long long)diag_n);
       }
       im.overlay_clear();
-      im.hash_memo.clear();  // rodada34: fronteira conservadora do memo
+      // Rodada34 limpava o memo aqui; com INVALIDATE a cada ~5 draws
+      // (29k/90s r43int) o memo nunca servia (hit=250). Rodada44
+      // frente C: INVALIDATE e estado PM4, nao mutacao de memoria
+      // guest; memo sobrevive como tex_fp/ssbo_cache ja sobreviviam,
+      // com invalidacao exata por resolve sobreposto e janela
+      // 16 hits/4096 draws. F1_R44C_HASH_MEMO=0 = legado (limpa).
+      if (!Impl::r44c_hash_memo()) im.hash_memo.clear();
       handled = false;  // CP também trata (no-op lá)
       return true;
     default:

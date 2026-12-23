@@ -165,7 +165,27 @@ class VulkanDrawRenderer {
   // cmd (merge; F1_R35_RP_MERGE=0 legado fecha por draw). Chamador
   // fecha antes de vkEndCommandBuffer/submit e antes de gravar
   // transfer/barrier no mesmo cmd fora do record.
+  // Rodada43 frente B (F1_R43_RECORD_PIPE=1, default OFF): record_draw_mrt
+  // em batch mode enfileira snapshot do PreparedDraw p/ thread de
+  // record dedicada (fila limitada, secundarios por segmento);
+  // end_open_render_pass e a barreira que drena a fila e executa os
+  // secundarios no cmd antes do submit. DrawResources async ficam
+  // retidos no renderer por slot (res volta vazio) e sao destruidos
+  // em reset_scratch_slot/flush_scratch pos-fence; erro de record
+  // async e contado/logado, nao retornado. SSBO lazy e snapshot
+  // grande gravam inline apos drenar. Demais metodos sao barreira.
   void end_open_render_pass(VkCommandBuffer cmd);
+  // Rodada45 frente C: copia RT (TRANSFER_SRC) -> buffer host gravada
+  // NA ORDEM do batch aberto, sem flush/drain do chamador: com o pipe
+  // de record ligado vira job FIFO (a thread de record grava a copia
+  // no segmento, apos os draws enfileirados); sem pipe grava inline no
+  // cmd (fecha RP aberto, barriers TRANSFER<->attachment). O chamador
+  // so le o buffer apos a fence do submit deste cmd. E o que permite
+  // coalescer o resolve no batch (F1_R45_RESOLVE_COALESCE) em vez de
+  // flush+submit separado a cada resolve (~5 draws).
+  bool record_resolve_copy(VkCommandBuffer cmd, VkImage src,
+                           int32_t src_x, int32_t src_y, uint32_t width,
+                           uint32_t height, VkBuffer dst);
   void flush_scratch();
   // Rodada23 frente B (async batches): o chamador pode manter varios
   // batches submetidos sem fence wait; scratch/descriptor pool NAO

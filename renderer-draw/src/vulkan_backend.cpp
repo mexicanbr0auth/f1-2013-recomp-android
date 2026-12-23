@@ -4,7 +4,10 @@
 #include "xenos_draw/vulkan_backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +15,9 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 
 namespace xenos_draw {
@@ -470,11 +475,16 @@ struct VulkanDrawRenderer::Impl {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
   }
-  // Rodada35 RP merge: estado do render pass aberto no cmd atual.
-  VkCommandBuffer open_rp_cmd = VK_NULL_HANDLE;
-  VkRenderPass open_rp_pass = VK_NULL_HANDLE;
-  VkFramebuffer open_rp_fb = VK_NULL_HANDLE;
-  VkExtent2D open_rp_extent{};
+  // Rodada35 RP merge: render pass aberto por command buffer.
+  // Rodada43 frente B: mapa por cmd — o primario (draw inline) e o
+  // secundario do pipeline de record podem ter RP aberto ao mesmo
+  // tempo; um unico slot sobrescreveria o estado do outro.
+  struct OpenRp {
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkExtent2D extent{};
+  };
+  std::unordered_map<VkCommandBuffer, OpenRp> open_rps;
   uint64_t rp_merged = 0, rp_begun = 0;
   static bool rp_merge_on() {
     static const bool on = [] {
@@ -489,17 +499,111 @@ struct VulkanDrawRenderer::Impl {
     return on;
   }
   void end_open_rp(VkCommandBuffer cmd) {
-    if (open_rp_cmd && open_rp_cmd == cmd) {
+    auto it = open_rps.find(cmd);
+    if (it != open_rps.end()) {
       vkCmdEndRenderPass(cmd);
-      open_rp_cmd = VK_NULL_HANDLE;
-      open_rp_pass = VK_NULL_HANDLE;
-      open_rp_fb = VK_NULL_HANDLE;
+      open_rps.erase(it);
     }
   }
   uint64_t vk_tex_hit = 0, vk_tex_admit = 0, vk_tex_bypass = 0,
            vk_tex_evict = 0, vk_tex_log_n = 0;
-  static constexpr size_t kVkTexCacheMaxEntries = 64;
-  static constexpr uint64_t kVkTexCacheMaxBytes = 128ull << 20;
+  // Rodada45 frente B (textura record): censo r44int-def90/r44c-v3on90
+  // mostrou o cache VK travado no cap de 64 entradas (71-76MB de
+  // 128MB): admit/evict congelam (96/32) porque o working set
+  // (~108 conteudos decodificados no backend, 90 entradas/189MB)
+  // excede 64 e todas as entradas foram usadas ha <1024 draws, entao
+  // tex_cache_make_room retorna false p/ sempre e ~10% dos fetches
+  // (bypass ~600/6000) re-upam a textura inteira a cada draw
+  // (tex_ms delta ~276-370us/draw na transicao). Bytes nao eram o
+  // teto; entradas eram. Default 192 entradas mantendo o teto de
+  // 128MB (memoria device nao sobe alem do ja admitido).
+  // Rollback: F1_R45_VK_TEX_ENTRIES=64 (legado r44).
+  // F1_R45_VK_TEX_MB ajusta o teto de bytes (default 128 legado).
+  static size_t vk_tex_max_entries() {
+    static const size_t v = [] {
+      const char* e = std::getenv("F1_R45_VK_TEX_ENTRIES");
+      long n = e ? std::atol(e) : 192;
+      if (n < 8) n = 8;
+      if (n > 1024) n = 1024;
+      return size_t(n);
+    }();
+    return v;
+  }
+  static uint64_t vk_tex_max_bytes() {
+    static const uint64_t v = [] {
+      const char* e = std::getenv("F1_R45_VK_TEX_MB");
+      long n = e ? std::atol(e) : 128;
+      if (n < 16) n = 16;
+      if (n > 1024) n = 1024;
+      return uint64_t(n) << 20;
+    }();
+    return v;
+  }
+  // F1_R45_TEX_ADMIT1=1: admite ja na 1a aparicao se couber SEM
+  // evictar (sem waitIdle); default OFF (admissao 2a legada protege
+  // contra frame de video YUV poluindo o cache). A/B decide.
+  static bool r45_admit1() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_TEX_ADMIT1");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // Censo por caminho do tex_ms (F1_DIAG_TIMING imprime a cada 6000
+  // fetches; contadores sempre, timing so com diag).
+  enum TexPath : int {
+    kTexAlias = 0, kTexStashUp, kTexStashReuse, kTexVkHit, kTexUpAdmit,
+    kTexUpBypassFirst, kTexUpBypassRoom, kTexUpNoKey, kTexOther,
+    kTexPathN
+  };
+  uint64_t r45_tex_total = 0;
+  uint64_t r45_tex_n[kTexPathN]{};
+  uint64_t r45_tex_ns[kTexPathN]{};
+  uint64_t r45_tex_bytes[kTexPathN]{};
+  uint64_t r45_bypass_repeat = 0, r45_room_fail_entries = 0,
+           r45_room_fail_bytes = 0, r45_room_waits = 0,
+           r45_last_room_fail = 0;  // 1=entradas 2=bytes (tudo recente)
+  std::unordered_map<uint64_t, uint64_t> r45_bypass_distinct;
+  std::unordered_map<uint64_t, uint64_t> r45_content_distinct;
+  void r45_tex_maybe_log() {
+    if (!diag_timing() || r45_tex_total % 6000 != 0) return;
+    auto ms = [&](int i) {
+      return (unsigned long long)(r45_tex_ns[i] / 1000000);
+    };
+    auto mb = [&](int i) {
+      return (unsigned long long)(r45_tex_bytes[i] >> 20);
+    };
+    std::fprintf(stderr,
+        "R45_TEX_CENSUS total=%llu alias=%llu/%llums stash_up=%llu/%lluMB/"
+        "%llums stash_reuse=%llu/%llums vk_hit=%llu/%llums "
+        "admit=%llu/%lluMB/%llums byp_first=%llu/%lluMB/%llums "
+        "byp_room=%llu/%lluMB/%llums repeat=%llu distinct_byp=%zu "
+        "distinct_content=%zu nokey=%llu/%lluMB/%llums other=%llu/%llums "
+        "room_fail_e=%llu room_fail_b=%llu waits=%llu entries=%zu "
+        "cacheMB=%llu caps=%zu/%lluMB\n",
+        (unsigned long long)r45_tex_total,
+        (unsigned long long)r45_tex_n[kTexAlias], ms(kTexAlias),
+        (unsigned long long)r45_tex_n[kTexStashUp], mb(kTexStashUp),
+        ms(kTexStashUp),
+        (unsigned long long)r45_tex_n[kTexStashReuse], ms(kTexStashReuse),
+        (unsigned long long)r45_tex_n[kTexVkHit], ms(kTexVkHit),
+        (unsigned long long)r45_tex_n[kTexUpAdmit], mb(kTexUpAdmit),
+        ms(kTexUpAdmit),
+        (unsigned long long)r45_tex_n[kTexUpBypassFirst],
+        mb(kTexUpBypassFirst), ms(kTexUpBypassFirst),
+        (unsigned long long)r45_tex_n[kTexUpBypassRoom],
+        mb(kTexUpBypassRoom), ms(kTexUpBypassRoom),
+        (unsigned long long)r45_bypass_repeat, r45_bypass_distinct.size(),
+        r45_content_distinct.size(),
+        (unsigned long long)r45_tex_n[kTexUpNoKey], mb(kTexUpNoKey),
+        ms(kTexUpNoKey),
+        (unsigned long long)r45_tex_n[kTexOther], ms(kTexOther),
+        (unsigned long long)r45_room_fail_entries,
+        (unsigned long long)r45_room_fail_bytes,
+        (unsigned long long)r45_room_waits, tex_cache.size(),
+        (unsigned long long)(tex_cache_bytes >> 20), vk_tex_max_entries(),
+        (unsigned long long)(vk_tex_max_bytes() >> 20));
+  }
   static bool tex_cache_on() {
     static const bool on = [] {
       const char* e = std::getenv("F1_TEX_CACHE");
@@ -634,8 +738,8 @@ struct VulkanDrawRenderer::Impl {
   // true se há espaço (evictando LRU velho se preciso) p/ admitir.
   bool tex_cache_make_room(uint64_t incoming_bytes) {
     bool waited = false;
-    while (tex_cache.size() >= kVkTexCacheMaxEntries ||
-           tex_cache_bytes + incoming_bytes > kVkTexCacheMaxBytes) {
+    while (tex_cache.size() >= vk_tex_max_entries() ||
+           tex_cache_bytes + incoming_bytes > vk_tex_max_bytes()) {
       auto lru = tex_cache.end();
       for (auto it = tex_cache.begin(); it != tex_cache.end(); ++it) {
         if (it->second.last_used_draw + 1024 >= draw_counter) continue;
@@ -643,10 +747,15 @@ struct VulkanDrawRenderer::Impl {
             it->second.last_used_draw < lru->second.last_used_draw)
           lru = it;
       }
-      if (lru == tex_cache.end()) return false;  // tudo recente: bypass
+      if (lru == tex_cache.end()) {  // tudo recente: bypass
+        r45_last_room_fail =
+            tex_cache.size() >= vk_tex_max_entries() ? 1 : 2;
+        return false;
+      }
       if (!waited) {
         vkDeviceWaitIdle(device);
         waited = true;
+        ++r45_room_waits;
       }
       desc_cache_invalidate();  // r41: view/sampler do cache morrem abaixo
       if (lru->second.sampler)
@@ -860,7 +969,571 @@ struct VulkanDrawRenderer::Impl {
         (unsigned long long)(tex_cache_bytes >> 20),
         (unsigned long long)vk_tex_evict);
   }
+  // Rodada43 frente B: pipeline prepare||record (F1_R43_RECORD_PIPE=1,
+  // default OFF = rollback p/ record sincrono na worker thread).
+  //
+  // Problema: prepare (backend) e record (aqui) rodam seriais na GPU
+  // worker; nenhum dos dois e thread-safe p/ N threads (caches, scratch
+  // slots, descriptor pool, open RP, alias/stash). Subset seguro:
+  // UMA thread de record dedicada + fila limitada de snapshots
+  // (PreparedDraw copiado por valor: vertex/indices/alu/texturas sem
+  // cache; decoded/ssbo sao shared_ptr imutaveis, custo ~0). Todo o
+  // estado do Impl continua single-thread (so a thread de record toca
+  // caches/scratch/pool); a worker so enfileira e faz barreiras.
+  //
+  // A thread de record grava em command buffers SECUNDARIOS por
+  // segmento (draws consecutivos do mesmo primario/slot, RP merge
+  // preservado dentro do segmento). Gravar direto no primario seria
+  // corrida: a integracao grava barrier de transicao inicial no
+  // primario entre draws (sink) sem passar pelo renderer. O execute
+  // dos secundarios acontece na worker em end_open_render_pass (ponto
+  // que flush_batch ja chama antes de vkEnd/submit): barreira =
+  // enfileira close + drena a fila + fecha RP inline do primario +
+  // vkCmdExecuteCommands. Barrier de transicao gravada no primario
+  // executa antes do segmento inteiro: e UNDEFINED->TRANSFER_SRC de
+  // superficie recem-criada (primeiro uso; evict faz flush antes de
+  // destruir), entao antecipar nao muda semantica.
+  //
+  // DrawResources dos jobs ficam no renderer por slot de scratch e
+  // sao destruidos em reset_scratch_slot/flush_scratch (chamados pela
+  // integracao apos a fence do slot/drain) — o `res` do chamador vai
+  // vazio no caminho async. Erro de record async nao volta p/ o sink
+  // (draw ja contado): contado + logado (primeiros 5), segmento segue
+  // (uploads parciais viajam, mesma semantica do record sincrono).
+  //
+  // Excluidos do async (inline apos drenar+executar, ordem preservada):
+  //  - ssbo_sources lazy validos: o record leria guest atrasado ate
+  //    profundidade da fila (guest pode reusar o buffer);
+  //  - snapshot grande (textura sem cache >1MB ou vertex+indices
+  //    >4MB): copia custaria mais que o record economizado.
+  // set_host_alias vira job FIFO (ordem vs draws preservada); todos
+  // os outros metodos publicos sao barreira (drenam a fila) — em
+  // particular set_active_scratch_slot, que garante active_slot ==
+  // slot do job enquanto a thread grava.
+  // Pool secundario: attach nao recebe queue family; usa a 1a familia
+  // grafica (lavapipe/Mali: unica). Se o owner submeter numa familia
+  // grafica diferente, execute e invalido — por isso default OFF.
+  //
+  // Rodada45 frente C (F1_R45_PIPE_NOBARRIER=1, so com o pipe ligado;
+  // =0 rollback p/ barreiras r43): o drain medio era 565us/attempt
+  // porque a barreira caia a cada ~5 draws (resolve com writeback
+  // flushava o batch; lazy SSBO gravava inline; set_active/reset/
+  // scratch_used drenavam por batch). Cortes:
+  //  - lazy SSBO: snapshot guest na worker no enqueue (endian aplicado,
+  //    dedup por fonte) em vez de inline+close+drain; o record le o
+  //    snapshot, nao o guest atrasado. Falha de leitura = inline legado.
+  //  - set_active_scratch_slot: so bookkeeping da worker (worker_slot);
+  //    a thread de record poe active_slot=job.slot antes de gravar.
+  //  - reset_scratch_slot: job FIFO kResetSlot (reap+reset na thread
+  //    de record, em ordem vs draws do slot; fence do slot ja esperada
+  //    pelo chamador, contrato igual ao legado).
+  //  - scratch_used_bytes: cursor atomico por slot (aprox. p/ guarda
+  //    de 96MB), sem drain. create_host_mrt/rt: sem drain (so aloca
+  //    objeto novo; destroy continua drenando: jobs snapshotam handles).
+  //  - record_resolve_copy: copia do resolve como job FIFO kCopy no
+  //    segmento (resolve coalescido no batch, ver draw_integration).
+  // Restam drenando: end_open_render_pass (execute+submit), inline
+  // grande, destroy_*, host_alias_pending_src, flush_scratch/shutdown.
+  static bool pipe_nobarrier() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R45_PIPE_NOBARRIER");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool pipe_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R43_RECORD_PIPE");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static uint32_t pipe_depth() {
+    static const uint32_t depth = [] {
+      const char* e = std::getenv("F1_R43_RECORD_PIPE_DEPTH");
+      long v = e ? std::atol(e) : 64;
+      if (v < 4) v = 4;
+      if (v > 128) v = 128;
+      return uint32_t(v);
+    }();
+    return depth;
+  }
+  static constexpr uint64_t kPipeMaxQueuedBytes = 48ull << 20;
+  struct PipeJob {
+    enum Kind { kDraw, kAlias, kClose, kCopy, kResetSlot } kind = kDraw;
+    VkCommandBuffer primary = VK_NULL_HANDLE;
+    HostMultiRenderTarget mrt{};
+    uint32_t attachment_count = 0;
+    PreparedDraw draw;  // snapshot por valor
+    std::array<BlendState, 4> blends{};
+    bool clear = false;
+    uint32_t clear_mask = 0;
+    std::array<float, 4> clear_color{};
+    float clear_depth = 1.0f;
+    uint32_t slot = 0;
+    uint64_t bytes = 0;
+    uint32_t alias_dest = 0;
+    VkImage alias_src = VK_NULL_HANDLE;
+    int32_t alias_x = 0, alias_y = 0;
+    uint32_t alias_w = 0, alias_h = 0;
+    VkFormat alias_format = VK_FORMAT_UNDEFINED;
+    // kCopy (r45): copia RT->buffer do resolve coalescido.
+    VkImage copy_src = VK_NULL_HANDLE;
+    int32_t copy_x = 0, copy_y = 0;
+    uint32_t copy_w = 0, copy_h = 0;
+    VkBuffer copy_dst = VK_NULL_HANDLE;
+  };
+  struct PipeSeg {
+    VkCommandBuffer primary = VK_NULL_HANDLE;
+    VkCommandBuffer secondary = VK_NULL_HANDLE;
+    uint32_t slot = 0;
+  };
+  VulkanDrawRenderer* owner = nullptr;
+  VkCommandPool pipe_pool = VK_NULL_HANDLE;
+  uint32_t pipe_family = UINT32_MAX;
+  std::thread pipe_thread;
+  std::mutex pipe_mu;
+  std::condition_variable pipe_cv_work, pipe_cv_space, pipe_cv_done;
+  std::deque<PipeJob> pipe_queue;
+  std::atomic<uint64_t> pipe_submitted{0}, pipe_completed{0};
+  uint64_t pipe_queued_bytes = 0;  // pipe_mu
+  bool pipe_started = false, pipe_stop_flag = false;
+  std::atomic<bool> pipe_broken{false};
+  std::atomic<bool> pipe_seg_open{false};
+  // Segmento em gravacao: so a thread de record toca.
+  VkCommandBuffer seg_cmd = VK_NULL_HANDLE, seg_primary = VK_NULL_HANDLE;
+  uint32_t seg_slot = 0;
+  std::vector<PipeSeg> pipe_pending;   // pipe_mu; aguardando execute
+  std::vector<PipeSeg> pipe_executed;  // pipe_mu; liberar pos-fence
+  // r45: slot pretendido pela worker (set_active sem drain) e cursor
+  // do scratch por slot publicado pela thread de record.
+  uint32_t worker_slot = 0;
+  std::array<std::atomic<uint64_t>, 8> pipe_cursor{};
+  std::array<std::vector<DrawResources>, 8> pipe_resources;
+  // Diag: worker escreve copy/wait/drain/inline; thread escreve
+  // record/errors/segments (atomicos).
+  uint64_t pipe_jobs = 0, pipe_attempts = 0, pipe_inline_lazy = 0,
+           pipe_inline_big = 0,
+           pipe_copy_ns = 0, pipe_queue_wait_ns = 0, pipe_drain_ns = 0,
+           pipe_drains = 0, pipe_depth_max = 0, pipe_bytes_max = 0,
+           pipe_executed_n = 0, pipe_pending_other = 0,
+           pipe_discarded = 0, pipe_lazy_snap_n = 0,
+           pipe_lazy_snap_bytes = 0, pipe_lazy_snap_ns = 0,
+           pipe_copy_jobs = 0, pipe_reset_jobs = 0;
+  // r45: atribuicao dos drains que esperaram (por chamador).
+  enum DrainSite : int {
+    kDrainEndOpen = 0, kDrainInline, kDrainSetActive, kDrainReset,
+    kDrainScratchUsed, kDrainAliasQuery, kDrainCreate, kDrainDestroy,
+    kDrainFlushScratch, kDrainOther, kDrainSiteN
+  };
+  uint64_t pipe_drain_by[kDrainSiteN]{};
+  std::atomic<uint64_t> pipe_record_ns{0}, pipe_errors{0},
+      pipe_segments{0}, pipe_slot_mismatch{0};
+
+  void apply_host_alias(uint32_t dest, VkImage src, int32_t src_x,
+                        int32_t src_y, uint32_t width, uint32_t height,
+                        VkFormat format);
+  bool pipe_ready() const {
+    return pipe_on() && pipe_pool && !pipe_broken.load();
+  }
+  void pipe_create_pool() {
+    if (!pipe_on() || !physical || !device || pipe_pool) return;
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> fams(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, fams.data());
+    for (uint32_t i = 0; i < count; ++i)
+      if (fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+        pipe_family = i;
+        break;
+      }
+    VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    info.queueFamilyIndex = pipe_family;
+    if (pipe_family == UINT32_MAX ||
+        vkCreateCommandPool(device, &info, nullptr, &pipe_pool) !=
+            VK_SUCCESS) {
+      pipe_pool = VK_NULL_HANDLE;
+      pipe_broken = true;
+      std::fprintf(stderr,
+                   "R43_RECORD_PIPE off: sem pool secundario (family=%u)\n",
+                   pipe_family);
+      return;
+    }
+    pipe_broken = false;
+    std::fprintf(stderr, "R43_RECORD_PIPE on family=%u depth=%u\n",
+                 pipe_family, pipe_depth());
+  }
+  void pipe_ensure_thread() {
+    if (pipe_started || pipe_broken.load()) return;
+    pipe_stop_flag = false;
+    pipe_thread = std::thread([this] { pipe_loop(); });
+    pipe_started = true;
+  }
+  // Worker: enfileira com backpressure (profundidade + bytes).
+  void pipe_enqueue(PipeJob&& job) {
+    const int64_t t0 = diag_timing() ? now_ns() : 0;
+    {
+      std::unique_lock lk(pipe_mu);
+      pipe_cv_space.wait(lk, [&] {
+        return pipe_queue.empty() ||
+               (pipe_queue.size() < pipe_depth() &&
+                pipe_queued_bytes + job.bytes <= kPipeMaxQueuedBytes);
+      });
+      pipe_queued_bytes += job.bytes;
+      pipe_queue.push_back(std::move(job));
+      pipe_submitted.fetch_add(1);
+      if (pipe_queue.size() > pipe_depth_max)
+        pipe_depth_max = pipe_queue.size();
+      if (pipe_queued_bytes > pipe_bytes_max)
+        pipe_bytes_max = pipe_queued_bytes;
+    }
+    pipe_cv_work.notify_one();
+    if (t0) pipe_queue_wait_ns += uint64_t(now_ns() - t0);
+  }
+  // Barreira da worker: espera todos os jobs enfileirados gravarem.
+  // Conta so drains que esperaram de fato (fila nao vazia na entrada).
+  void pipe_drain(DrainSite site = kDrainOther) {
+    if (!pipe_started) return;
+    const int64_t t0 = diag_timing() ? now_ns() : 0;
+    {
+      std::unique_lock lk(pipe_mu);
+      if (pipe_completed.load() >= pipe_submitted.load()) return;
+      pipe_cv_done.wait(lk, [&] {
+        return pipe_completed.load() >= pipe_submitted.load();
+      });
+    }
+    ++pipe_drains;
+    ++pipe_drain_by[site];
+    if (t0) pipe_drain_ns += uint64_t(now_ns() - t0);
+  }
+  // Pede fechamento do segmento aberto (FIFO) e drena. Depois disso
+  // pipe_pending tem o(s) secundario(s) prontos p/ execute.
+  void pipe_close_and_drain(VkCommandBuffer primary,
+                            DrainSite site = kDrainEndOpen) {
+    if (!pipe_started) return;
+    if (pipe_seg_open.load() ||
+        pipe_submitted.load() != pipe_completed.load()) {
+      PipeJob job;
+      job.kind = PipeJob::kClose;
+      job.primary = primary;
+      pipe_enqueue(std::move(job));
+    }
+    pipe_drain(site);
+  }
+  // Worker, pos-drain: executa secundarios pendentes deste primario.
+  // Fecha RP inline aberto do primario antes (execute fora de RP).
+  uint32_t pipe_execute_pending(VkCommandBuffer primary) {
+    std::vector<PipeSeg> mine;
+    {
+      std::lock_guard lk(pipe_mu);
+      for (auto it = pipe_pending.begin(); it != pipe_pending.end();) {
+        if (it->primary == primary) {
+          mine.push_back(*it);
+          it = pipe_pending.erase(it);
+        } else {
+          ++pipe_pending_other;
+          ++it;
+        }
+      }
+    }
+    if (mine.empty()) return 0;
+    end_open_rp(primary);
+    std::vector<VkCommandBuffer> cmds;
+    cmds.reserve(mine.size());
+    for (auto& s : mine) cmds.push_back(s.secondary);
+    vkCmdExecuteCommands(primary, uint32_t(cmds.size()), cmds.data());
+    pipe_executed_n += mine.size();
+    {
+      std::lock_guard lk(pipe_mu);
+      for (auto& s : mine) pipe_executed.push_back(s);
+    }
+    return uint32_t(mine.size());
+  }
+  // Worker, pos-drain e pos-fence do slot (ou drain total): libera
+  // secundarios executados e destroi DrawResources retidos.
+  // slot_filter <0 = todos.
+  void pipe_reap(int slot_filter) {
+    if (!device) return;
+    std::vector<PipeSeg> mine;
+    {
+      std::lock_guard lk(pipe_mu);
+      for (auto it = pipe_executed.begin(); it != pipe_executed.end();) {
+        if (slot_filter < 0 || int(it->slot) == slot_filter) {
+          mine.push_back(*it);
+          it = pipe_executed.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto& s : mine)
+      if (pipe_pool)
+        vkFreeCommandBuffers(device, pipe_pool, 1, &s.secondary);
+    for (uint32_t s = 0; s < pipe_resources.size(); ++s) {
+      if (slot_filter >= 0 && int(s) != slot_filter) continue;
+      for (auto& r : pipe_resources[s]) r.destroy(device);
+      pipe_resources[s].clear();
+    }
+  }
+  // Descarta secundarios nunca executados (flush_scratch/shutdown):
+  // draws perdidos = bug de contrato do chamador, contado.
+  void pipe_discard_pending() {
+    std::vector<PipeSeg> pending;
+    {
+      std::lock_guard lk(pipe_mu);
+      pending.swap(pipe_pending);
+    }
+    for (auto& s : pending) {
+      ++pipe_discarded;
+      if (device && pipe_pool)
+        vkFreeCommandBuffers(device, pipe_pool, 1, &s.secondary);
+    }
+    if (!pending.empty())
+      std::fprintf(stderr,
+                   "R43_RECORD_PIPE discarded=%zu segmentos sem execute\n",
+                   pending.size());
+  }
+  void pipe_stop() {
+    if (pipe_started) {
+      pipe_drain();
+      {
+        std::lock_guard lk(pipe_mu);
+        pipe_stop_flag = true;
+      }
+      pipe_cv_work.notify_all();
+      if (pipe_thread.joinable()) pipe_thread.join();
+      pipe_started = false;
+    }
+    if (!device) return;
+    vkDeviceWaitIdle(device);
+    pipe_discard_pending();
+    pipe_reap(-1);
+    if (pipe_pool) vkDestroyCommandPool(device, pipe_pool, nullptr);
+    pipe_pool = VK_NULL_HANDLE;
+  }
+  void pipe_maybe_log() {
+    if (!diag_timing() || pipe_attempts == 0 || pipe_attempts % 3000 != 0)
+      return;
+    std::fprintf(
+        stderr,
+        "DIAG_TIMING_PIPE jobs=%llu attempts=%llu inline_lazy=%llu "
+        "inline_big=%llu "
+        "copy_ms=%llu queue_wait_ms=%llu drain_ms=%llu drains=%llu "
+        "record_ms=%llu errors=%llu segments=%llu executed=%llu "
+        "depth_max=%llu bytes_max_kb=%llu slot_mismatch=%llu "
+        "lazy_snap=%llu/%lluMB/%llums copy_jobs=%llu reset_jobs=%llu "
+        "drains_by=endopen:%llu,inline:%llu,setactive:%llu,reset:%llu,"
+        "scratch:%llu,aliasq:%llu,create:%llu,destroy:%llu,flush:%llu,"
+        "other:%llu\n",
+        (unsigned long long)pipe_jobs,
+        (unsigned long long)pipe_attempts,
+        (unsigned long long)pipe_inline_lazy,
+        (unsigned long long)pipe_inline_big,
+        (unsigned long long)(pipe_copy_ns / 1000000),
+        (unsigned long long)(pipe_queue_wait_ns / 1000000),
+        (unsigned long long)(pipe_drain_ns / 1000000),
+        (unsigned long long)pipe_drains,
+        (unsigned long long)(pipe_record_ns.load() / 1000000),
+        (unsigned long long)pipe_errors.load(),
+        (unsigned long long)pipe_segments.load(),
+        (unsigned long long)pipe_executed_n,
+        (unsigned long long)pipe_depth_max,
+        (unsigned long long)(pipe_bytes_max >> 10),
+        (unsigned long long)pipe_slot_mismatch.load(),
+        (unsigned long long)pipe_lazy_snap_n,
+        (unsigned long long)(pipe_lazy_snap_bytes >> 20),
+        (unsigned long long)(pipe_lazy_snap_ns / 1000000),
+        (unsigned long long)pipe_copy_jobs,
+        (unsigned long long)pipe_reset_jobs,
+        (unsigned long long)pipe_drain_by[kDrainEndOpen],
+        (unsigned long long)pipe_drain_by[kDrainInline],
+        (unsigned long long)pipe_drain_by[kDrainSetActive],
+        (unsigned long long)pipe_drain_by[kDrainReset],
+        (unsigned long long)pipe_drain_by[kDrainScratchUsed],
+        (unsigned long long)pipe_drain_by[kDrainAliasQuery],
+        (unsigned long long)pipe_drain_by[kDrainCreate],
+        (unsigned long long)pipe_drain_by[kDrainDestroy],
+        (unsigned long long)pipe_drain_by[kDrainFlushScratch],
+        (unsigned long long)pipe_drain_by[kDrainOther]);
+  }
+  // --- thread de record (unica que toca caches/scratch/pool) ---
+  void pipe_close_segment() {
+    if (!seg_cmd) return;
+    end_open_rp(seg_cmd);
+    VkResult r = vkEndCommandBuffer(seg_cmd);
+    if (r != VK_SUCCESS) {
+      ++pipe_errors;
+      std::fprintf(stderr, "R43_RECORD_PIPE vkEndCommandBuffer(sec)=%d\n",
+                   int(r));
+    }
+    {
+      std::lock_guard lk(pipe_mu);
+      pipe_pending.push_back({seg_primary, seg_cmd, seg_slot});
+    }
+    seg_cmd = VK_NULL_HANDLE;
+    seg_primary = VK_NULL_HANDLE;
+    pipe_seg_open = false;
+  }
+  bool pipe_open_segment(VkCommandBuffer primary, uint32_t slot) {
+    VkCommandBufferAllocateInfo alloc{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = pipe_pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    alloc.commandBufferCount = 1;
+    VkCommandBuffer sec = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device, &alloc, &sec) != VK_SUCCESS)
+      return false;
+    VkCommandBufferInheritanceInfo inherit{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    VkCommandBufferBeginInfo begin{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    begin.pInheritanceInfo = &inherit;  // fora de RP: uploads+RP proprios
+    if (vkBeginCommandBuffer(sec, &begin) != VK_SUCCESS) {
+      vkFreeCommandBuffers(device, pipe_pool, 1, &sec);
+      return false;
+    }
+    seg_cmd = sec;
+    seg_primary = primary;
+    seg_slot = slot;
+    pipe_seg_open = true;
+    ++pipe_segments;
+    return true;
+  }
+  // r45: copia RT->buffer na ordem do cmd (secundario ou primario):
+  // fecha RP aberto, barrier attachment->transfer, copia, barrier
+  // transfer->attachment p/ o proximo RP (loadOp LOAD) ler o RT.
+  void record_copy_into(VkCommandBuffer cmd, VkImage src, int32_t src_x,
+                        int32_t src_y, uint32_t width, uint32_t height,
+                        VkBuffer dst) {
+    end_open_rp(cmd);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = src;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+        &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {src_x, src_y, 0};
+    copy.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(cmd, src,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1,
+                           &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+  }
+  void pipe_process(PipeJob& job) {
+    if (job.kind == PipeJob::kResetSlot) {
+      // r45: reap+reset na thread de record, em ordem FIFO vs draws
+      // do slot (fence do slot ja esperada pelo chamador).
+      pipe_reap(int(job.slot % kScratchSlots));
+      if (scratch_on())
+        scratch_reset_slot(scratch_slots[job.slot % kScratchSlots]);
+      pipe_cursor[job.slot % kScratchSlots].store(0);
+      return;
+    }
+    if (job.kind == PipeJob::kAlias) {
+      apply_host_alias(job.alias_dest, job.alias_src, job.alias_x,
+                       job.alias_y, job.alias_w, job.alias_h,
+                       job.alias_format);
+      return;
+    }
+    if (job.kind == PipeJob::kClose) {
+      pipe_close_segment();
+      return;
+    }
+    if (pipe_broken.load()) {
+      ++pipe_errors;
+      return;
+    }
+    if (!seg_cmd || seg_primary != job.primary || seg_slot != job.slot) {
+      pipe_close_segment();
+      if (!pipe_open_segment(job.primary, job.slot)) {
+        pipe_broken = true;
+        ++pipe_errors;
+        std::fprintf(stderr,
+                     "R43_RECORD_PIPE off: allocate/begin secundario "
+                     "falhou; draws seguintes inline\n");
+        return;
+      }
+    }
+    if (job.kind == PipeJob::kCopy) {
+      record_copy_into(seg_cmd, job.copy_src, job.copy_x, job.copy_y,
+                       job.copy_w, job.copy_h, job.copy_dst);
+      return;
+    }
+    // r45: slot do job e autoritativo (set_active nao drena mais).
+    if (pipe_nobarrier())
+      active_slot = job.slot % kScratchSlots;
+    else if (active_slot % kScratchSlots != job.slot % kScratchSlots)
+      ++pipe_slot_mismatch;  // invariante da barreira em set_active
+    DrawResources res;
+    std::string error;
+    const int64_t t0 = diag_timing() ? now_ns() : 0;
+    const bool ok = owner->record_draw_impl(
+        seg_cmd, job.mrt.render_passes[job.attachment_count - 1],
+        uint64_t(job.mrt.color_format) |
+            (uint64_t(job.mrt.depth_format) << 32),
+        job.mrt.framebuffers[job.attachment_count - 1], job.mrt.extent,
+        job.attachment_count, job.blends, job.draw, job.clear,
+        job.clear_mask, job.clear_color, job.clear_depth, res, error);
+    if (t0) pipe_record_ns += uint64_t(now_ns() - t0);
+    if (!ok) {
+      if (++pipe_errors <= 5)
+        std::fprintf(stderr, "R43_RECORD_PIPE_ERROR %s\n", error.c_str());
+    }
+    pipe_resources[job.slot % pipe_resources.size()].push_back(
+        std::move(res));
+    pipe_cursor[job.slot % kScratchSlots].store(
+        uint64_t(scratch_slots[job.slot % kScratchSlots].cursor));
+  }
+  void pipe_loop() {
+    for (;;) {
+      PipeJob job;
+      {
+        std::unique_lock lk(pipe_mu);
+        pipe_cv_work.wait(lk, [&] {
+          return pipe_stop_flag || !pipe_queue.empty();
+        });
+        if (pipe_queue.empty()) {
+          if (pipe_stop_flag) return;
+          continue;
+        }
+        job = std::move(pipe_queue.front());
+        pipe_queue.pop_front();
+        pipe_queued_bytes -= job.bytes;
+      }
+      pipe_cv_space.notify_all();
+      pipe_process(job);
+      {
+        std::lock_guard lk(pipe_mu);
+        pipe_completed.fetch_add(1);
+      }
+      pipe_cv_done.notify_all();
+    }
+  }
   ~Impl() {
+    pipe_stop();
     if (!device) return;
     vkDeviceWaitIdle(device);
     destroy_desc_cache();
@@ -1134,8 +1807,12 @@ struct VulkanDrawRenderer::Impl {
   }
 };
 
-VulkanDrawRenderer::VulkanDrawRenderer() : impl_(std::make_unique<Impl>()) {}
-VulkanDrawRenderer::~VulkanDrawRenderer() = default;
+VulkanDrawRenderer::VulkanDrawRenderer() : impl_(std::make_unique<Impl>()) {
+  impl_->owner = this;
+}
+VulkanDrawRenderer::~VulkanDrawRenderer() {
+  if (impl_) impl_->pipe_stop();
+}
 
 bool VulkanDrawRenderer::attach(VkPhysicalDevice physical, VkDevice device,
                                 std::string& error) {
@@ -1159,14 +1836,17 @@ bool VulkanDrawRenderer::attach(VkPhysicalDevice physical, VkDevice device,
                  "> 256\n",
                  props.limits.minUniformBufferOffsetAlignment);
   vkGetPhysicalDeviceMemoryProperties(physical, &impl_->mem_props);
+  impl_->pipe_create_pool();  // r43 frente B; no-op com flag OFF
   return true;
 }
 
 void VulkanDrawRenderer::shutdown() {
-  if (impl_) { impl_->open_rp_cmd = VK_NULL_HANDLE; impl_->open_rp_pass = VK_NULL_HANDLE; impl_->open_rp_fb = VK_NULL_HANDLE; }
   auto& im = *impl_;
+  im.open_rps.clear();
   if (!im.device) return;
+  im.pipe_drain();
   vkDeviceWaitIdle(im.device);
+  im.pipe_stop();  // join + libera secundarios/recursos do pipe
   im.destroy_desc_cache();
   im.destroy_tex_cache();
   im.destroy_ssbo_cache();
@@ -1195,6 +1875,30 @@ void VulkanDrawRenderer::set_host_alias(uint32_t dest, VkImage src,
                                         uint32_t width, uint32_t height,
                                         VkFormat format) {
   auto& im = *impl_;
+  // r43 frente B: com o pipe ativo o alias entra na fila FIFO p/
+  // aplicar na thread de record, na ordem vs draws enfileirados.
+  if (im.pipe_started && !im.pipe_broken.load()) {
+    Impl::PipeJob job;
+    job.kind = Impl::PipeJob::kAlias;
+    job.alias_dest = dest;
+    job.alias_src = src;
+    job.alias_x = src_x;
+    job.alias_y = src_y;
+    job.alias_w = width;
+    job.alias_h = height;
+    job.alias_format = format;
+    im.pipe_enqueue(std::move(job));
+    return;
+  }
+  im.apply_host_alias(dest, src, src_x, src_y, width, height, format);
+}
+
+void VulkanDrawRenderer::Impl::apply_host_alias(uint32_t dest, VkImage src,
+                                                int32_t src_x, int32_t src_y,
+                                                uint32_t width,
+                                                uint32_t height,
+                                                VkFormat format) {
+  auto& im = *this;
   auto& a = im.host_aliases[dest];
   // Extent/formato mudaram: imagem alias velha nao serve. Destruir
   // aqui exige GPU drenada p/ batches em voo que amostram a alias;
@@ -1233,6 +1937,7 @@ void VulkanDrawRenderer::set_host_alias(uint32_t dest, VkImage src,
 
 bool VulkanDrawRenderer::host_alias_pending_src(VkImage src) const {
   if (!src) return false;
+  impl_->pipe_drain(Impl::kDrainAliasQuery);  // alias jobs aplicados
   for (const auto& [dest, a] : impl_->host_aliases)
     if (a.pending_copy && a.src == src) return true;
   return false;
@@ -1244,6 +1949,8 @@ bool VulkanDrawRenderer::create_host_rt(uint32_t width, uint32_t height,
                                         HostRenderTarget& out,
                                         std::string& error) {
   auto& im = *impl_;
+  // r45: criar objeto novo nao toca estado do record; sem drain.
+  if (!Impl::pipe_nobarrier()) im.pipe_drain(Impl::kDrainCreate);
   out = HostRenderTarget{};
   out.extent = {width, height};
   out.color_format = color_format;
@@ -1331,6 +2038,7 @@ bool VulkanDrawRenderer::create_host_rt(uint32_t width, uint32_t height,
 }
 
 void VulkanDrawRenderer::destroy_host_rt(HostRenderTarget& rt) {
+  impl_->pipe_drain(Impl::kDrainDestroy);
   VkDevice d = impl_->device;
   if (!d) return;
   if (rt.framebuffer) vkDestroyFramebuffer(d, rt.framebuffer, nullptr);
@@ -1351,6 +2059,7 @@ bool VulkanDrawRenderer::create_host_mrt(uint32_t width, uint32_t height,
                                          HostMultiRenderTarget& out,
                                          std::string& error) {
   auto& im = *impl_;
+  if (!Impl::pipe_nobarrier()) im.pipe_drain(Impl::kDrainCreate);
   out = HostMultiRenderTarget{};
   if (color_target_count == 0 ||
       color_target_count > HostMultiRenderTarget::kMaxColorTargets) {
@@ -1459,6 +2168,7 @@ bool VulkanDrawRenderer::create_host_mrt(uint32_t width, uint32_t height,
 }
 
 void VulkanDrawRenderer::destroy_host_mrt(HostMultiRenderTarget& mrt) {
+  impl_->pipe_drain(Impl::kDrainDestroy);
   VkDevice d = impl_->device;
   if (!d) return;
   for (VkFramebuffer fb : mrt.framebuffers)
@@ -1477,35 +2187,77 @@ void VulkanDrawRenderer::destroy_host_mrt(HostMultiRenderTarget& mrt) {
   mrt = HostMultiRenderTarget{};
 }
 
-void VulkanDrawRenderer::set_batch_mode(bool on) { impl_->batch_mode = on; }
+void VulkanDrawRenderer::set_batch_mode(bool on) {
+  impl_->pipe_drain();
+  impl_->batch_mode = on;
+}
 
 void VulkanDrawRenderer::set_batch_capacity(uint32_t max_sets_hint) {
+  impl_->pipe_drain();
   if (max_sets_hint > impl_->batch_capacity_sets)
     impl_->batch_capacity_sets = max_sets_hint;
 }
 
 uint64_t VulkanDrawRenderer::scratch_used_bytes() const {
-  return uint64_t(impl_->slot().cursor);
+  auto& im = *impl_;
+  // r45: cursor atomico publicado pela thread de record (aprox. o
+  // suficiente p/ a guarda de crescimento do chamador), sem drain.
+  if (Impl::pipe_nobarrier() && im.pipe_started)
+    return im.pipe_cursor[im.worker_slot % Impl::kScratchSlots].load();
+  im.pipe_drain(Impl::kDrainScratchUsed);
+  return uint64_t(im.slot().cursor);
 }
 
 void VulkanDrawRenderer::set_active_scratch_slot(uint32_t slot) {
-  impl_->active_slot = slot % Impl::kScratchSlots;
+  auto& im = *impl_;
+  im.worker_slot = slot % Impl::kScratchSlots;
+  // r45: sem barreira — job carrega o slot e a thread de record poe
+  // active_slot=job.slot; caminho inline sincroniza apos o drain.
+  if (Impl::pipe_nobarrier() && im.pipe_started) return;
+  im.pipe_drain(Impl::kDrainSetActive);
+  im.active_slot = im.worker_slot;
 }
 
 void VulkanDrawRenderer::reset_scratch_slot(uint32_t slot) {
   auto& im = *impl_;
-  if (!im.device || !Impl::scratch_on()) return;
+  if (!im.device) return;
+  // Pos-fence do slot (contrato do chamador): libera secundarios e
+  // DrawResources retidos do pipe p/ este slot.
+  // r45: job FIFO — reap+reset na thread de record em ordem vs draws
+  // enfileirados do slot, sem esperar a fila inteira drenar.
+  if (Impl::pipe_nobarrier() && im.pipe_started &&
+      !im.pipe_broken.load()) {
+    Impl::PipeJob job;
+    job.kind = Impl::PipeJob::kResetSlot;
+    job.slot = slot % Impl::kScratchSlots;
+    im.pipe_enqueue(std::move(job));
+    ++im.pipe_reset_jobs;
+    return;
+  }
+  im.pipe_drain(Impl::kDrainReset);
+  im.pipe_reap(int(slot % Impl::kScratchSlots));
+  if (!Impl::scratch_on()) return;
   im.scratch_reset_slot(im.scratch_slots[slot % Impl::kScratchSlots]);
+  im.pipe_cursor[slot % Impl::kScratchSlots].store(0);
 }
 
 void VulkanDrawRenderer::set_ssbo_reader(ReadGuestBytes reader) {
+  impl_->pipe_drain();
   impl_->ssbo_reader = std::move(reader);
 }
 
 void VulkanDrawRenderer::flush_scratch() {
   auto& im = *impl_;
-  if (!im.device || !Impl::scratch_on()) return;
+  if (!im.device) return;
+  // Chamador drenou as fences: libera tudo do pipe (secundarios
+  // executados + recursos retidos; pendentes sem execute = descarte
+  // contado, nao deveria acontecer no contrato flush->submit).
+  im.pipe_drain(Impl::kDrainFlushScratch);
+  im.pipe_discard_pending();
+  im.pipe_reap(-1);
+  if (!Impl::scratch_on()) return;
   for (auto& sl : im.scratch_slots) im.scratch_reset_slot(sl);
+  for (auto& c : im.pipe_cursor) c.store(0);
   // Teto de seguranca dos caches de pipeline/modulo (flush so e
   // chamado com GPU drenada/fence esperada): variante nova sem
   // limite = leak de codigo nativo compilado no driver.
@@ -1523,6 +2275,11 @@ bool VulkanDrawRenderer::record_draw(
     const PreparedDraw& draw, bool clear,
     const std::array<float, 4>& clear_color, float clear_depth,
     DrawResources& res, std::string& error) {
+  if (impl_->pipe_started) {
+    impl_->pipe_close_and_drain(cmd, Impl::kDrainInline);
+    impl_->pipe_execute_pending(cmd);
+    impl_->active_slot = impl_->worker_slot;
+  }
   std::array<BlendState, 4> blends{};
   blends[0] = draw.state.blend;
   return record_draw_impl(
@@ -1534,7 +2291,47 @@ bool VulkanDrawRenderer::record_draw(
 }
 
 void VulkanDrawRenderer::end_open_render_pass(VkCommandBuffer cmd) {
-  if (impl_) impl_->end_open_rp(cmd);
+  if (!impl_) return;
+  // r43 frente B: ponto de barreira do pipe — drena a fila, executa
+  // os secundarios do segmento neste primario (flush_batch chama
+  // antes de vkEnd/submit) e fecha RP inline aberto.
+  if (impl_->pipe_started) {
+    impl_->pipe_close_and_drain(cmd);
+    impl_->pipe_execute_pending(cmd);
+  }
+  impl_->end_open_rp(cmd);
+}
+
+bool VulkanDrawRenderer::record_resolve_copy(
+    VkCommandBuffer cmd, VkImage src, int32_t src_x, int32_t src_y,
+    uint32_t width, uint32_t height, VkBuffer dst) {
+  auto& im = *impl_;
+  if (!im.device || !cmd || !src || !dst || !width || !height)
+    return false;
+  // Pipe ativo: copia entra na fila FIFO e a thread de record grava
+  // no segmento, na ordem vs draws enfileirados — sem flush/drain.
+  if (im.pipe_started && !im.pipe_broken.load()) {
+    Impl::PipeJob job;
+    job.kind = Impl::PipeJob::kCopy;
+    job.primary = cmd;
+    job.slot = im.worker_slot;
+    job.copy_src = src;
+    job.copy_x = src_x;
+    job.copy_y = src_y;
+    job.copy_w = width;
+    job.copy_h = height;
+    job.copy_dst = dst;
+    im.pipe_enqueue(std::move(job));
+    ++im.pipe_copy_jobs;
+    return true;
+  }
+  if (im.pipe_started) {  // pipe quebrado: drena+executa, copia inline
+    im.pipe_close_and_drain(cmd, Impl::kDrainInline);
+    im.pipe_execute_pending(cmd);
+    im.active_slot = im.worker_slot;
+  }
+  im.record_copy_into(cmd, src, src_x, src_y, width, height, dst);
+  return true;
 }
 
 bool VulkanDrawRenderer::record_draw_mrt(
@@ -1546,6 +2343,118 @@ bool VulkanDrawRenderer::record_draw_mrt(
   if (attachment_count == 0 || attachment_count > mrt.color_target_count) {
     error = "record_draw_mrt: attachment_count fora dos targets criados";
     return false;
+  }
+  auto& im = *impl_;
+  if (im.pipe_ready() && im.batch_mode) {
+    ++im.pipe_attempts;
+    im.pipe_maybe_log();
+    bool lazy = false;
+    uint64_t lazy_bytes = 0;
+    for (const auto& src : draw.ssbo_sources)
+      if (src.valid) {
+        lazy = true;
+        lazy_bytes += uint64_t(src.size_dwords) * 4ull;
+      }
+    // r45: lazy vira snapshot na worker (abaixo) em vez de barreira
+    // inline; teto igual ao snapshot grande (copia > record salvo).
+    static const uint64_t lazy_snap_cap = [] {
+      const char* e = std::getenv("F1_R45_LAZY_SNAP_KB");
+      long v = e ? std::atol(e) : 4096;
+      if (v < 0) v = 0;
+      return uint64_t(v) << 10;
+    }();
+    const bool lazy_snap = lazy && Impl::pipe_nobarrier() &&
+                           im.ssbo_reader && lazy_bytes <= lazy_snap_cap;
+    uint64_t deep_bytes = 0, vert_bytes = draw.indices.size() * 4ull;
+    for (const auto& loc : draw.vertex_data)
+      vert_bytes += loc.size() * sizeof(std::array<float, 4>);
+    for (const auto& tex : draw.textures) {
+      deep_bytes += tex.rgba.size();
+      for (const auto& lvl : tex.mip_levels) deep_bytes += lvl.rgba.size();
+    }
+    if (lazy && !lazy_snap) {
+      ++im.pipe_inline_lazy;
+    } else if (deep_bytes > (1ull << 20) || vert_bytes > (4ull << 20)) {
+      ++im.pipe_inline_big;
+    } else {
+      im.pipe_ensure_thread();
+      if (!im.pipe_broken.load()) {
+        Impl::PipeJob job;
+        job.primary = cmd;
+        job.mrt = mrt;
+        job.attachment_count = attachment_count;
+        job.blends = blends;
+        job.clear = clear;
+        job.clear_mask = clear_mask;
+        job.clear_color = clear_color;
+        job.clear_depth = clear_depth;
+        job.slot = im.worker_slot;
+        job.bytes = vert_bytes + deep_bytes + lazy_bytes +
+                    sizeof(draw.alu_constants);
+        const int64_t t0 = Impl::diag_timing() ? Impl::now_ns() : 0;
+        job.draw = draw;  // snapshot por valor (shared_ptr p/ decoded/ssbo)
+        if (t0) im.pipe_copy_ns += uint64_t(Impl::now_ns() - t0);
+        bool snap_ok = true;
+        if (lazy_snap) {
+          // Snapshot guest AGORA (mesma thread/instante do record
+          // inline legado): endian aplicado, dedup por fonte; o
+          // record le ssbo_data, nunca o guest atrasado da fila.
+          const int64_t ts0 = Impl::diag_timing() ? Impl::now_ns() : 0;
+          std::map<uint64_t,
+                   std::shared_ptr<const std::vector<uint32_t>>>
+              snapped;
+          if (job.draw.ssbo_data.size() < job.draw.ssbo_sources.size())
+            job.draw.ssbo_data.resize(job.draw.ssbo_sources.size());
+          for (size_t i = 0; i < job.draw.ssbo_sources.size() && snap_ok;
+               ++i) {
+            auto& src = job.draw.ssbo_sources[i];
+            if (!src.valid) continue;
+            const uint64_t key =
+                (uint64_t(src.guest_address) << 32) |
+                (uint64_t(src.size_dwords) << 2) |
+                uint64_t(uint32_t(src.endian) & 3);
+            auto it = snapped.find(key);
+            if (it == snapped.end()) {
+              auto data = std::make_shared<std::vector<uint32_t>>(
+                  src.size_dwords);
+              snap_ok = im.ssbo_reader(
+                  src.guest_address & 0x1FFFFFFFu,
+                  std::span<std::byte>(
+                      reinterpret_cast<std::byte*>(data->data()),
+                      uint64_t(src.size_dwords) * 4ull));
+              if (snap_ok && src.endian != Endian::kNone)
+                for (auto& d : *data) d = gpu_swap32(d, src.endian);
+              it = snapped.emplace(key, std::move(data)).first;
+            }
+            if (snap_ok) {
+              job.draw.ssbo_data[i] = it->second;
+              src.valid = false;
+            }
+          }
+          if (ts0)
+            im.pipe_lazy_snap_ns += uint64_t(Impl::now_ns() - ts0);
+          if (snap_ok) {
+            ++im.pipe_lazy_snap_n;
+            im.pipe_lazy_snap_bytes += lazy_bytes;
+          } else {
+            ++im.pipe_inline_lazy;  // leitura falhou: inline legado
+          }
+        }
+        if (snap_ok) {
+          im.pipe_enqueue(std::move(job));
+          ++im.pipe_jobs;
+          res = DrawResources{};  // recursos retidos no renderer por slot
+          return true;
+        }
+      }
+    }
+  }
+  if (im.pipe_started) {
+    // Inline (lazy/grande/pipe quebrado): drena+executa antes p/
+    // preservar a ordem dos draws no primario.
+    im.pipe_close_and_drain(cmd, Impl::kDrainInline);
+    im.pipe_execute_pending(cmd);
+    im.active_slot = im.worker_slot;
   }
   return record_draw_impl(
       cmd, mrt.render_passes[attachment_count - 1],
@@ -2140,6 +3049,25 @@ bool VulkanDrawRenderer::record_draw_impl(
     const TexRes* end() const { return buf + n; }
   } tex_res{tex_res_buf, tex_res_n};
   for (const auto& tex : draw.textures) {
+    // Rodada45: censo por caminho (guard acumula no continue/return).
+    const int64_t r45_t0 = Impl::diag_timing() ? Impl::now_ns() : 0;
+    int r45_path = Impl::kTexOther;
+    uint64_t r45_bytes = 0;
+    struct R45TexGuard {
+      Impl& im;
+      int64_t t0;
+      int& path;
+      uint64_t& bytes;
+      ~R45TexGuard() {
+        ++im.r45_tex_total;
+        ++im.r45_tex_n[path];
+        im.r45_tex_bytes[path] += bytes;
+        if (t0)
+          im.r45_tex_ns[path] += uint64_t(Impl::now_ns() - t0);
+        im.r45_tex_maybe_log();
+      }
+    } r45_guard{im, r45_t0, r45_path, r45_bytes};
+    if (tex.host_alias_key) r45_path = Impl::kTexAlias;
     // Rodada31 frente A: textura alias de resolve. Copia pendente
     // gravada aqui (apos os draws anteriores do batch, antes do
     // renderpass que amostra): sem fence, sem CPU. Fonte em
@@ -2341,6 +3269,8 @@ bool VulkanDrawRenderer::record_draw_impl(
         e.last_used_draw = im.draw_counter;
         if (!e.ever_uploaded ||
             e.uploaded_generation != tex.stash_generation) {
+          r45_path = Impl::kTexStashUp;
+          r45_bytes = levels[0].rgba.size();
           im.end_open_rp(cmd);  // transfer fora de render pass
           Impl::SubAlloc staging;
           if (!im.suballoc(levels[0].rgba.size(),
@@ -2386,6 +3316,7 @@ bool VulkanDrawRenderer::record_draw_impl(
           e.uploaded_generation = tex.stash_generation;
           ++im.stash_uploads;
         } else {
+          r45_path = Impl::kTexStashReuse;
           ++im.stash_reuse;
         }
         if ((im.stash_uploads + im.stash_reuse) % 6000 == 0)
@@ -2491,6 +3422,7 @@ bool VulkanDrawRenderer::record_draw_impl(
     if (cache_key) {
       auto it = im.tex_cache.find(cache_key);
       if (it != im.tex_cache.end()) {
+        r45_path = Impl::kTexVkHit;
         ++im.vk_tex_hit;
         it->second.last_used_draw = im.draw_counter;
         tex_res.push_back({it->second.view, it->second.sampler, tex.binding,
@@ -2502,13 +3434,40 @@ bool VulkanDrawRenderer::record_draw_impl(
       const uint32_t seen = im.tex_seen[cache_key]++;
       const uint64_t est_bytes =
           uint64_t(tex.constant.width) * tex.constant.height * 4 * 4 / 3;
-      if (seen >= 1 && est_bytes <= Impl::kVkTexCacheMaxBytes &&
-          im.tex_cache_make_room(est_bytes)) {
+      r45_bytes = est_bytes;
+      if (Impl::diag_timing()) {
+        im.r45_content_distinct[tex.content_key] = est_bytes;
+      }
+      // Admit1 so sem eviction (cache com folga): nao expulsa quente
+      // nem paga waitIdle por textura ainda nao provada recorrente.
+      const bool admit1_room =
+          Impl::r45_admit1() && seen == 0 &&
+          im.tex_cache.size() < Impl::vk_tex_max_entries() &&
+          im.tex_cache_bytes + est_bytes <= Impl::vk_tex_max_bytes();
+      if (est_bytes <= Impl::vk_tex_max_bytes() &&
+          (admit1_room ||
+           (seen >= 1 && im.tex_cache_make_room(est_bytes)))) {
         admit_to_cache = true;
+        r45_path = Impl::kTexUpAdmit;
         ++im.vk_tex_admit;
       } else {
         ++im.vk_tex_bypass;
+        if (seen == 0) {
+          r45_path = Impl::kTexUpBypassFirst;
+        } else {
+          r45_path = Impl::kTexUpBypassRoom;
+          ++im.r45_bypass_repeat;
+          if (im.r45_last_room_fail == 1)
+            ++im.r45_room_fail_entries;
+          else if (im.r45_last_room_fail == 2)
+            ++im.r45_room_fail_bytes;
+          if (Impl::diag_timing())
+            im.r45_bypass_distinct[cache_key] = est_bytes;
+        }
       }
+    } else if (!cache_key) {
+      r45_path = Impl::kTexUpNoKey;
+      r45_bytes = uint64_t(tex.constant.width) * tex.constant.height * 4;
     }
     // Níveis a subir (v194 wiring): cadeia do backend quando presente;
     // senão só o base (tex.rgba, caminho legado/teste manual). Níveis
@@ -2976,23 +3935,20 @@ bool VulkanDrawRenderer::record_draw_impl(
   // Rodada35 RP merge: mesmo alvo/cmd mantem o render pass aberto
   // (begin/end por draw = tile flush TBDR + custo lavapipe; batch
   // medio 16 draws). Clear continua via ClearAttachments dentro.
+  const auto open_it = im.open_rps.find(cmd);
   const bool rp_reuse = Impl::rp_merge_on() && im.batch_mode &&
-      im.open_rp_cmd == cmd && im.open_rp_pass == render_pass &&
-      im.open_rp_fb == framebuffer &&
-      im.open_rp_extent.width == extent.width &&
-      im.open_rp_extent.height == extent.height;
+      open_it != im.open_rps.end() && open_it->second.pass == render_pass &&
+      open_it->second.fb == framebuffer &&
+      open_it->second.extent.width == extent.width &&
+      open_it->second.extent.height == extent.height;
   if (rp_reuse) {
     ++im.rp_merged;
   } else {
     im.end_open_rp(cmd);
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
     ++im.rp_begun;
-    if (Impl::rp_merge_on() && im.batch_mode) {
-      im.open_rp_cmd = cmd;
-      im.open_rp_pass = render_pass;
-      im.open_rp_fb = framebuffer;
-      im.open_rp_extent = extent;
-    }
+    if (Impl::rp_merge_on() && im.batch_mode)
+      im.open_rps[cmd] = {render_pass, framebuffer, extent};
   }
   if (clear) {
     std::array<VkClearAttachment, 5> atts{};

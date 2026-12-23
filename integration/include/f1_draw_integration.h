@@ -131,11 +131,34 @@ private:
         uint32_t src_w{}, src_h{};
         uint32_t raw_base{}, raw_pitch{}, raw_info{}, raw_control{};
         bool dest_swap{};
+        // Rodada45 frente C (F1_R45_RESOLVE_COALESCE=1): copia gravada
+        // no batch aberto (sem flush/submit separado por resolve) p/
+        // um readback do anel; completion espera a fence do slot do
+        // batch. ring_idx<0 = legado (fence_/resolve_readback_).
+        int32_t ring_idx{-1};
+        int32_t slot{-1};
+        bool in_open_batch{};
+        uint64_t submit_seq{};  // seq do batch que contem a copia
     };
     bool defer_resolve_on() const;
+    bool coalesce_resolve_on() const;
+    // Completa TODOS os pendentes, oldest-first (legado = 1).
     bool complete_pending_resolve(const char* reason);
-    PendingResolve pending_resolve_{};
+    bool complete_oldest_pending_resolve();
+    // Completion oportunista sem espera: so os cuja fence ja sinalizou.
+    void try_complete_pending_resolve();
+    bool complete_one_pending_resolve(const PendingResolve& pr);
+    std::vector<PendingResolve> pending_resolves_;
     bool completing_pending_{};
+    // Anel de readbacks do resolve coalescido (cresce por entrada).
+    struct ResolveRingEntry {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        VkDeviceSize size{};
+        bool in_use{};
+    };
+    std::vector<ResolveRingEntry> resolve_ring_;
+    uint32_t resolve_ring_cursor_{};
     bool ensure_async_slots(std::string& error);
     bool wait_async_slot(uint32_t index);
     bool drain_async();
