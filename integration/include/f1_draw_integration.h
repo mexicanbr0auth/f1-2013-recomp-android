@@ -19,7 +19,9 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -62,6 +64,9 @@ struct DrawIntegrationConfig {
     std::function<bool(uint32_t guest_address, std::span<const std::byte> data)>
         write_guest;
     std::function<void(const std::string&)> log;
+    // Rodada56 frente B: borrow guest opcional p/ SSBO lazy (1
+    // passada guest->mapped). Vazio = staging legado.
+    xenos_draw::GuestBorrowReader guest_borrow;
 };
 
 class DrawIntegration {
@@ -373,6 +378,38 @@ inline VkSurfaceTransformFlagBitsKHR choose_present_pre_transform(
     if (supported_transforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
         return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     return current_transform;
+}
+
+// Escolha do present mode (r54e + guardrail v238): MAILBOX so faz
+// sentido com present-on-latch (present apenas em frame novo). Com
+// re-blit legado (present_on_latch=0) MAILBOX nao tem vsync: o loop
+// reapresenta o mesmo RT a ~134/s (device v238: presented=8590 p/
+// game_total=421, clear=704), saturando GPU/compositor, piscando
+// legal/loading e roubando FPS do guest. Legado sem modo explicito
+// cai p/ FIFO (re-blit limitado ao vsync, comportamento v234).
+// Modo explicito (env) continua respeitado.
+inline VkPresentModeKHR choose_present_mode(
+    const std::vector<VkPresentModeKHR>& supported,
+    const char* env_mode, bool present_on_latch) {
+    const VkPresentModeKHR wanted[] = {
+        VK_PRESENT_MODE_MAILBOX_KHR,
+        VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+        VK_PRESENT_MODE_FIFO_KHR};
+    for (VkPresentModeKHR candidate : wanted) {
+        if (env_mode && std::strcmp(env_mode, "fifo") == 0 &&
+            candidate != VK_PRESENT_MODE_FIFO_KHR)
+            continue;
+        if (env_mode && std::strcmp(env_mode, "fifo_relaxed") == 0 &&
+            candidate == VK_PRESENT_MODE_MAILBOX_KHR)
+            continue;
+        if (!present_on_latch && !env_mode &&
+            candidate != VK_PRESENT_MODE_FIFO_KHR)
+            continue;
+        if (std::find(supported.begin(), supported.end(), candidate) !=
+            supported.end())
+            return candidate;
+    }
+    return VK_PRESENT_MODE_FIFO_KHR;
 }
 
 // Plano de present: recorte guest dentro do RT + retângulo destino com

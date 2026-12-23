@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -115,8 +116,31 @@ class VulkanDrawRenderer {
   VulkanDrawRenderer& operator=(const VulkanDrawRenderer&) = delete;
 
   // Device/queue do owner (não-dono). Requer Vulkan 1.1 (SPIR-V 1.3,
-  // viewport com altura negativa).
+  // viewport com altura negativa). Com F1_R56_SHADER_WARMUP=1 o attach
+  // roda o warmup abaixo (sincrono, antes do guest; a UI e outro
+  // processo no Android, nao trava).
   bool attach(VkPhysicalDevice physical, VkDevice device, std::string& error);
+
+  // Rodada56 warmup/pre-compilacao: cria VkShaderModule p/ todo shader
+  // do snapshot do cache persistente de traducao e pre-compila os
+  // pipelines conhecidos (specs gravadas em sessoes anteriores em
+  // F1_R56_PIPE_SPEC_PATH: VS/PS+estado+layout+formatos, replay com o
+  // mesmo pipe_key do record, entao o 1o draw real acerta o cache em
+  // memoria e o VkPipelineCache persistente do driver). Progresso via
+  // callback (phase=modules|pipelines, done/total) e log R56_WARMUP.
+  // Teto de tempo F1_R56_WARMUP_MAX_MS (default 10000; 0=sem teto):
+  // estourar para o warmup, o resto compila no 1o uso como legado.
+  // Idempotente por attach; sem warmup ON retorna stats zeradas.
+  struct ShaderWarmupStats {
+    uint64_t modules_total = 0, modules_created = 0;
+    uint64_t pipelines_total = 0, pipelines_created = 0,
+             pipelines_skipped = 0;
+    uint64_t ms = 0;
+    bool capped = false;
+  };
+  using WarmupProgress =
+      std::function<void(const char* phase, uint64_t done, uint64_t total)>;
+  ShaderWarmupStats warmup_shaders(const WarmupProgress& progress = {});
   // Destrói caches (pipeline/layout/módulos) e desanexa. Chamar antes de
   // destruir o VkDevice do owner.
   void shutdown();
@@ -212,6 +236,9 @@ class VulkanDrawRenderer {
   // Reader guest p/ SSBO lazy (PreparedDraw::ssbo_sources). Sem ele,
   // draw com fonte lazy falha nomeado no record.
   void set_ssbo_reader(ReadGuestBytes reader);
+  // Rodada56 frente B: borrow guest opcional p/ SSBO lazy em 1
+  // passada (ver GuestBorrowReader). Sem ele, staging legado.
+  void set_ssbo_borrow(GuestBorrowReader borrow);
   // Rodada31 frente A: registra destino de resolve como textura host
   // alias. A copia src_rect->imagem alias (w x h, formato do RT) e
   // gravada no record do 1o draw que amostrar host_alias_key==dest,

@@ -942,9 +942,43 @@ bool read_vertex_buffer_dwords(const ReadGuestBytes& read_guest,
     out_dwords.clear();
     return false;
   }
-  if (c.endian != Endian::kNone)
-    for (uint32_t i = 0; i < c.size_words; ++i)
+  if (c.endian != Endian::kNone) {
+    // r56a: swap 2 dwords por uint64 (SWAR exato p/ 8in16/8in32/
+    // 16in32; era gpu_swap32 escalar por dword no buffer SSBO).
+    // Rollback F1_R56A_SSBO_SWAP=0 = escalar legado.
+    static const bool swar = [] {
+      const char* e = std::getenv("F1_R56A_SSBO_SWAP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    uint32_t i = 0;
+    if (swar) {
+      for (; i + 2 <= c.size_words; i += 2) {
+        uint64_t w;
+        std::memcpy(&w, &out_dwords[i], 8);
+        switch (c.endian) {
+          case Endian::k8in16:
+            w = ((w & 0x00FF00FF00FF00FFull) << 8) |
+                ((w & 0xFF00FF00FF00FF00ull) >> 8);
+            break;
+          case Endian::k8in32:
+            w = ((w & 0x000000FF000000FFull) << 24) |
+                ((w & 0x0000FF000000FF00ull) << 8) |
+                ((w & 0x00FF000000FF0000ull) >> 8) |
+                ((w & 0xFF000000FF000000ull) >> 24);
+            break;
+          case Endian::k16in32:
+            w = ((w & 0x0000FFFF0000FFFFull) << 16) |
+                ((w & 0xFFFF0000FFFF0000ull) >> 16);
+            break;
+          default:
+            break;
+        }
+        std::memcpy(&out_dwords[i], &w, 8);
+      }
+    }
+    for (; i < c.size_words; ++i)
       out_dwords[i] = gpu_swap32(out_dwords[i], c.endian);
+  }
   return true;
 }
 

@@ -39,12 +39,40 @@
 #include <vector>
 #include <sys/mman.h>
 #include "f1_input_audio_pure.h"  // v197: IPC input + conversao audio + ring
+#include "xenos_draw/f1_log_gate.h"  // r58: log verboso opt-in (F1_DIAG_VERBOSE)
 #if defined(__linux__)
 #include <execinfo.h>  // r51c fault diag v2
 #include <pthread.h>
 #endif
 
 static GuestArena* guest_arena = nullptr;
+
+// r58perf guest/HLE fast (device v237: ~2365 HLE/swap v235; stall
+// STALL_HLE_TOP = RtlEnter/LeaveCriticalSection + KeTlsGetValue).
+// Custos legados por chamada: KeTlsGet/Set = mutex global de slots +
+// mutex da arena (read/write_be32 com scan de permissoes); sync dos
+// campos guest da CS = 3 write_be32 = 3 locks da arena por transicao
+// enter/leave, contendendo com read_guest/worker. Fast: mascara
+// atomica de slots TLS + load/store BE direto na pagina guest (mesmo
+// acesso plain que o wrapper do titulo faz nos campos da CS e no TLS
+// da thread corrente, alocados RW e vivos enquanto a CS/thread vive).
+// Rollback F1_R58_HLE_FAST=0 = legado exato (mutexes+validacao).
+static bool r58_hle_fast_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R58_HLE_FAST");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+static void r58_direct_write_be32(uint32_t address, uint32_t value) {
+    uint32_t be = __builtin_bswap32(value);
+    std::memcpy(guest_arena->base() + address, &be, sizeof(be));
+}
+static uint32_t r58_direct_read_be32(uint32_t address) {
+    uint32_t be = 0;
+    std::memcpy(&be, guest_arena->base() + address, sizeof(be));
+    return __builtin_bswap32(be);
+}
 
 // ---- v197: contadores de diagnostico (STALL_DIAG) + filesDir ----
 // filesDir = diretorio do XEX (argv[2]); no aparelho o XEX fica na raiz do
@@ -1196,14 +1224,14 @@ extern "C" void f1_segment_parser_exit() {
     }
 }
 // rodada12 throughput: log quente (por IB/writeback/evento/doorbell)
-// throttle 20 + cada 1000; F1_DIAG_HOTLOG=1 restaura log completo.
-// stderr sem buffer + lock por fprintf serializava worker/guest e
-// custava ~17s sys em 45s de VM (703k linhas).
+// throttle; stderr sem buffer + lock por fprintf serializava
+// worker/guest e custava ~17s sys em 45s de VM (703k linhas).
+// r58: 20+cada1000 ainda rendia TRACE_EVENT 712 + PM4_IB 223 no device
+// v237; default 5 + cada 10000, F1_DIAG_VERBOSE=1 (ou HOTLOG) restaura.
 static bool diag_hotlog_due(std::atomic<uint64_t>& counter) {
-    static const bool full = std::getenv("F1_DIAG_HOTLOG") != nullptr;
-    if (full) return true;
+    if (f1log::verbose()) return true;
     const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
-    return n < 20 || n % 1000 == 0;
+    return n < 5 || n % 10000 == 0;
 }
 // Rodada19: TRACE por thread guest (enter/leave/dispatch) custava
 // ~200 linhas/s no device (churn 63 threads/s x3) com lock de stderr
@@ -1276,6 +1304,8 @@ struct F1SegSnapSlot {
     uint64_t gen_seq = 0;  // r53c: seq do snapshot guardado (so diag)
     int r54c_early = 0;  // r54c: origem (early snap NAO promovido; sempre 0)
     int r55c_origin = 0;  // r55c: 0=enqueue 1=watch 2=concl (watch/concl NAO promovidos; sempre 0)
+    int r56c_origin = 0;  // r56c: 0=enqueue 2=concl-fence (concl-fence NAO promovido/OFF; sempre 0)
+    int r56c_store = 0;   // r56c: store via concl-fence (OFF; sempre 0)
 };
 static std::mutex f1_seg_snap_mutex;
 // r53c contadores (ring de geracoes NAO promovido: mecanismo
@@ -1298,6 +1328,16 @@ static std::atomic<uint64_t> r54c_partial_hdr0_n{0},
 static std::atomic<uint64_t> r55c_watch_store_n{0},
     r55c_concl_call_n{0}, r55c_concl_store_n{0},
     r55c_partial_skip_n{0}, r55c_incomplete_skip_n{0};
+// r56c: concl-large/dedupe-hash REFUTADOS em campo (veto ib88 com
+// template identico; ablacacao sem dedupe vetou ib22 pequeno);
+// concl-fence e candidato isolado OFF/opt-in (caminho stale nunca
+// exercido, veto nao reproduziu nas pernas fence/hogs). NAO
+// promovido: so contadores de vigilancia + r56c_origin/r56c_store
+// no veto/restore. Sem hook TU230, sem pre-walk, sem env concl.
+// Veto r50c intacto.
+static std::atomic<uint64_t> r56c_concl_n{0}, r56c_fresh_skip_n{0},
+    r56c_stale_bypass_n{0}, r56c_large_prepare_n{0}, r56c_store_n{0},
+    r56c_partial_n{0}, r56c_incomplete_n{0}, r56c_keep_n{0};
 static std::array<F1SegSnapSlot, 512> f1_seg_snap_slots{};
 extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                                            uint32_t cpu,
@@ -1360,6 +1400,27 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                 (unsigned long long)r55c_partial_skip_n.load(
                     std::memory_order_relaxed),
                 (unsigned long long)r55c_incomplete_skip_n.load(
+                    std::memory_order_relaxed));
+        if (pn % 200 == 0)
+            std::fprintf(stderr,
+                "R56C_STATS concl=%llu fresh_skip=%llu "
+                "stale_bypass=%llu large_prepare=%llu store=%llu "
+                "partial=%llu incomplete=%llu keep=%llu\n",
+                (unsigned long long)r56c_concl_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_fresh_skip_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_stale_bypass_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_large_prepare_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_store_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_partial_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_incomplete_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r56c_keep_n.load(
                     std::memory_order_relaxed));
     }
     const uint32_t queue = device + 11576u + 108u * cpu;
@@ -1466,7 +1527,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         static std::atomic<uint64_t> unknown_n{0};
         const uint64_t n =
             unknown_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n < 20 || n % 1000 == 0)
+        if (f1log::verbose() ? (n < 20 || n % 1000 == 0) : (n < 5 || n % 10000 == 0))
             std::fprintf(stderr,
                          "SEG_SNAP_UNKNOWN n=%llu seg=0x%08x pkt=0x%08x "
                          "hdr=0x%08x (fallback legado)\n",
@@ -1488,7 +1549,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         static std::atomic<uint64_t> partial_n{0};
         const uint64_t n =
             partial_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n < 20 || n % 1000 == 0)
+        if (f1log::verbose() ? (n < 20 || n % 1000 == 0) : (n < 5 || n % 10000 == 0))
             std::fprintf(stderr,
                          "SEG_SNAP_PARTIAL n=%llu seg=0x%08x pkt=0x%08x "
                          "hdr=0x%08x total=%u chunks=%zu\n",
@@ -1646,7 +1707,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         }
         static std::atomic<uint64_t> ib_n{0};
         const uint64_t n = ib_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n < 20 || n % 1000 == 0)
+        if (f1log::verbose() ? (n < 20 || n % 1000 == 0) : (n < 5 || n % 10000 == 0))
             std::fprintf(stderr,
                 "R50C_IB_CLOSURE n=%llu seg=0x%08x refs=%zu ib_chunks=%u "
                 "ib_bytes=%u total=%u incomplete=%d\n",
@@ -1729,7 +1790,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         // snapshot velho p/ restore; nao substitui.
         const uint64_t n =
             gen_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n < 20 || n % 1000 == 0)
+        if (f1log::verbose() ? (n < 20 || n % 1000 == 0) : (n < 5 || n % 10000 == 0))
             std::fprintf(stderr,
                          "SEG_SNAP_GEN_KEEP n=%llu seg=0x%08x "
                          "stored=%zu total=%u\n",
@@ -1741,7 +1802,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     if (!append_only) {
         const uint64_t n =
             gen_n.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n < 20 || n % 1000 == 0)
+        if (f1log::verbose() ? (n < 20 || n % 1000 == 0) : (n < 5 || n % 10000 == 0))
             std::fprintf(stderr,
                          "SEG_SNAP_GEN n=%llu seg=0x%08x stored=%zu "
                          "total=%u\n",
@@ -1789,7 +1850,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     }
     const uint64_t n =
         snap_n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n < 20 || n % 1000 == 0)
+    if (f1log::verbose() ? (n < 20 || n % 1000 == 0) : (n < 5 || n % 10000 == 0))
         std::fprintf(stderr,
                      "SEG_SNAP n=%llu seg=0x%08x total=%u chunks=%zu "
                      "max_extent=%llu gen=%llu\n",
@@ -1866,11 +1927,13 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                 std::fprintf(stderr,
                     "R50C_STALE_VETO seg=0x%08x pkt=0x%08x snap_fence_max=%u "
                     "cur_fence=%u ib_chunks=%u r53c_seq=%llu "
-                    "r54c_early=%d r55c_origin=%d\n",
+                    "r54c_early=%d r55c_origin=%d "
+                    "r56c_origin=%d r56c_store=%d\n",
                     seg, pkt, slot.snap_fence_max, cur_fence,
                     slot.ib_chunks,
                     (unsigned long long)slot.gen_seq,
-                    slot.r54c_early, slot.r55c_origin);
+                    slot.r54c_early, slot.r55c_origin,
+                    slot.r56c_origin, slot.r56c_store);
                 return fail("snapshot-stale-fence");
             }
         }
@@ -2011,13 +2074,15 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                          "SEG_RESTORE n=%llu seg=0x%08x pkt=0x%08x "
                          "off=%u bytes=%zu hdr=0x%08x restores=%u "
                          "ib_chunks=%u ib_bytes=%u ib_incomplete=%d "
-                         "r53c_seq=%llu r54c_early=%d r55c_origin=%d\n",
+                         "r53c_seq=%llu r54c_early=%d r55c_origin=%d "
+                         "r56c_origin=%d r56c_store=%d\n",
                          static_cast<unsigned long long>(n), seg, pkt,
                          off, slot.bytes.size(), snap_hdr,
                          slot.restores, slot.ib_chunks, slot.ib_bytes,
                          slot.ib_incomplete,
                          (unsigned long long)slot.gen_seq,
-                         slot.r54c_early, slot.r55c_origin);
+                         slot.r54c_early, slot.r55c_origin,
+                         slot.r56c_origin, slot.r56c_store);
         return 1;
     }
     return fail("sem-slot");
@@ -2051,16 +2116,17 @@ static void request_drain_event();
 // Delay >20ms nao agenda (o tick
 // de 16,7ms chega antes; thread destacada longa nao vale).
 static bool r41_drain_trailing_enabled() {
+    // r59 device: default ON (A/B X11/APK loading; =0 rollback).
     static const bool on = [] {
         const char* e = std::getenv("F1_R41_DRAIN_TRAILING");
-        return e && std::strcmp(e, "0") != 0;
+        return !e || std::strcmp(e, "0") != 0;
     }();
     return on;
 }
 static bool r41_flush_trailing_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("F1_R41_FLUSH_TRAILING");
-        return e && std::strcmp(e, "0") != 0;
+        return !e || std::strcmp(e, "0") != 0;
     }();
     return on;
 }
@@ -2251,6 +2317,8 @@ static uintptr_t runner_image_base = 0;
 static void f1_v187_emit_overlap(const char* phase, uint8_t* base,
                                  uint32_t ea_ppc, uint32_t ea_host,
                                  uint32_t node) {
+    F1_LOG_COUNT("trace_hook");  // r58: TRACE_* so com F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     constexpr uint32_t window = 0xFCDFC458u;
     if (!guest_arena || !guest_arena->is_accessible(window, 5, PROT_READ)) return;
     uint32_t node_plus8=0, node_plus12=0;
@@ -2277,6 +2345,8 @@ static void f1_v187_emit_overlap(const char* phase, uint8_t* base,
     std::fputc('\n',stderr); std::fflush(stderr);
 }
 extern "C" void f1_trace_ring_pop(PPCContext& ctx, uint8_t*) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::atomic<unsigned> seen{0};
     const uint32_t queue = ctx.r3.u32;
     if ((queue & 0x0FFFFFFFu) != 0x0CDFC76Cu || !guest_arena ||
@@ -2300,6 +2370,8 @@ extern "C" void f1_trace_ring_pop(PPCContext& ctx, uint8_t*) {
 
 
 extern "C" void f1_trace_list_init_entry(PPCContext& ctx, uint8_t*, uint32_t function) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::atomic<unsigned> seen{0};
     if (seen.fetch_add(1, std::memory_order_relaxed) >= 64) return;
     std::fprintf(stderr,
@@ -2315,6 +2387,8 @@ extern "C" void f1_trace_list_init_entry(PPCContext& ctx, uint8_t*, uint32_t fun
 }
 
 extern "C" void f1_trace_guest_store_target(PPCContext& ctx, uint8_t* base, uint32_t address, uint32_t width, uint64_t value, uint32_t site, uint32_t guest_pc) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     uint32_t watched=0;
     bool watched_target=false;
     const uint32_t canonical=address & 0x0FFFFFFFu;
@@ -2352,6 +2426,8 @@ extern "C" void f1_trace_guest_store_target(PPCContext& ctx, uint8_t* base, uint
 
 extern "C" void f1_trace_ring_store(PPCContext& ctx, uint8_t* base, uint32_t address,
                                       uint64_t value, uint32_t width, uint32_t site, uint32_t guest_pc) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     if (guest_pc==0x82F88B68u && (address & 0x0FFFFFFFu)==0x0CDFC459u)
         f1_v187_emit_overlap("insert-before-stw",base,address,address,ctx.r3.u32);
     if (!guest_arena || width != 4) return;
@@ -2375,6 +2451,7 @@ extern "C" void f1_trace_unmapped_guest_access(PPCContext& ctx, uint8_t*,
                                                   uint32_t width, uint32_t write_access) {
     if (!guest_arena || guest_arena->is_accessible(address, width,
             write_access ? PROT_WRITE : PROT_READ)) return;
+    if (!F1_LOG_DUE("trace_unmapped", 5, 1000)) return;  // r58
     std::fprintf(stderr,
         "TRACE_UNMAPPED_GUEST_ACCESS stage=%u kind=%s ea=0x%08x width=%u lr=0x%08llx r3=%08x r4=%08x r9=%08x r10=%08x r11=%08x r26=%08x r31=%08x\n",
         stage, write_access ? "store" : "load", address, width,
@@ -2383,6 +2460,8 @@ extern "C" void f1_trace_unmapped_guest_access(PPCContext& ctx, uint8_t*,
 }
 
 extern "C" void f1_trace_sub_83005b28_entry(PPCContext& ctx, uint8_t*) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::atomic<unsigned> seen{0};
     const uint32_t watched=ctx.r4.u32+8;
     const uint32_t watch_index=watched_guest_store_count.fetch_add(1,std::memory_order_relaxed);
@@ -2412,6 +2491,8 @@ extern "C" void f1_trace_sub_83005b28_entry(PPCContext& ctx, uint8_t*) {
 }
 
 extern "C" void f1_trace_list_pointer_load(PPCContext& ctx, uint8_t*, uint32_t stage) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     if (!guest_arena || stage < 1 || stage > 3) return;
     const uint32_t tid = f1_thread_runtime::GuestThread::current_thread_id();
     uint32_t raw_value = 0;
@@ -2430,6 +2511,8 @@ extern "C" void f1_trace_list_pointer_load(PPCContext& ctx, uint8_t*, uint32_t s
 }
 
 extern "C" void f1_trace_list_call_args(PPCContext& ctx, uint8_t*, uint32_t site) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     if (!guest_arena || (site != 0x82FE9030u && site != 0x82FE9050u)) return;
     auto word=[](uint32_t address, uint32_t& value) { return guest_arena->read_be32(address,value); };
     std::fprintf(stderr,"TRACE_LIST_CALL_ARGS guest_tid=%u host_tid=%ld site=0x%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x r24=%08x r23=%08x r30=%08x r31=%08x lr=0x%08llx sp=%08x",
@@ -2481,6 +2564,8 @@ extern "C" void f1_arm_list_pointer_page_watch(PPCContext& ctx, uint8_t* base, u
 extern "C" void f1_rearm_list_pointer_page_watch(PPCContext&, uint8_t*, uint32_t) {}
 
 extern "C" void f1_trace_list_function_store(PPCContext& ctx, uint8_t* base, uint32_t site, uint32_t address, uint32_t width, uint64_t value, uint32_t guest_pc, uint32_t after) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     const uint32_t canonical=address & 0x0FFFFFFFu;
     const bool target=(canonical>=0x0CDFC454u && canonical<0x0CDFC461u) || (canonical>=0x0CDFD274u && canonical<0x0CDFD2CCu);
     if (!guest_arena || !target) return;
@@ -2509,6 +2594,8 @@ extern "C" void f1_trace_list_function_store(PPCContext& ctx, uint8_t* base, uin
 }
 
 extern "C" void f1_trace_list_function_load(PPCContext& ctx, uint8_t* base, uint32_t site, uint32_t address, uint32_t value, uint32_t guest_pc) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     const uint32_t canonical=address & 0x0FFFFFFFu;
     const bool target=(canonical>=0x0CDFC454u && canonical<0x0CDFC461u) || (canonical>=0x0CDFD274u && canonical<0x0CDFD2CCu);
     if (!guest_arena || !target) return;
@@ -2523,6 +2610,8 @@ extern "C" void f1_trace_list_function_load(PPCContext& ctx, uint8_t* base, uint
 extern "C" void f1_trace_list_insert_store(PPCContext& ctx, uint8_t* base,
                                                uint32_t phase, uint32_t address,
                                                uint32_t value) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     const uint32_t canonical = address & 0x0FFFFFFFu;
     const bool queue_link = canonical >= 0x0CDFC454u && canonical < 0x0CDFC460u;
     const bool watched_node_link = canonical == 0x0CDFD2C8u;
@@ -2541,6 +2630,8 @@ extern "C" void f1_trace_list_insert_store(PPCContext& ctx, uint8_t* base,
 }
 
 extern "C" void f1_trace_list_handler_entry(PPCContext& ctx, uint8_t* base) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::atomic<unsigned> seen{0};
     if(!guest_arena) return;
     uint32_t object_link=0, object_flags=0;
@@ -2581,6 +2672,8 @@ extern "C" void f1_trace_list_handler_entry(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void f1_trace_queue_helper_entry(PPCContext& ctx, uint8_t*) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::atomic<unsigned> seen{0};
     if (!(ctx.r5.u32 & 1u) || seen.fetch_add(1, std::memory_order_relaxed) >= 64) return;
     std::fprintf(stderr,
@@ -2591,6 +2684,8 @@ extern "C" void f1_trace_queue_helper_entry(PPCContext& ctx, uint8_t*) {
 }
 
 extern "C" void f1_trace_marked_link_step(PPCContext& ctx, uint8_t* base, uint32_t stage) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     const uint32_t link = ctx.r30.u32;
     const uint32_t ea = link + 4;
     const uint32_t canonical = link & 0x0FFFFFFFu;
@@ -2626,6 +2721,8 @@ extern "C" void f1_trace_marked_link_step(PPCContext& ctx, uint8_t* base, uint32
 
 extern "C" void f1_trace_queue_store_small(PPCContext& ctx, uint8_t*, uint32_t address,
                                                uint32_t value, uint32_t width) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     uint32_t old_value = 0;
     if (guest_arena) {
         if (width == 1) {
@@ -2652,6 +2749,8 @@ extern "C" void f1_trace_queue_store_small(PPCContext& ctx, uint8_t*, uint32_t a
 
 extern "C" void f1_trace_queue_store64(PPCContext& ctx, uint8_t*, uint32_t address,
                                         uint64_t value) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     uint32_t high = 0, low = 0;
     const bool readable = guest_arena && guest_arena->read_be32(address, high) &&
         guest_arena->read_be32(address + 4, low);
@@ -2669,6 +2768,8 @@ extern "C" void f1_trace_queue_store64(PPCContext& ctx, uint8_t*, uint32_t addre
 
 extern "C" void f1_trace_queue_store(PPCContext& ctx, uint8_t*, uint32_t address,
                                       uint32_t value) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     uint32_t old_value = 0;
     const bool readable = guest_arena && guest_arena->read_be32(address, old_value);
     const uintptr_t host_pc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -2686,6 +2787,8 @@ extern "C" void f1_trace_queue_store(PPCContext& ctx, uint8_t*, uint32_t address
 }
 
 extern "C" void f1_trace_queue_insert(PPCContext& ctx, uint8_t*) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::atomic<unsigned> seen{0};
     if ((ctx.r5.u32 & 0x0FFFFFFFu) != 0x0CDFC76Du || !guest_arena ||
         seen.fetch_add(1, std::memory_order_relaxed) >= 8u) return;
@@ -2711,6 +2814,8 @@ extern "C" void f1_trace_queue_insert(PPCContext& ctx, uint8_t*) {
 extern "C" void f1_trace_q_list_store(PPCContext& ctx, uint8_t* base, uint32_t address,
                                       uint64_t value, uint32_t site, uint32_t width,
                                       uint32_t guest_pc) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     if (!guest_arena || (width != 4 && width != 8)) return;
     uint32_t q = 0;
     if (!guest_arena->read_be32(ctx.r1.u32 + 440, q) || (q & 3u) ||
@@ -2745,6 +2850,8 @@ extern "C" void f1_trace_q_list_store(PPCContext& ctx, uint8_t* base, uint32_t a
 }
 
 extern "C" void f1_trace_guest_queue(PPCContext& ctx, uint8_t*, uint32_t stage) {
+    F1_LOG_COUNT("trace_hook");  // r58: so F1_DIAG_VERBOSE
+    if (!f1log::verbose()) return;
     static std::array<std::atomic<unsigned>, 3> seen{};
     if (stage >= seen.size() || seen[stage].fetch_add(1, std::memory_order_relaxed) >= 32u)
         return;
@@ -3132,6 +3239,18 @@ static uint32_t tls_dynamic_address = 0;
 static uint32_t ex_thread_object_type_address = 0;
 static std::array<bool, 2048> tls_slots{};
 static std::mutex tls_slots_mutex;
+// r58perf: espelho atomico de tls_slots p/ Get/Set sem mutex global.
+// Alloc seta o bit so apos limpar o slot em todas as threads (Get
+// concorrente ve 0 e cai no legado bloqueado no mutex); Free limpa o
+// bit antes de limpar valores (idem). Set fast correndo com Free pode
+// escrever apos o clear, mas o proximo Alloc limpa de novo antes de
+// setar o bit: nao observavel.
+static std::array<std::atomic<uint64_t>, 32> tls_slot_mask{};
+static bool r58_tls_slot_live(uint32_t slot) {
+    return slot < tls_slot_count && slot < tls_slots.size() &&
+        (tls_slot_mask[slot >> 6].load(std::memory_order_acquire) >>
+             (slot & 63)) & 1u;
+}
 static std::mutex guest_threads_mutex;
 static std::vector<std::weak_ptr<f1_thread_runtime::GuestThread>> guest_threads;
 static std::mutex guest_inline_events_mutex;
@@ -3492,6 +3611,7 @@ static std::mutex guest_apc_mutex;
 static std::unordered_map<uint32_t, std::vector<GuestApc>> guest_apc_queues;
 static void queue_guest_apc(uint32_t tid, GuestApc apc) {
     if (!apc.routine) return;
+    if (F1_LOG_DUE("guest_apc", 5, 1000))
     std::fprintf(stderr,
                  "GUEST_APC queue tid=%u routine=0x%08x context=0x%08x "
                  "iosb=0x%08x\n", tid, apc.routine, apc.context, apc.iosb);
@@ -3523,6 +3643,7 @@ static bool deliver_guest_apc(PPCContext& ctx, uint8_t* base) {
                      apc.routine, tid);
         return true;  // consome p/ nao travar o wait em loop
     }
+    if (F1_LOG_DUE("guest_apc", 5, 1000))
     std::fprintf(stderr,
                  "GUEST_APC deliver tid=%u routine=0x%08x context=0x%08x "
                  "iosb=0x%08x\n", tid, apc.routine, apc.context, apc.iosb);
@@ -3593,7 +3714,7 @@ static int64_t irq_now_ns() {
 static bool irq_prio_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("F1_R38_IRQ_PRIO");
-        return e && std::strcmp(e, "0") != 0;
+        return !e || std::strcmp(e, "0") != 0;
     }();
     return on;
 }
@@ -3808,9 +3929,14 @@ static void graphics_vblank_loop() {
     // dorme pkt60 16-21s/90s VM. F1_R38_VBLANK_US=4167 (240Hz) testa
     // se o handshake e o gargalo; risco: cadencia guest/present e
     // produtor a frente do parser (plateau). Default 16667 legado.
+    // r59 device (meta 30 FPS loading): tick 60Hz quantizava o WAIT
+    // descriptor+4 (pkt60 27-34s/75-90s, 11,5-12,2 FPS). 180Hz +
+    // drain livre + sem fence drain por batch = 34,3 FPS X11 e
+    // 240Hz = 41,2; 120Hz = 26,0. Default 5555us (180Hz);
+    // rollback F1_R38_VBLANK_US=16667 (clock guest 60Hz legado).
     static const int64_t vblank_us = [] {
         const char* e = std::getenv("F1_R38_VBLANK_US");
-        const long v = e ? std::atol(e) : 16667;
+        const long v = e ? std::atol(e) : 5555;
         return int64_t(v < 1000 ? 1000 : v);
     }();
     auto next = std::chrono::steady_clock::now() +
@@ -3932,7 +4058,9 @@ static void request_drain_event() {
     // (F1_R39_DRAIN_EVENT_US sobrescreve; 0 = sem limite).
     static const int64_t min_interval_us = [] {
         const char* e = std::getenv("F1_R39_DRAIN_EVENT_US");
-        return e ? int64_t(std::atoll(e)) : int64_t(1000);
+        // r59: sem rate-limit (handler ~7us, fila coalesce);
+        // rollback F1_R39_DRAIN_EVENT_US=1000.
+        return e ? int64_t(std::atoll(e)) : int64_t(0);
     }();
     static std::atomic<int64_t> last_us{0};
     static std::atomic<uint64_t> event_n{0}, limited_n{0};
@@ -3997,7 +4125,7 @@ static void request_drain_event() {
         (void)guest_arena->write_be32(kStatusAddress, status | 1u);
     const uint64_t n =
         event_n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n < 20 || n % 1000 == 0)
+    if (F1_LOG_DUE("drain_event", 5, 10000))
         std::fprintf(stderr,
                      "DRAIN_EVENT n=%llu limited=%llu\n",
                      static_cast<unsigned long long>(n),
@@ -4167,6 +4295,7 @@ static bool initialize_graphics_backend(xenos_vk::VulkanDeviceOwner& owner,
                     r24i_atomic_max(r24i_tail_max, words[i + 3]);
                     r24i_atomic_max(r24i_tail_win_max, words[i + 3]);
                 }
+                if (F1_LOG_DUE("pm4_ib_framing", 5, 1000)) {
                 std::fprintf(stderr,
                     "PM4_IB_FRAMING code=%u complete=%zu total=%zu tail=%zu header=0x%08x first:",
                     unsigned(framing.code), framing.complete_dwords, words.size(),
@@ -4177,6 +4306,7 @@ static bool initialize_graphics_backend(xenos_vk::VulkanDeviceOwner& owner,
                 for (size_t i = framing.complete_dwords; i < words.size(); ++i)
                     std::fprintf(stderr, " %08x", words[i]);
                 std::fputc('\n', stderr);
+                }
             }
             diag_pm4_ib.fetch_add(1, std::memory_order_relaxed);
             diag_pm4_ib_dwords.fetch_add(dword_count,
@@ -4610,6 +4740,67 @@ static bool initialize_graphics_backend(xenos_vk::VulkanDeviceOwner& owner,
             std::memcpy(output.data(), guest_arena->base() + *guest, bytes);
             return true;
         };
+        // Rodada56 frente B: borrow guest p/ SSBO lazy em 1 passada
+        // (swap-copy guest->mapped direto, sem staging). Mesma
+        // validacao do read_guest (resolve_interval: range inteiro
+        // numa alocacao fisica rastreada + PROT_READ); generation
+        // revalidada apos a copia pelo record -- free/realloc
+        // concorrente descarta e refaz pelo read_guest legado.
+        draw_config.guest_borrow = {
+            nullptr,
+            [](void*, uint32_t guest_address, uint64_t bytes,
+               uint64_t* generation_out) -> const uint8_t* {
+                if (!guest_arena || !physical_memory || !bytes)
+                    return nullptr;
+                const uint32_t physical = guest_address & 0x1FFFFFFFu;
+                // Cache TLS de intervalos (padrao r55a): hit validado
+                // so pela generation (allocate/release e o unico
+                // caminho que muda alocacoes/protecao) pula mutex +
+                // scan + is_accessible do resolve_interval.
+                struct BorrowEntry {
+                    uint32_t phys_begin = 0;
+                    uint64_t phys_end = 0;
+                    uint32_t guest_begin = 0;
+                    uint64_t generation = 0;
+                };
+                static thread_local BorrowEntry cache[8];
+                static thread_local const void* owner = nullptr;
+                if (owner != physical_memory.get()) {
+                    owner = physical_memory.get();
+                    for (auto& entry : cache) entry = BorrowEntry{};
+                }
+                const uint64_t generation =
+                    physical_memory->generation();
+                for (int i = 0; i < 8; ++i) {
+                    BorrowEntry& entry = cache[i];
+                    if (entry.generation != generation ||
+                        physical < entry.phys_begin ||
+                        uint64_t(physical) + bytes > entry.phys_end)
+                        continue;
+                    if (generation_out) *generation_out = generation;
+                    const uint32_t guest = entry.guest_begin +
+                        (physical - entry.phys_begin);
+                    if (i != 0) std::swap(cache[0], entry);
+                    return guest_arena->base() + guest;
+                }
+                uint32_t interval_physical = 0, interval_guest = 0;
+                uint64_t interval_size = 0, interval_generation = 0;
+                const auto guest = physical_memory->resolve_interval(
+                    physical, bytes, false, interval_physical,
+                    interval_size, interval_guest, interval_generation);
+                if (!guest) return nullptr;
+                for (int i = 7; i > 0; --i) cache[i] = cache[i - 1];
+                cache[0] = {interval_physical,
+                            uint64_t(interval_physical) + interval_size,
+                            interval_guest, interval_generation};
+                if (generation_out)
+                    *generation_out = interval_generation;
+                return guest_arena->base() + *guest;
+            },
+            [](void*, uint64_t generation) {
+                return physical_memory &&
+                       physical_memory->generation() == generation;
+            }};
         // v194: write_guest do resolve EDRAM (antes nao injetado ->
         // PM4_RESOLVE_GUEST_WRITE_GATE e textura guest nunca atualizada).
         // Mesma resolucao fisico->guest do read_guest, com range inteiro
@@ -4710,16 +4901,14 @@ extern "C" void ppc_mm_store_u32(uint8_t* base, uint32_t address,
             // rodada12: dump de 32 dwords por doorbell era o maior
             // log quente (256k linhas/45s); so primeiras 4 ou hotlog.
             static std::atomic<uint64_t> doorbell_n{0};
-            static const bool hotlog =
-                std::getenv("F1_DIAG_HOTLOG") != nullptr;
-            if (hotlog || doorbell_n.fetch_add(1,
-                    std::memory_order_relaxed) < 4) {
+            if (f1log::verbose() || doorbell_n.fetch_add(1,
+                    std::memory_order_relaxed) < 1) {
             std::fprintf(stderr,
                 "CP_RB_WPTR guest=0x%08x bytes=0x%x wptr=0x%08x\n",
                 active_guest_ring_address, active_guest_ring_bytes, value);
             const uint32_t dwords = std::min<uint32_t>(value,
                 active_guest_ring_bytes / 4u);
-            for (uint32_t i = 0; i < std::min<uint32_t>(dwords, 32u); ++i) {
+            for (uint32_t i = 0; i < std::min<uint32_t>(dwords, f1log::verbose() ? 32u : 8u); ++i) {
                 uint32_t word = 0;
                 if (!guest_arena || !guest_arena->read_be32(
                         active_guest_ring_address + i * 4u, word)) break;
@@ -5683,6 +5872,7 @@ void __imp__RtlInitAnsiString(PPCContext& ctx, uint8_t*) {
                      destination);
         _Exit(78);
     }
+    if (F1_LOG_DUE("hle_create", 10, 1000))
     std::fprintf(stderr, "RtlInitAnsiString dst=0x%08x src=0x%08x length=%u max=%u\n",
                  destination, source, unsigned(length), unsigned(maximum_length));
 }
@@ -5973,6 +6163,7 @@ void __imp__KeEnableFpuExceptions(PPCContext& ctx, uint8_t*) {
 #endif
     ctx.fpscr.csr = fpcr;
     ctx.fpscr.setcsr(fpcr);
+    if (F1_LOG_DUE("hle_fpu", 3, 1000))
     std::fprintf(stderr, "KeEnableFpuExceptions enabled=0 guest lr=0x%08llx\n",
                  static_cast<unsigned long long>(ctx.lr));
 }
@@ -6037,6 +6228,12 @@ void __imp__RtlInitializeCriticalSectionAndSpinCount(PPCContext& ctx, uint8_t*) 
 static auto sync_cs_fields(uint32_t address) {
     return [address](uint32_t lock_count, uint32_t recursion,
                      uint32_t owner) {
+        if (r58_hle_fast_on()) {
+            r58_direct_write_be32(address + 16, lock_count);
+            r58_direct_write_be32(address + 20, recursion);
+            r58_direct_write_be32(address + 24, owner);
+            return;
+        }
         (void)guest_arena->write_be32(address + 16, lock_count);
         (void)guest_arena->write_be32(address + 20, recursion);
         (void)guest_arena->write_be32(address + 24, owner);
@@ -6065,7 +6262,8 @@ void __imp__RtlEnterCriticalSection(PPCContext& ctx, uint8_t*) {
         // rodada10 diag: quem entra em qual CS (spin/deadlock)
         static std::atomic<uint64_t> cs_log{0};
         const uint64_t n = cs_log.fetch_add(1, std::memory_order_relaxed);
-        if (n % 200000 == 0 && n) {
+        if (n && (f1log::verbose() ? n % 200000 == 0
+                                    : n % 2000000 == 0)) {
             uint32_t owner = 0, recursion = 0, lock_count = 0;
             section->state(owner, recursion, lock_count);
             std::fprintf(stderr,
@@ -6193,6 +6391,7 @@ void __imp__XexGetModuleHandle(PPCContext& ctx, uint8_t*) {
         ctx.r3.u64 = 1168; // X_ERROR_NOT_FOUND; no module handle was fabricated.
         return;
     }
+    if (F1_LOG_DUE("hle_create", 10, 1000))
     std::fprintf(stderr, "XexGetModuleHandle name=%s -> 0x%08x\n", name, module);
     ctx.r3.u64 = 0;
 }
@@ -6228,6 +6427,7 @@ void __imp__XexGetProcedureAddress(PPCContext& ctx, uint8_t*) {
     else if (ordinal == 0xB0B) target = xam_party_set_custom_data;
     if (!target) target = xam_unimplemented_export;
     (void)guest_arena->write_be32(output, target);
+    if (F1_LOG_DUE("hle_create", 10, 1000))
     std::fprintf(stderr, "XexGetProcedureAddress xam ordinal=0x%08x -> %s0x%08x\n",
         ordinal, target == xam_unimplemented_export ? "unimplemented trap " : "", target);
     ctx.r3.u64 = 0;
@@ -6323,6 +6523,7 @@ void __imp__ObReferenceObjectByHandle(PPCContext& ctx, uint8_t*) {
         ctx.r3.u64 = 0xC000000D;
         return;
     }
+    if (F1_LOG_DUE("hle_obref", 5, 1000))
     std::fprintf(stderr,
         "ObReferenceObjectByHandle handle=0x%08x type=0x%08x tid=%u%s -> object=0x%08x\n",
         handle, expected_type, f1_thread_runtime::GuestThread::current_thread_id(),
@@ -6374,6 +6575,7 @@ void __imp__KeSetAffinityThread(PPCContext& ctx, uint8_t*) {
         ctx.r3.u64 = 0xC000000D;
         return;
     }
+    if (F1_LOG_DUE("hle_affinity", 5, 1000))
     std::fprintf(stderr,
         "KeSetAffinityThread object=0x%08x mask=0x%08x previous=0x%08x guest-cpu=%u\n",
         ctx.r3.u32, mask, previous, thread->current_cpu());
@@ -6424,6 +6626,7 @@ void __imp__NtCreateSemaphore(PPCContext& ctx, uint8_t*) {
         ctx.r3.u64 = 0xC000009A;
         return;
     }
+    if (F1_LOG_DUE("hle_create", 10, 1000))
     std::fprintf(stderr,
         "NtCreateSemaphore initial=%u limit=%u -> handle=0x%08x tid=%u lr=0x%08llx out=0x%08x\n",
         initial_count, limit, handle,
@@ -6489,6 +6692,7 @@ void __imp__NtCreateMutant(PPCContext& ctx, uint8_t*) {
         ctx.r3.u64 = 0xC000009A;
         return;
     }
+    if (F1_LOG_DUE("hle_create", 10, 1000))
     std::fprintf(stderr, "NtCreateMutant initial_owner=%u -> handle=0x%08x tid=%u lr=0x%08llx out=0x%08x\n",
         initial_owner, handle,
         f1_thread_runtime::GuestThread::current_thread_id(),
@@ -6583,7 +6787,10 @@ void __imp__NtWaitForSingleObjectEx(PPCContext& ctx, uint8_t*) {
     bool stack_dumped = false;
     for (;;) {
         if (f1_thread_runtime::Clock::now() >= next_log) {
-            next_log += std::chrono::seconds(5);
+            // r58: 1o aviso aos 5s; repeticao a cada 60s (era 5s x
+            // ~48 threads = WAIT_SINGLE_LONG 2304 no device v237).
+            next_log += std::chrono::seconds(f1log::verbose() ? 5 : 60);
+            F1_LOG_EMITTED("wait_single_long");
             if (!stack_dumped) {
                 stack_dumped = true;
                 diag_dump_guest_stack("NtWaitSingle", ctx.r1.u32);
@@ -6726,7 +6933,8 @@ void __imp__KeWaitForSingleObject(PPCContext& ctx, uint8_t*) {
     for (;;) {
         thread_checkpoint();
         if (f1_thread_runtime::Clock::now() >= next_log) {
-            next_log += std::chrono::seconds(5);
+            next_log += std::chrono::seconds(f1log::verbose() ? 5 : 60);
+            F1_LOG_EMITTED("kewait_long");
             std::fprintf(stderr,
                          "KEWAIT_LONG tid=%u object=0x%08x type=%s reason=%u "
                          "alertable=%u lr=0x%08llx\n",
@@ -6962,6 +7170,7 @@ void __imp__ExCreateThread(PPCContext& ctx, uint8_t*) {
         ctx.r3.u64 = 0xC000000D;
         return;
     }
+    if (F1_LOG_DUE("hle_thread", 10, 100))
     std::fprintf(stderr,
         "ExCreateThread created tid=%u stack=0x%x entry=0x%08x startup=0x%08x context=0x%08x flags=0x%x creator_tid=%u lr=0x%08llx handle=0x%08x\n",
         tid, requested_stack, start_address, xapi_startup, start_context, flags,
@@ -6984,7 +7193,8 @@ void __imp__ExCreateThread(PPCContext& ctx, uint8_t*) {
             ctx.r3.u64 = 0xC0000002;
             return;
         }
-        std::fprintf(stderr, "ExCreateThread resumed tid=%u\n", tid);
+        if (F1_LOG_DUE("hle_thread", 10, 100))
+            std::fprintf(stderr, "ExCreateThread resumed tid=%u\n", tid);
     }
     ctx.r3.u64 = 0;
 }
@@ -7110,6 +7320,7 @@ void __imp__RtlNtStatusToDosError(PPCContext& ctx, uint8_t*) {
         default: break;
         }
     }
+    if (result == 317 || F1_LOG_DUE("hle_ntstatus", 5, 1000))
     std::fprintf(stderr,
         "RtlNtStatusToDosError status=0x%08x -> %u%s tid=%u lr=0x%08llx\n",
         source_status, result, result == 317 ? " (unmapped status)" : "",
@@ -8133,10 +8344,15 @@ void stall_diag_loop() {
         return env ? std::atoll(env) * 1000 : int64_t{0};
     }();
     int64_t last_snapshot_ms = start_ms;
+    int64_t last_log_summary_ms = start_ms;  // r58 LOG_SUMMARY 10s
     while (guest_runtime_alive.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         if (!guest_runtime_alive.load(std::memory_order_relaxed)) break;
         const int64_t now = diag_now_ms();
+        if (now - last_log_summary_ms >= 10000) {
+            last_log_summary_ms = now;
+            f1log::print_summary((now - start_ms) / 1000);
+        }
         const uint64_t progress =
             diag_pm4_ib.load(std::memory_order_relaxed) +
             diag_pm4_type3.load(std::memory_order_relaxed) +
@@ -8246,7 +8462,8 @@ void stall_diag_loop() {
             }
             std::sort(top.begin(), top.begin() + n,
                       [](auto& x, auto& y) { return x.first > y.first; });
-            for (size_t i = 0; i < n && i < 8; ++i) {
+            for (size_t i = 0; i < n && i < (f1log::verbose() ? 8u : 3u);
+                 ++i) {
                 Dl_info info{};
                 const char* name = "?";
                 uintptr_t offset = 0;
@@ -8774,6 +8991,8 @@ void __imp__KeTlsAlloc(PPCContext& ctx, uint8_t*) {
             return;
         }
         tls_slots[slot] = true;
+        tls_slot_mask[slot >> 6].fetch_or(uint64_t{1} << (slot & 63),
+                                          std::memory_order_release);
         ctx.r3.u64 = slot;
         return;
     }
@@ -8789,6 +9008,8 @@ void __imp__KeTlsFree(PPCContext& ctx, uint8_t*) {
         return;
     }
     tls_slots[slot] = false;
+    tls_slot_mask[slot >> 6].fetch_and(~(uint64_t{1} << (slot & 63)),
+                                       std::memory_order_release);
     (void)clear_tls_slot_for_all_threads(slot);
     ctx.r3.u64 = 1;
 }
@@ -8796,6 +9017,14 @@ void __imp__KeTlsFree(PPCContext& ctx, uint8_t*) {
 void __imp__KeTlsGetValue(PPCContext& ctx, uint8_t*) {
     thread_checkpoint();
     const uint32_t slot = ctx.r3.u32;
+    if (r58_hle_fast_on() && guest_arena && r58_tls_slot_live(slot)) {
+        const uint32_t address =
+            current_tls_dynamic_address() + slot * 4;
+        if (address && !(address & 3u)) {
+            ctx.r3.u64 = r58_direct_read_be32(address);
+            return;
+        }
+    }
     std::lock_guard lock(tls_slots_mutex);
     uint32_t value = 0;
     if (slot >= tls_slot_count || slot >= tls_slots.size() || !tls_slots[slot] ||
@@ -8807,6 +9036,15 @@ void __imp__KeTlsSetValue(PPCContext& ctx, uint8_t*) {
     thread_checkpoint();
     const uint32_t slot = ctx.r3.u32;
     const uint32_t value = ctx.r4.u32;
+    if (r58_hle_fast_on() && guest_arena && r58_tls_slot_live(slot)) {
+        const uint32_t address =
+            current_tls_dynamic_address() + slot * 4;
+        if (address && !(address & 3u)) {
+            r58_direct_write_be32(address, value);
+            ctx.r3.u64 = 1;
+            return;
+        }
+    }
     std::lock_guard lock(tls_slots_mutex);
     ctx.r3.u64 = slot < tls_slot_count && slot < tls_slots.size() && tls_slots[slot] &&
         guest_arena->write_be32(current_tls_dynamic_address() + slot * 4, value) ? 1 : 0;
@@ -8989,6 +9227,7 @@ void __imp__ExGetXConfigSetting(PPCContext& ctx, uint8_t*) {
         if (!guest_arena->write_bytes(required_size_address, size_bytes, sizeof(size_bytes)))
             status = status_invalid_buffer;
     }
+    if (F1_LOG_DUE("hle_create", 10, 1000))
     std::fprintf(stderr,
         "ExGetXConfigSetting category=0x%04x setting=0x%04x buffer=0x%08x size=%u required=0x%08x -> status=0x%08x value_size=%u\n",
         category, setting, buffer, buffer_size, required_size_address, status, value_size);
@@ -9090,6 +9329,7 @@ void __imp__MmFreePhysicalMemory(PPCContext& ctx, uint8_t*) {
     // The current title trace frees 4 KiB physical pages; this probe observes, but does not erase,
     // host event identities that might survive release/reallocation.
     if (released) trace_inline_events_in_range("free-4k-page", address, 0x1000);
+    if (!released || F1_LOG_DUE("hle_mmfree", 5, 1000))
     std::fprintf(stderr,
         "MmFreePhysicalMemory type=0x%08x base=0x%08x allocation_id=%s%llu -> %s\n",
         type, address, allocation ? "" : "none/", allocation ? static_cast<unsigned long long>(allocation->id) : 0ull,
@@ -9215,6 +9455,7 @@ static uint32_t guest_file_transfer(PPCContext& ctx, bool is_read) {
     // (handle, event, apc_routine, apc_context, iosb, buffer, length,
     //  byte_offset_ptr, key[stack]) — sincrono; evento sinalizado no fim.
     auto file = get_guest_file(ctx.r3.u32);
+    if (F1_LOG_DUE("guest_file_transfer", 5, 1000))
     std::fprintf(stderr,
                  "GUEST_FILE_TRANSFER read=%d handle=0x%08x event=0x%08x "
                  "apc=0x%08x apc_ctx=0x%08x iosb=0x%08x buffer=0x%08x "
@@ -9886,7 +10127,10 @@ static uint32_t wait_multiple_impl(
         thread_checkpoint();
         const auto now = f1_thread_runtime::Clock::now();
         if (now >= next_log) {
-            next_log = now + std::chrono::seconds(5);
+            // r58: idem WAIT_SINGLE_LONG (2667 linhas device v237).
+            next_log = now + std::chrono::seconds(
+                                 f1log::verbose() ? 5 : 60);
+            F1_LOG_EMITTED("wait_multi_long");
             // rodada13 diag: labels = handles (Nt) ou enderecos de
             // objeto (Ke); sem isso WAIT_MULTI_LONG nao dizia o que
             // cada pool esperava.
@@ -10042,7 +10286,8 @@ void __imp__NtWaitForMultipleObjectsEx(PPCContext& ctx, uint8_t*) {
     {
         static std::atomic<uint64_t> wait_multi_log{0};
         const uint64_t n = wait_multi_log.fetch_add(1, std::memory_order_relaxed);
-        if (n < 20 || n % 2000 == 0) {
+        if (f1log::verbose() ? (n < 20 || n % 2000 == 0)
+                              : (n < 5 || n % 20000 == 0)) {
             uint32_t handles[8]{};
             for (uint32_t i = 0; i < count && i < 8; ++i)
                 guest_read_u32(ctx.r4.u32 + i * 4, handles[i]);
@@ -10488,7 +10733,7 @@ void __imp__VdSwap(PPCContext& ctx, uint8_t* base) {
         sub_82B15F20(ctx, base);
         const uint64_t count = diag_note_vd_swap();
         diag_last_swap_ms.store(diag_now_ms(), std::memory_order_relaxed);
-        if (count == 1 || count % 60 == 0)
+        if (count == 1 || count % (f1log::verbose() ? 60 : 600) == 0)
             std::fprintf(stderr,
                          "VD_SWAP count=%llu (guest sub_82B15F20) "
                          "r3=%08x lr=0x%08llx\n",
@@ -10515,7 +10760,7 @@ void __imp__VdSwap(PPCContext& ctx, uint8_t* base) {
     }
     const uint64_t count = diag_note_vd_swap();
     diag_last_swap_ms.store(diag_now_ms(), std::memory_order_relaxed);
-    if (count == 1 || count % 60 == 0)
+    if (count == 1 || count % (f1log::verbose() ? 60 : 600) == 0)
         std::fprintf(stderr,
                      "VD_SWAP count=%llu (pacing 60Hz) r3=%08x r4=%08x "
                      "r5=%08x lr=0x%08llx\n",
@@ -11029,7 +11274,7 @@ void __imp__NetDll_XNetQosRelease(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 0; }
 // ---- RTL / debug / printf ----
 void __imp__DbgPrint(PPCContext& ctx, uint8_t*) {
     auto fmt = guest_read_cstr(ctx.r3.u32, 1024);
-    if (fmt) {
+    if (fmt && F1_LOG_DUE("guest_dbgprint", 20, 100)) {
         GuestVarArgs args{ctx, 1};
         std::fprintf(stderr, "GUEST_DBGPRINT %s\n",
                      guest_format(*fmt, args).c_str());
@@ -11560,7 +11805,9 @@ extern "C" void __wrap__Z12sub_82F8FA28R10PPCContextPh(PPCContext& ctx, uint8_t*
         return (p >= 0x0CDFC450u && p <= 0x0CDFC460u) ||
                (p >= 0x0CDFD260u && p <= 0x0CDFD2D0u);
     };
-    const bool trace = caller_lr == 0x82FE6DE4u || relevant(c3) || relevant(c4);
+    F1_LOG_COUNT("trace_hook");
+    const bool trace = f1log::verbose() &&
+        (caller_lr == 0x82FE6DE4u || relevant(c3) || relevant(c4));
     auto word = [](uint32_t address, uint32_t& value) {
         return guest_arena && guest_arena->read_be32(address, value);
     };

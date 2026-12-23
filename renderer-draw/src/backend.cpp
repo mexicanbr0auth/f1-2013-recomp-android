@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <unordered_set>
 #include <unistd.h>
@@ -278,7 +279,31 @@ bool constant_base(uint32_t type, uint32_t& base) {
 }
 }  // namespace
 
+// Rodada56 warmup: gate + snapshot publicado pelo backend (load eager
+// no construtor) e consumido pelo VulkanDrawRenderer::attach. Sem a
+// env o snapshot fica vazio e nada muda (legado).
+bool shader_warmup_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("F1_R56_SHADER_WARMUP");
+    return e && std::strcmp(e, "0") != 0;
+  }();
+  return on;
+}
+namespace {
+std::mutex r56_snapshot_mutex;
+std::vector<TranslatedShader> r56_snapshot;
+void r56_publish_snapshot(std::vector<TranslatedShader> shaders) {
+  std::lock_guard lock(r56_snapshot_mutex);
+  r56_snapshot = std::move(shaders);
+}
+}  // namespace
+std::vector<TranslatedShader> warmup_shader_snapshot() {
+  std::lock_guard lock(r56_snapshot_mutex);
+  return r56_snapshot;
+}
+
 struct DrawBackend::Impl {
+  ~Impl() { r50_tr_flush(); }  // r56: cauda do cache nao perde no shutdown
   ReadRegister read_reg;
   // Rodada53 frente B (state bulk reader ABI + attr copy/fp).
   // Medido r52int on1: state 176ms/157k draws, reg_legacy 8,07M
@@ -929,9 +954,16 @@ struct DrawBackend::Impl {
     return on;
   }
   static bool r54_fp_one() {
+    // r54int: NAO promovido default. ABBA limpo cpu125-130: on
+    // prepare@120k 3764-4170ms vs off 2281-2307, tex_key
+    // 1998-2488 vs 270-345, hash_calls ~3700 vs ~108 (hash_MB
+    // ~5,4GB vs 45MB); perna discriminante F1_R54_FP_ONE=0
+    // (resto on) voltou a prepare 2399/tex_key 332/steady1,90.
+    // Amostra unica colide e dispara rehash completo; fp_reads
+    // -55% nao paga. Opt-in F1_R54_FP_ONE=1.
     static const bool on = [] {
       const char* e = std::getenv("F1_R54_FP_ONE");
-      return !e || std::strcmp(e, "0") != 0;
+      return e && std::strcmp(e, "1") == 0;
     }();
     return on;
   }
@@ -951,8 +983,58 @@ struct DrawBackend::Impl {
   std::vector<uint32_t> pool_indices;
   std::vector<std::vector<std::array<float, 4>>> pool_vertex;
   std::vector<std::vector<std::array<float, 4>>> pool_vertex_spare;
+  // r56a frente A (prepare vertex/texture restante): os vetores
+  // paralelos do PreparedDraw (vertex_keys/shared, ssbo_data/
+  // sources/keys, textures) nasciam vazios a cada draw e pagavam
+  // alloc/free por draw (assign/resize/push_back), so indices/
+  // vertex_data tinham pool (r45). Pool de capacidade identico:
+  // sink e sincrono, reclaim limpa shared_ptrs (release no mesmo
+  // ponto da destruicao legada) e guarda a capacidade.
+  // Rollback F1_R56A_POOL=0 = alloc legado.
+  static bool r56a_pool() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R56A_POOL");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r56a_vf_dedup() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R56A_VF_DEDUP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r56a_tf_slot() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R56A_TF_SLOT");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  std::vector<uint64_t> pool_vertex_keys;
+  std::vector<std::shared_ptr<const std::vector<std::array<float, 4>>>>
+      pool_vertex_shared;
+  std::vector<std::shared_ptr<const std::vector<uint32_t>>> pool_ssbo_data;
+  std::vector<PreparedDraw::SsboSource> pool_ssbo_sources;
+  std::vector<uint64_t> pool_ssbo_keys;
+  std::vector<PreparedTexture> pool_textures;
+  uint64_t r56a_pool_reuse = 0, r56a_vf_dup = 0, r56a_vf_n = 0;
   // Sink sincrono ja copiou o que retem: capacidades voltam.
   void reclaim_pool(PreparedDraw& draw) {
+    if (r56a_pool()) {
+      auto keep = [](auto& pool, auto& v) {
+        v.clear();
+        if (v.capacity() > pool.capacity() && v.capacity() <= 64)
+          pool = std::move(v);
+      };
+      keep(pool_vertex_keys, draw.vertex_keys);
+      keep(pool_vertex_shared, draw.vertex_shared);
+      keep(pool_ssbo_data, draw.ssbo_data);
+      keep(pool_ssbo_sources, draw.ssbo_sources);
+      keep(pool_ssbo_keys, draw.ssbo_keys);
+      keep(pool_textures, draw.textures);
+    }
     if (!r45_buf_pool()) return;
     if (draw.indices.capacity() > pool_indices.capacity() &&
         draw.indices.capacity() <= (4u << 20))
@@ -2172,9 +2254,13 @@ struct DrawBackend::Impl {
   // registro, cauda truncada/corrompida e cortada no load) e o
   // proximo run carrega tudo antes do 1o lookup.
   // Rollback: F1_R50_TRANSLATE_CACHE=0 ou sem path (so memoria).
-  // ATENCAO integrador: a chave nao inclui versao do translator;
-  // o path TEM que ser versionado pela versao do app/build, senao
-  // update do shader.cpp serve SPIR-V velho.
+  // Rodada56: header formato v2 grava kShaderTranslatorVersion no
+  // campo res; load com formato/versao diferente (incl. arquivo v1
+  // pre-r56) INVALIDA o arquivo (trunca p/ 0, recomeca limpo, appends
+  // voltam a funcionar) em vez de servir SPIR-V de tradutor velho ou
+  // travar o cache p/ sempre (broken). Magic estranho continua
+  // broken=1 sem tocar no arquivo (nao e nosso). Chave = hash do
+  // ucode + stage + todas as ShaderTranslateOptions (translate_cached).
   bool r50_tr_loaded = false, r50_tr_broken = false;
   std::unordered_set<uint64_t> r50_tr_disk_keys;
   std::vector<uint8_t> r50_tr_buf; uint64_t r50_tr_buf_n = 0;
@@ -2223,15 +2309,22 @@ struct DrawBackend::Impl {
     }
     size_t valid_end = 0;
     const char* reject = nullptr;
+    bool invalidate = false;  // r56: truncar e recomecar (nao broken)
     if (data.size() >= 16) {
       uint64_t magic; uint32_t ver, res;
       std::memcpy(&magic, data.data(), 8);
       std::memcpy(&ver, data.data() + 8, 4);
       std::memcpy(&res, data.data() + 12, 4);
-      if (magic != 0x30355254543146ull /*"F1TR50\0\0" LE*/ || ver != 1)
+      if (magic != 0x30355254543146ull /*"F1TR50\0\0" LE*/)
         reject = "header";
-      else valid_end = 16;
-    } else if (!data.empty()) reject = "short";
+      else if (ver != 2 || res != kShaderTranslatorVersion) {
+        reject = "translator-version";
+        invalidate = true;
+      } else valid_end = 16;
+    } else if (!data.empty()) {
+      reject = "short";  // header truncado (kill no 1o append): recomeca
+      invalidate = true;
+    }
     size_t off = valid_end;
     while (!reject && off + 16 <= data.size()) {
       uint64_t key; uint32_t len, cks;
@@ -2326,7 +2419,13 @@ struct DrawBackend::Impl {
       off += 16 + len;
       valid_end = off;
     }
-    if (reject) {
+    if (invalidate) {
+      // r56: versao velha/header truncado = arquivo nosso descartavel.
+      // Trunca p/ 0; o proximo flush escreve header v2 novo.
+      if (FILE* f = std::fopen(path, "wb")) std::fclose(f);
+      else r50_tr_broken = true;
+      valid_end = 0;
+    } else if (reject) {
       r50_tr_broken = true;  // nao anexa em arquivo de outro formato
     } else if (valid_end < data.size()) {
       // corta cauda invalida p/ appends futuros serem alcancaveis
@@ -2340,11 +2439,46 @@ struct DrawBackend::Impl {
     r50_tr_load_ns = uint64_t(now_ns() - t0);
     std::fprintf(stderr,
         "R50_TRANSLATE_CACHE loaded=%llu bytes=%zu valid=%zu "
-        "spirv_KB=%llu load_ms=%llu reject=%s broken=%d cap=%zu\n",
+        "spirv_KB=%llu load_ms=%llu reject=%s broken=%d cap=%zu "
+        "translator_version=%u warmup=%d\n",
         (unsigned long long)r50_tr_loaded_n, data.size(), valid_end,
         (unsigned long long)(r50_tr_spirv_B / 1024),
         (unsigned long long)(r50_tr_load_ns / 1000000),
-        reject ? reject : "-", r50_tr_broken ? 1 : 0, r50_shader_cap());
+        reject ? reject : "-", r50_tr_broken ? 1 : 0, r50_shader_cap(),
+        kShaderTranslatorVersion, shader_warmup_enabled() ? 1 : 0);
+    if (shader_warmup_enabled()) {
+      // Publica os shaders conhecidos p/ o renderer pre-compilar
+      // modulos/pipelines no attach (antes do guest).
+      std::vector<TranslatedShader> snapshot;
+      snapshot.reserve(shader_cache.size());
+      for (const auto& [k, v] : shader_cache) snapshot.push_back(*v);
+      r56_publish_snapshot(std::move(snapshot));
+    }
+  }
+  // r56: flush do batch pendente (shutdown/destrutor; kill perde a
+  // cauda <32 como antes, proximo run retraduz e re-anexa).
+  void r50_tr_flush() {
+    const char* path = r50_tr_path();
+    if (!path || r50_tr_broken || r50_tr_buf.empty()) return;
+    const int64_t t0 = now_ns();
+    bool ok = false;
+    if (FILE* f = std::fopen(path, "ab")) {
+      std::fseek(f, 0, SEEK_END);
+      if (std::ftell(f) == 0) {
+        const uint64_t magic = 0x30355254543146ull;
+        const uint32_t ver = 2, res = kShaderTranslatorVersion;
+        ok = std::fwrite(&magic, 8, 1, f) == 1 &&
+             std::fwrite(&ver, 4, 1, f) == 1 &&
+             std::fwrite(&res, 4, 1, f) == 1;
+      } else ok = true;
+      ok = ok && std::fwrite(r50_tr_buf.data(), 1, r50_tr_buf.size(),
+                             f) == r50_tr_buf.size();
+      ok = (std::fclose(f) == 0) && ok;
+    }
+    if (!ok) r50_tr_broken = true;
+    r50_tr_buf.clear();
+    r50_tr_buf_n = 0;
+    r50_tr_save_ns += uint64_t(now_ns() - t0);
   }
   void r50_tr_append(uint64_t key, const TranslatedShader& sh) {
     const char* path = r50_tr_path();
@@ -2402,26 +2536,9 @@ struct DrawBackend::Impl {
     std::memcpy(r50_tr_buf.data() + at + 16, payload.data(),
                 payload.size());
     ++r50_tr_appended;
-    if (++r50_tr_buf_n >= 32 || r50_tr_buf.size() >= (256u << 10)) {
-      bool ok = false;
-      if (FILE* f = std::fopen(path, "ab")) {
-        std::fseek(f, 0, SEEK_END);
-        if (std::ftell(f) == 0) {
-          const uint64_t magic = 0x30355254543146ull;
-          const uint32_t ver = 1, res = 0;
-          ok = std::fwrite(&magic, 8, 1, f) == 1 &&
-               std::fwrite(&ver, 4, 1, f) == 1 &&
-               std::fwrite(&res, 4, 1, f) == 1;
-        } else ok = true;
-        ok = ok && std::fwrite(r50_tr_buf.data(), 1, r50_tr_buf.size(),
-                               f) == r50_tr_buf.size();
-        ok = (std::fclose(f) == 0) && ok;
-      }
-      if (!ok) r50_tr_broken = true;
-      r50_tr_buf.clear();
-      r50_tr_buf_n = 0;
-    }
     r50_tr_save_ns += uint64_t(now_ns() - t0);
+    if (++r50_tr_buf_n >= 32 || r50_tr_buf.size() >= (256u << 10))
+      r50_tr_flush();
   }
   bool translate_cached(ShaderStage stage,
                         const std::vector<uint32_t>& ucode,
@@ -2616,6 +2733,19 @@ struct DrawBackend::Impl {
     // Rodada45: buffers do pool (capacidade do draw anterior;
     // conteudo limpo aqui, preenchido abaixo ou fica vazio em
     // stub/resolve/auto-index como no legado).
+    if (r56a_pool()) {
+      auto take = [this](auto& pool, auto& v) {
+        if (!pool.empty() || pool.capacity() > 0) ++r56a_pool_reuse;
+        v = std::move(pool);
+        v.clear();
+      };
+      take(pool_vertex_keys, out.vertex_keys);
+      take(pool_vertex_shared, out.vertex_shared);
+      take(pool_ssbo_data, out.ssbo_data);
+      take(pool_ssbo_sources, out.ssbo_sources);
+      take(pool_ssbo_keys, out.ssbo_keys);
+      take(pool_textures, out.textures);
+    }
     if (r45_buf_pool()) {
       out.indices = std::move(pool_indices);
       out.indices.clear();
@@ -2978,8 +3108,25 @@ struct DrawBackend::Impl {
     }
     out.vertex_keys.assign(out.vertex_data.size(), 0);  // r51b
     out.vertex_shared.assign(out.vertex_data.size(), nullptr);  // r53b
+    // r56a: dedup da fetch constant por draw (attr+ssbo repetem o
+    // mesmo vf_index; registrador nao muda durante o prepare, sem
+    // PM4 intercalado). Rollback F1_R56A_VF_DEDUP=0 = releitura.
+    struct VfSeen { uint32_t vf; VertexFetchConstant c; };
+    VfSeen vf_seen[24];
+    size_t vf_seen_n = 0;
+    auto vf_constant = [&](uint32_t vf) {
+      ++r56a_vf_n;
+      if (r56a_vf_dedup()) {
+        for (size_t i = 0; i < vf_seen_n; ++i)
+          if (vf_seen[i].vf == vf) { ++r56a_vf_dup; return vf_seen[i].c; }
+      }
+      VertexFetchConstant c = vertex_fetch_bulk(vf);
+      if (r56a_vf_dedup() && vf_seen_n < 24)
+        vf_seen[vf_seen_n++] = {vf, c};
+      return c;
+    };
     for (const auto& use : out.vertex_shader.vertex_fetches) {
-      const auto constant = vertex_fetch_bulk(use.fetch.vf_index);
+      const auto constant = vf_constant(use.fetch.vf_index);
       uint64_t r51_key = 0;
       if (!decode_attr_maybe_cached(
               constant, use.fetch, out.vertex_count,
@@ -3042,7 +3189,7 @@ struct DrawBackend::Impl {
     };
     for (size_t i = 0; i < out.vertex_shader.ssbo_fetches.size(); ++i) {
       const auto& use = out.vertex_shader.ssbo_fetches[i];
-      const auto constant = vertex_fetch_bulk(use.fetch.vf_index);
+      const auto constant = vf_constant(use.fetch.vf_index);
       const uint64_t ssbo_key =
           (uint64_t(constant.address_bytes) << 32) |
           (uint64_t(constant.size_words) << 2) |
@@ -3489,6 +3636,7 @@ struct DrawBackend::Impl {
       const uint32_t tf = tf_indices_buf[tf_i];
       uint32_t r52_narrow[8] = {};
       bool r52_narrow_done = false, r52_nonvolatile = false;
+      uint32_t r56a_slot = 0;  // r56a: slot tf 1x (era 3-5x/tex)
       // r54d: ancora da janela do populate (memo-hit herda a do memo).
       uint64_t r54_anchor_draw = draws_prepared;
       uint32_t r54_anchor_hits = 0;
@@ -3611,19 +3759,24 @@ struct DrawBackend::Impl {
         else if (r52_tex_fast() && tex_cache_on() && r34b_hash_memo() &&
                  !r34b_verify() && tf < 32 &&
                  (r52_narrow_dw(tex.constant, r52_narrow),
-                  r52_narrow_done = true, true) &&
-                 r52_tf_tex[tf][r52_tf_slot(r52_narrow)].valid &&
+                  r52_narrow_done = true,
+                  r56a_slot = r52_tf_slot(r52_narrow), true) &&
+                 r52_tf_tex[tf][r56a_slot].valid &&
                  std::memcmp(
                      r52_narrow,
-                     r52_tf_tex[tf][r52_tf_slot(r52_narrow)].narrow_dw,
+                     r52_tf_tex[tf][r56a_tf_slot() ? r56a_slot
+                                                   : r52_tf_slot(r52_narrow)]
+                         .narrow_dw,
                      sizeof(r52_narrow)) == 0 &&
                  r54_tf_window_ok(
-                     r52_tf_tex[tf][r52_tf_slot(r52_narrow)],
+                     r52_tf_tex[tf][r56a_tf_slot() ? r56a_slot
+                                                   : r52_tf_slot(r52_narrow)],
                      draws_prepared)) {
           // r52a: hit por tf na janela do memo. Sync overlap com as
           // regions guardadas (mesmas do footprint deterministico);
           // footprint/memo/fingerprint/tex_cache find pulados.
-          auto& e = r52_tf_tex[tf][r52_tf_slot(r52_narrow)];
+          auto& e = r52_tf_tex[tf][r56a_tf_slot() ? r56a_slot
+                                                  : r52_tf_slot(r52_narrow)];
           // r54a: lookup ja hookou [base, base+w*h*4+64K)
           const uint64_t hook_end =
               uint64_t(tex.constant.base_address) +
@@ -3655,7 +3808,9 @@ struct DrawBackend::Impl {
         else {
           if (r52_tex_fast() && tf < 32 && r52_narrow_done) {
             // r54d censo: motivo do tf miss neste draw.
-            const auto& te = r52_tf_tex[tf][r52_tf_slot(r52_narrow)];
+            const auto& te =
+                r52_tf_tex[tf][r56a_tf_slot() ? r56a_slot
+                                              : r52_tf_slot(r52_narrow)];
             if (!te.valid) {
               ++r54_tf_no_entry;
             } else if (std::memcmp(r52_narrow, te.narrow_dw,
@@ -4053,6 +4208,29 @@ DrawBackend::DrawBackend(ReadRegister read_reg, ReadGuestBytes read_guest,
   impl_->read_reg = std::move(read_reg);
   impl_->read_guest = std::move(read_guest);
   impl_->sink = std::move(sink);
+  // Rodada56 warmup: load eager do cache persistente de traducao na
+  // construcao (DrawIntegration::attach, antes do guest) em vez de no
+  // 1o draw do loading. Publica snapshot p/ o renderer.
+  if (shader_warmup_enabled()) warmup_translate_cache();
+}
+uint64_t DrawBackend::warmup_translate_cache() {
+  auto& im = *impl_;
+  if (!im.r50_tr_loaded) im.r50_tr_load();
+  if (!Impl::r50_tr_path()) r56_publish_snapshot({});
+  std::fprintf(stderr,
+      "R56_WARMUP phase=translate entries=%llu load_ms=%llu "
+      "path_set=%d broken=%d\n",
+      (unsigned long long)im.r50_tr_loaded_n,
+      (unsigned long long)(im.r50_tr_load_ns / 1000000),
+      Impl::r50_tr_path() ? 1 : 0, im.r50_tr_broken ? 1 : 0);
+  std::fflush(stderr);
+  return im.r50_tr_loaded_n;
+}
+std::vector<TranslatedShader> DrawBackend::cached_shaders() const {
+  std::vector<TranslatedShader> out;
+  out.reserve(impl_->shader_cache.size());
+  for (const auto& [k, v] : impl_->shader_cache) out.push_back(*v);
+  return out;
 }
 DrawBackend::~DrawBackend() = default;
 void DrawBackend::set_sink(DrawSink sink) { impl_->sink = std::move(sink); }
@@ -4410,6 +4588,12 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
             im.attr_small_cache.size(),
             (unsigned long long)im.r54_fp_reads,
             (unsigned long long)im.r54_hook_skip);
+      if (Impl::diag_timing() && im.draws_prepared % 6000 == 0)
+        std::fprintf(stderr,
+            "R56A_PREP pool_reuse=%llu vf_n=%llu vf_dup=%llu\n",
+            (unsigned long long)im.r56a_pool_reuse,
+            (unsigned long long)im.r56a_vf_n,
+            (unsigned long long)im.r56a_vf_dup);
       const bool sink_ok = im.sink ? im.sink(prepared, error) : true;
       im.reclaim_pool(prepared);
       return sink_ok;

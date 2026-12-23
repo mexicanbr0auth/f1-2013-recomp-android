@@ -113,6 +113,25 @@ uint16_t gpu_swap16(uint16_t value, Endian endian) noexcept;
 // (addr & 0x1FFFFFFF) onde o hardware faz isso; o callback é a última linha.
 using ReadGuestBytes =
     std::function<bool(uint32_t guest_address, std::span<std::byte> output)>;
+
+// Rodada56 frente B (record ssbo lazy): borrow opcional da memoria
+// guest fisica p/ copia endian em 1 passada (guest -> mapped direto,
+// sem staging intermediario). Contrato: borrow valida o range
+// INTEIRO (alocacao fisica rastreada + PROT_READ, mesma validacao do
+// ReadGuestBytes) e devolve ponteiro + generation da alocacao; o
+// chamador copia imediatamente na mesma thread e revalida com
+// still_valid(generation) -- mudou (free/realloc concorrente, corrida
+// que o snapshot legado tambem tem entre resolve e memcpy) =>
+// descarta o resultado e refaz pelo ReadGuestBytes. nullptr =
+// fallback legado (fora de range/sem borrow). fn-ptr+ctx sem
+// type-erasure, padrao RegisterBulkReader r53.
+struct GuestBorrowReader {
+  void* ctx = nullptr;
+  const uint8_t* (*borrow)(void* ctx, uint32_t guest_address,
+                           uint64_t bytes,
+                           uint64_t* generation_out) = nullptr;
+  bool (*still_valid)(void* ctx, uint64_t generation) = nullptr;
+};
 using ReadRegister = std::function<uint32_t(uint32_t index)>;
 
 // Rodada53 frente B (state bulk reader ABI): leitura em lote de
@@ -1290,6 +1309,25 @@ bool translate_shader(ShaderStage stage, std::span<const uint32_t> ucode_dwords,
                       TranslatedShader& out, std::string& error,
                       const ShaderTranslateOptions& options = {});
 
+// Rodada56: versao do tradutor Xenos->SPIR-V (shader.cpp). O cache
+// persistente de traducao (r50) grava esta versao no header do arquivo
+// (formato v2); load com versao diferente INVALIDA o arquivo inteiro
+// (trunca e recomeca) em vez de servir SPIR-V de tradutor velho.
+// REGRA: bump manual (+1) em qualquer mudanca de shader.cpp que altere
+// o SPIR-V emitido ou os metadados de TranslatedShader p/ o mesmo ucode.
+inline constexpr uint32_t kShaderTranslatorVersion = 1;
+
+// Rodada56 warmup (pre-tradutor): F1_R56_SHADER_WARMUP=1 liga (host le
+// hub.cfg shader_warmup e seta a env antes do runner). Com warmup ON o
+// DrawBackend carrega o cache persistente de traducao JA no construtor
+// (antes do guest, nao no 1o draw) e publica o snapshot abaixo; o
+// VulkanDrawRenderer::attach cria os VkShaderModule de todos os
+// shaders conhecidos e pre-compila os pipelines gravados em sessoes
+// anteriores (F1_R56_PIPE_SPEC_PATH). OFF (default sem env) = legado
+// exato: load lazy no 1o lookup, pipeline so no 1o draw que usa.
+bool shader_warmup_enabled();
+std::vector<TranslatedShader> warmup_shader_snapshot();
+
 // ---------------------------------------------------------------- draw preparado
 struct PreparedTexture {
   TextureFetchConstant constant;
@@ -1446,6 +1484,11 @@ class DrawBackend {
   // Limpa overlay de SET_CONSTANT* (chamar em INVALIDATE_STATE; o CP trata
   // 0x3B internamente e não chama o handler).
   void invalidate_overlay();
+  // Rodada56: carrega o cache persistente de traducao agora (idempotente)
+  // e publica o snapshot p/ o warmup do renderer. Retorna entradas
+  // carregadas do disco. Chamado no construtor com warmup ON.
+  uint64_t warmup_translate_cache();
+  std::vector<TranslatedShader> cached_shaders() const;
   uint64_t draws_prepared() const noexcept;
   uint64_t draws_rejected() const noexcept;
   bool has_vertex_shader() const noexcept;

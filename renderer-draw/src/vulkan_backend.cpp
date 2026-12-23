@@ -433,12 +433,27 @@ struct VulkanDrawRenderer::Impl {
   // Consulta format properties 1x; sem suporte, imagem RGBA8 com os
   // mesmos bytes + view swizzle R<->B compensa (zero copia CPU).
   // F1_R48_BGRA_UNSUPPORTED=1 forca o fallback p/ teste VM.
+  // r58 cores (device v237: swapchain/RT format=37 RGBA8_UNORM,
+  // R48_BGRA sampled_transfer_dst=1, resolve dest_format=6, present
+  // shader passthrough com alpha forcado — cores erradas so no
+  // device; frame VM lavapipe correto): a imagem BGRA do stash era
+  // o unico formato divergente do caminho device (RT, latch,
+  // swapchain e present sao todos RGBA8). Default agora e o
+  // fallback RGBA8+view-swizzle-RB, byte-equivalente e sem custo
+  // por pixel, eliminando a dependencia do sampled BGRA do driver.
+  // Rollback: F1_R58_BGRA_IMAGE=1 volta a imagem BGRA (se o driver
+  // reportar suporte); F1_R48_BGRA_UNSUPPORTED=1 segue forcando o
+  // fallback mesmo com o rollback ligado.
   int bgra_ok_cache = -1;
   bool bgra_sampled_ok() {
     if (bgra_ok_cache >= 0) return bgra_ok_cache != 0;
     bool ok = false;
     const char* force = std::getenv("F1_R48_BGRA_UNSUPPORTED");
-    if (physical && !(force && std::strcmp(force, "0") != 0)) {
+    const char* want_bgra = std::getenv("F1_R58_BGRA_IMAGE");
+    const bool bgra_image_on =
+        want_bgra && std::strcmp(want_bgra, "0") != 0;
+    if (physical && bgra_image_on &&
+        !(force && std::strcmp(force, "0") != 0)) {
       VkFormatProperties fp{};
       vkGetPhysicalDeviceFormatProperties(
           physical, VK_FORMAT_B8G8R8A8_UNORM, &fp);
@@ -473,6 +488,7 @@ struct VulkanDrawRenderer::Impl {
   // não submetido de chamador genérico. F1_TEX_CACHE=0 desliga junto
   // com o cache decodificado do backend (A/B).
   struct CachedTex {
+    bool sampler_cached = false;  // r56b: sampler do cache r56
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
@@ -1392,7 +1408,8 @@ struct VulkanDrawRenderer::Impl {
   void destroy_tex_cache() {
     if (!device) return;
     for (auto& [k, v] : tex_cache) {
-      if (v.sampler) vkDestroySampler(device, v.sampler, nullptr);
+      if (v.sampler && !v.sampler_cached)
+        vkDestroySampler(device, v.sampler, nullptr);
       if (v.view) vkDestroyImageView(device, v.view, nullptr);
       if (v.image) vkDestroyImage(device, v.image, nullptr);
       if (v.memory) vkFreeMemory(device, v.memory, nullptr);
@@ -1549,10 +1566,17 @@ struct VulkanDrawRenderer::Impl {
         waited = true;
         ++r45_room_waits;
       }
-      desc_cache_invalidate_handles(
-          {uint64_t(lru->second.view), uint64_t(lru->second.sampler)},
-          true);  // r55 (era clear total r41)
-      if (lru->second.sampler)
+      // r56b: sampler cacheado e compartilhado e sobrevive ao
+      // evict; invalidar por ele apagaria sets de outras texturas
+      // (seguro, mas inutil) -- invalida so pela view.
+      if (lru->second.sampler_cached)
+        desc_cache_invalidate_handles({uint64_t(lru->second.view)},
+                                      true);
+      else
+        desc_cache_invalidate_handles(
+            {uint64_t(lru->second.view), uint64_t(lru->second.sampler)},
+            true);  // r55 (era clear total r41)
+      if (lru->second.sampler && !lru->second.sampler_cached)
         vkDestroySampler(device, lru->second.sampler, nullptr);
       if (lru->second.view) vkDestroyImageView(device, lru->second.view, nullptr);
       if (lru->second.image) vkDestroyImage(device, lru->second.image, nullptr);
@@ -1597,12 +1621,20 @@ struct VulkanDrawRenderer::Impl {
   // Retorna buffer persistente ou VK_NULL_HANDLE (fallback scratch).
   VkBuffer ssbo_cache_get(uint64_t key, const void* data,
                           VkDeviceSize size, std::string& error) {
+    const int64_t r56_t0 = diag_timing() ? now_ns() : 0;
     auto it = ssbo_cache.find(key);
     if (it != ssbo_cache.end()) {
       it->second.last_used_draw = draw_counter;
       ++vk_ssbo_hit;
+      if (r56_t0) r56_ssbo_hit_ns += uint64_t(now_ns() - r56_t0);
       return it->second.buffer;
     }
+    struct R56AdmitGuard {
+      Impl& im; int64_t t0;
+      ~R56AdmitGuard() {
+        if (t0) im.r56_ssbo_admit_ns += uint64_t(now_ns() - t0);
+      }
+    } r56_admit_guard{*this, r56_t0};
     if (size > (64ull << 20)) return VK_NULL_HANDLE;
     // r49b: cap de entradas 32 estrangulava o cache (working set
     // ~104 content_keys, 2MB usados de 64MB; copy_repeat 12k/6k draws,
@@ -1773,6 +1805,46 @@ struct VulkanDrawRenderer::Impl {
   uint64_t r54_fused_n = 0, r54_fused_B = 0, r54_none_direct_n = 0,
            r54_desc_memo_hit = 0, r54_desc_memo_miss = 0,
            r54_ssbo_dedup_hit = 0;
+  // Rodada56 frente B (record ssbo/tex upload restante). Censo
+  // r55int steady/6k draws: lazy 18ms/144 usos/49MB (2 passadas:
+  // reader guest->staging + swap-copy staging->mapped), tex_upload
+  // 516ms one-off flat pos-18k (221 uploads admit+byp_first),
+  // ssbo_cache flat pos-burst de evict. Borrow: swap-copy direto
+  // guest->mapped (1 passada, write-only no mapped WC do Mali,
+  // leitura guest 1x). Rollback F1_R56_LAZY_BORROW=0 = staging
+  // legado exato. Tex fast: sampler cacheado por parametros (handle
+  // estavel ajuda desc hit; evict nao destroi sampler cacheado) +
+  // view unica com swizzle no make_image (sem create/destroy de
+  // view identidade). Rollback F1_R56_TEX_FAST=0 = legado.
+  static bool r56_lazy_borrow() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R56_LAZY_BORROW");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r56_tex_fast() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R56_TEX_FAST");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  GuestBorrowReader ssbo_borrow;
+  uint64_t r56_borrow_n = 0, r56_borrow_B = 0, r56_borrow_fb = 0,
+           r56_borrow_gen_stale = 0, r56_lazy_reader_ns = 0,
+           r56_lazy_swap_ns = 0, r56_tex_make_ns = 0,
+           r56_tex_stage_ns = 0, r56_tex_record_ns = 0,
+           r56_tex_sampler_ns = 0, r56_sampler_hit = 0,
+           r56_sampler_miss = 0, r56_ssbo_hit_ns = 0,
+           r56_ssbo_admit_ns = 0;
+  std::unordered_map<uint64_t, VkSampler> r56_sampler_cache;
+  void destroy_r56_samplers() {
+    if (!device) return;
+    for (auto& [k, v] : r56_sampler_cache)
+      if (v) vkDestroySampler(device, v, nullptr);
+    r56_sampler_cache.clear();
+  }
   // Swap-copy fundido staging->dst, 4x uint64 por iteracao (ILP;
   // semantica identica a r50_swap_dwords + memcpy). dst e
   // write-only sequencial: seguro em mapped WC/uncached.
@@ -2906,6 +2978,7 @@ struct VulkanDrawRenderer::Impl {
     destroy_tex_cache();
     destroy_ssbo_cache();
     destroy_lazy_ssbo();  // r50a
+    destroy_r56_samplers();  // r56b
     destroy_r51_buf_cache();  // r51b
     destroy_stash_images();
     r50_pipe_cache_destroy();
@@ -3232,7 +3305,8 @@ struct VulkanDrawRenderer::Impl {
                   VkImageUsageFlags usage, VkMemoryPropertyFlags mem_want,
                   VkImage& image, VkDeviceMemory& mem, VkImageView& view,
                   VkImageAspectFlags aspect, std::string& error,
-                  uint32_t mip_levels = 1) {
+                  uint32_t mip_levels = 1,
+                  VkComponentMapping components = {}) {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
@@ -3266,8 +3340,9 @@ struct VulkanDrawRenderer::Impl {
     vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vinfo.format = format;
     vinfo.subresourceRange = {aspect, 0, mip_levels, 0, 1};
+    vinfo.components = components;  // r56b: {} = identidade
     // Swizzle da textura é aplicado via view quando necessário (record_draw
-    // recria view com swizzle; aqui identidade).
+    // recria view com swizzle no legado; r56 passa components aqui).
     return vk_ok(vkCreateImageView(device, &vinfo, nullptr, &view),
                  "vkCreateImageView", error);
   }
@@ -3743,6 +3818,11 @@ void VulkanDrawRenderer::reset_scratch_slot(uint32_t slot) {
 void VulkanDrawRenderer::set_ssbo_reader(ReadGuestBytes reader) {
   impl_->pipe_drain();
   impl_->ssbo_reader = std::move(reader);
+}
+
+void VulkanDrawRenderer::set_ssbo_borrow(GuestBorrowReader borrow) {
+  impl_->pipe_drain();
+  impl_->ssbo_borrow = borrow;
 }
 
 void VulkanDrawRenderer::flush_scratch() {
@@ -4676,7 +4756,54 @@ bool VulkanDrawRenderer::record_draw_impl(
           uint8_t* dst = r50_lazy
               ? static_cast<uint8_t*>(r50_lazy->mapped)
               : static_cast<uint8_t*>(buf.mapped);
-          if (src.endian == Endian::kNone &&
+          // r56b: borrow direto guest->mapped (1 passada). So
+          // endian != kNone (kNone ja le direto no dst = 1 copia) e
+          // tamanho >= 64KB (resolve_interval nao paga em slot
+          // pequeno). Generation mudou durante a copia => descarta
+          // e refaz pelo staging legado abaixo.
+          bool r56_borrow_done = false;
+          if (Impl::r56_lazy_borrow() && im.ssbo_borrow.borrow &&
+              src.endian != Endian::kNone && size_dw >= 16384) {
+            uint64_t r56_gen = 0;
+            const int64_t r56_bt0 = rt0 ? Impl::now_ns() : 0;
+            const uint8_t* r56_src = im.ssbo_borrow.borrow(
+                im.ssbo_borrow.ctx,
+                src.guest_address & 0x1FFFFFFFu, size_dw * 4ull,
+                &r56_gen);
+            if (rt0)
+              im.r56_lazy_reader_ns +=
+                  uint64_t(Impl::now_ns() - r56_bt0);
+            if (!r56_src) {
+              if (rt0) ++im.r56_borrow_fb;
+            } else {
+              const int64_t r56_st0 = rt0 ? Impl::now_ns() : 0;
+              Impl::r54_swap_copy(
+                  reinterpret_cast<uint32_t*>(dst),
+                  reinterpret_cast<const uint32_t*>(r56_src), size_dw,
+                  src.endian);
+              if (rt0)
+                im.r56_lazy_swap_ns +=
+                    uint64_t(Impl::now_ns() - r56_st0);
+              if (!im.ssbo_borrow.still_valid ||
+                  im.ssbo_borrow.still_valid(im.ssbo_borrow.ctx,
+                                             r56_gen)) {
+                r56_borrow_done = true;
+                if (rt0) {
+                  ++im.r56_borrow_n;
+                  im.r56_borrow_B += size_dw * 4ull;
+                  ++im.r54_fused_n;
+                  im.r54_fused_B += size_dw * 4ull;
+                  ++im.r50_swap_fast_n;
+                  im.r50_swap_fast_B += size_dw * 4ull;
+                }
+              } else if (rt0) {
+                ++im.r56_borrow_gen_stale;
+              }
+            }
+          }
+          if (r56_borrow_done) {
+            // snapshot completo no dst (borrow)
+          } else if (src.endian == Endian::kNone &&
               (r50_lazy || Impl::r54_lazy_fused())) {
             if (rt0 && !r50_lazy) ++im.r54_none_direct_n;
             // Sem endian: leitura direta no mapped (1 copia).
@@ -4692,15 +4819,21 @@ bool VulkanDrawRenderer::record_draw_impl(
           } else {
             for (uint32_t done = 0; done < size_dw;) {
               const uint32_t n = std::min(kChunkDw, size_dw - done);
-              if (!im.ssbo_reader(
+              const int64_t r56_rt0 = rt0 ? Impl::now_ns() : 0;
+              const bool r56_read_ok = im.ssbo_reader(
                       (src.guest_address + done * 4u) & 0x1FFFFFFFu,
                       std::span<std::byte>(
                           reinterpret_cast<std::byte*>(staging.data()),
-                          n * 4ull))) {
+                          n * 4ull));
+              if (rt0)
+                im.r56_lazy_reader_ns +=
+                    uint64_t(Impl::now_ns() - r56_rt0);
+              if (!r56_read_ok) {
                 error = "vfetch SSBO: leitura guest fora de range (addr=0x" +
                         std::to_string(src.guest_address) + ")";
                 return false;
               }
+              const int64_t r56_st0 = rt0 ? Impl::now_ns() : 0;
               if (Impl::r54_lazy_fused() &&
                   src.endian != Endian::kNone) {
                 // r54b: swap-copy fundido staging->dst (sem RMW
@@ -4725,6 +4858,9 @@ bool VulkanDrawRenderer::record_draw_impl(
                 }
                 std::memcpy(dst + done * 4ull, staging.data(), n * 4ull);
               }
+              if (rt0)
+                im.r56_lazy_swap_ns +=
+                    uint64_t(Impl::now_ns() - r56_st0);
               done += n;
             }
           }
@@ -5395,18 +5531,8 @@ bool VulkanDrawRenderer::record_draw_impl(
     const VkFormat upload_format =
         (tex.stash_key && tex.stash_rb_swapped && !rb_fallback)
             ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
-    if (!im.make_image(tex.constant.width, tex.constant.height,
-                       upload_format,
-                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, image, mem, view,
-                       VK_IMAGE_ASPECT_COLOR_BIT, error, level_count))
-      return false;
-    if (!admit_to_cache) {
-      res.images.push_back(image);
-      res.memories.push_back(mem);
-    }
-    // view com swizzle do fetch constant, cobrindo todos os níveis
-    vkDestroyImageView(im.device, view, nullptr);
+    // r56b: swizzle calculado antes; tex_fast cria a view certa no
+    // make_image (sem destroy+recreate da view identidade).
     auto swz = [&](uint32_t comp) {
       switch ((tex.constant.swizzle >> (3 * comp)) & 7) {
         case 0: return rb_fallback ? VK_COMPONENT_SWIZZLE_B
@@ -5419,21 +5545,43 @@ bool VulkanDrawRenderer::record_draw_impl(
         default: return VK_COMPONENT_SWIZZLE_ONE;
       }
     };
-    VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vinfo.image = image;
-    vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vinfo.format = upload_format;  // r48
-    vinfo.components = {swz(0), swz(1), swz(2), swz(3)};
-    vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, 1};
-    if (!vk_ok(vkCreateImageView(im.device, &vinfo, nullptr, &view),
-               "vkCreateImageView(tex)", error)) {
-      if (admit_to_cache) {
-        res.images.push_back(image);
-        res.memories.push_back(mem);
-      }
+    const VkComponentMapping r56_components{swz(0), swz(1), swz(2),
+                                            swz(3)};
+    const bool r56_tex_fast = Impl::r56_tex_fast();
+    const int64_t r56_mt0 = rt0 ? Impl::now_ns() : 0;
+    if (!im.make_image(tex.constant.width, tex.constant.height,
+                       upload_format,
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, image, mem, view,
+                       VK_IMAGE_ASPECT_COLOR_BIT, error, level_count,
+                       r56_tex_fast ? r56_components
+                                    : VkComponentMapping{}))
       return false;
+    if (!admit_to_cache) {
+      res.images.push_back(image);
+      res.memories.push_back(mem);
+    }
+    if (!r56_tex_fast) {
+      // legado: view identidade destruida + view com swizzle
+      vkDestroyImageView(im.device, view, nullptr);
+      VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      vinfo.image = image;
+      vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      vinfo.format = upload_format;  // r48
+      vinfo.components = r56_components;
+      vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, 1};
+      if (!vk_ok(vkCreateImageView(im.device, &vinfo, nullptr, &view),
+                 "vkCreateImageView(tex)", error)) {
+        if (admit_to_cache) {
+          res.images.push_back(image);
+          res.memories.push_back(mem);
+        }
+        return false;
+      }
     }
     if (!admit_to_cache) res.image_views.push_back(view);
+    if (rt0)
+      im.r56_tex_make_ns += uint64_t(Impl::now_ns() - r56_mt0);
 
     // Staging único com todos os níveis concatenados + 1 copy por nível.
     size_t staging_size = 0;
@@ -5448,6 +5596,7 @@ bool VulkanDrawRenderer::record_draw_impl(
       copies.push_back(copy);
       staging_offset += up.size;
     }
+    const int64_t r56_stg0 = rt0 ? Impl::now_ns() : 0;
     Impl::SubAlloc staging;
     // r53a: upload legado de 1 nivel adotado copia direto do buffer
     // (mesmo retire por DrawResources::keep_alive do caminho stash).
@@ -5486,6 +5635,9 @@ bool VulkanDrawRenderer::record_draw_impl(
         return false;
     }
     for (auto& copy : copies) copy.bufferOffset += staging.off;
+    if (rt0)
+      im.r56_tex_stage_ns += uint64_t(Impl::now_ns() - r56_stg0);
+    const int64_t r56_rec0 = rt0 ? Impl::now_ns() : 0;
     im.end_open_rp(cmd);  // transfer fora de render pass
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -5517,7 +5669,10 @@ bool VulkanDrawRenderer::record_draw_impl(
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
+    if (rt0)
+      im.r56_tex_record_ns += uint64_t(Impl::now_ns() - r56_rec0);
 
+    const int64_t r56_smp0 = rt0 ? Impl::now_ns() : 0;
     VkSamplerCreateInfo sinfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sinfo.magFilter = tex.constant.mag_filter == 1 ? VK_FILTER_LINEAR
                                                    : VK_FILTER_NEAREST;
@@ -5538,18 +5693,50 @@ bool VulkanDrawRenderer::record_draw_impl(
     sinfo.maxLod = std::clamp(float(tex.constant.mip_max), sinfo.minLod,
                               last_level);
     sinfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    VkSampler sampler;
-    if (!vk_ok(vkCreateSampler(im.device, &sinfo, nullptr, &sampler),
-               "vkCreateSampler", error)) {
-      if (admit_to_cache) {
-        res.images.push_back(image);
-        res.memories.push_back(mem);
-        res.image_views.push_back(view);
+    VkSampler sampler = VK_NULL_HANDLE;
+    bool r56_sampler_cached = false;
+    // r56b: sampler cacheado por parametros (imutavel; LODs sao
+    // inteiros por construcao -- min/max clampados a niveis).
+    uint64_t r56_sampler_key = 0;
+    if (r56_tex_fast && sinfo.minLod == float(int(sinfo.minLod)) &&
+        sinfo.maxLod == float(int(sinfo.maxLod))) {
+      r56_sampler_key =
+          uint64_t(tex.constant.mag_filter & 1) |
+          (uint64_t(tex.constant.min_filter & 1) << 1) |
+          (uint64_t(tex.constant.mip_filter & 1) << 2) |
+          (uint64_t(tex.constant.clamp[0] & 7) << 3) |
+          (uint64_t(tex.constant.clamp[1] & 7) << 6) |
+          (uint64_t(tex.constant.clamp[2] & 7) << 9) |
+          (uint64_t(uint32_t(sinfo.minLod) & 0xFF) << 12) |
+          (uint64_t(uint32_t(sinfo.maxLod) & 0xFF) << 20);
+      auto sit = im.r56_sampler_cache.find(r56_sampler_key);
+      if (sit != im.r56_sampler_cache.end()) {
+        sampler = sit->second;
+        r56_sampler_cached = true;
+        if (rt0) ++im.r56_sampler_hit;
       }
-      return false;
     }
+    if (!sampler) {
+      if (!vk_ok(vkCreateSampler(im.device, &sinfo, nullptr, &sampler),
+                 "vkCreateSampler", error)) {
+        if (admit_to_cache) {
+          res.images.push_back(image);
+          res.memories.push_back(mem);
+          res.image_views.push_back(view);
+        }
+        return false;
+      }
+      if (r56_sampler_key) {
+        im.r56_sampler_cache.emplace(r56_sampler_key, sampler);
+        r56_sampler_cached = true;
+        if (rt0) ++im.r56_sampler_miss;
+      }
+    }
+    if (rt0)
+      im.r56_tex_sampler_ns += uint64_t(Impl::now_ns() - r56_smp0);
     if (admit_to_cache) {
       Impl::CachedTex entry;
+      entry.sampler_cached = r56_sampler_cached;
       entry.image = image;
       entry.memory = mem;
       entry.view = view;
@@ -5559,7 +5746,7 @@ bool VulkanDrawRenderer::record_draw_impl(
       entry.last_used_draw = im.draw_counter;
       im.tex_cache_bytes += entry.bytes;
       im.tex_cache.emplace(cache_key, entry);
-    } else {
+    } else if (!r56_sampler_cached) {
       res.samplers.push_back(sampler);
     }
     tex_res.push_back({view, sampler, tex.binding, admit_to_cache});
@@ -5990,7 +6177,8 @@ bool VulkanDrawRenderer::record_draw_impl(
         "tex_n=%llu tex_stash_ms=%llu/%llu tex_cache_ms=%llu/%llu tex_upload_ms=%llu/%llu/%lluMB "
         "ssbo_cache_ms=%llu/%llu ssbo_lazy_ms=%llu/%llu/%lluMB ssbo_copy_ms=%llu/%llu/%lluMB slots=%llu desc_key_ms=%llu desc_write_ms=%llu vkssbo[hit=%llu admit=%llu evict=%llu entries=%zu MB=%llu] distinct_key=%zu copy_repeat=%llu distinct_lazy=%zu lazy_repeat=%llu "
           "r53[gpu_copy=%llu/%lluMB staging_ext=%llu/%lluMB] "
-          "r50_lazy[persist=%llu/%lluMB epoch_repeat=%llu first_skip=%llu fallback=%llu admit=%llu evict=%llu entries=%zu MB=%llu swap_fast=%llu/%lluMB] r54[fused=%llu/%lluMB none_direct=%llu memo_hit=%llu memo_miss=%llu dedup_hit=%llu] r50pipe[state=%d saves=%llu save_ms=%llu loaded_KB=%llu saved_KB=%llu]\n",
+          "r50_lazy[persist=%llu/%lluMB epoch_repeat=%llu first_skip=%llu fallback=%llu admit=%llu evict=%llu entries=%zu MB=%llu swap_fast=%llu/%lluMB] r54[fused=%llu/%lluMB none_direct=%llu memo_hit=%llu memo_miss=%llu dedup_hit=%llu] r50pipe[state=%d saves=%llu save_ms=%llu loaded_KB=%llu saved_KB=%llu] "
+          "r56[borrow=%llu/%lluMB fb=%llu gen=%llu reader_ms=%llu swap_ms=%llu texmake_ms=%llu texstage_ms=%llu texrec_ms=%llu texsamp_ms=%llu samphit=%llu sampmiss=%llu ssbohit_ms=%llu ssboadmit_ms=%llu]\n",
         (unsigned long long)im.draw_counter,
         (unsigned long long)(im.r49_module_ns/1000000),(unsigned long long)im.r49_module_miss,
         (unsigned long long)(im.r49_layout_ns/1000000),(unsigned long long)im.r49_layout_miss,
@@ -6042,7 +6230,21 @@ bool VulkanDrawRenderer::record_draw_impl(
           im.r50_pipe_state, (unsigned long long)im.r50_pipe_saves,
           (unsigned long long)(im.r50_pipe_save_ns / 1000000),
           (unsigned long long)(im.r50_pipe_loaded_B / 1024),
-          (unsigned long long)(im.r50_pipe_saved_B / 1024));
+          (unsigned long long)(im.r50_pipe_saved_B / 1024),
+          (unsigned long long)im.r56_borrow_n,
+          (unsigned long long)(im.r56_borrow_B / 1048576),
+          (unsigned long long)im.r56_borrow_fb,
+          (unsigned long long)im.r56_borrow_gen_stale,
+          (unsigned long long)(im.r56_lazy_reader_ns / 1000000),
+          (unsigned long long)(im.r56_lazy_swap_ns / 1000000),
+          (unsigned long long)(im.r56_tex_make_ns / 1000000),
+          (unsigned long long)(im.r56_tex_stage_ns / 1000000),
+          (unsigned long long)(im.r56_tex_record_ns / 1000000),
+          (unsigned long long)(im.r56_tex_sampler_ns / 1000000),
+          (unsigned long long)im.r56_sampler_hit,
+          (unsigned long long)im.r56_sampler_miss,
+          (unsigned long long)(im.r56_ssbo_hit_ns / 1000000),
+          (unsigned long long)(im.r56_ssbo_admit_ns / 1000000));
       // r51b census upload evitado + RSS caps (bytes residentes dos
       // caches/scratch do renderer; tetos: tex 192/128MB env,
       // stash 256/64MB env, vkssbo 256/64MB, lazy 512/64MB env,
