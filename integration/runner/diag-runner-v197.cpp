@@ -1274,12 +1274,21 @@ struct F1SegSnapSlot {
     int ib_incomplete = 0;
     uint32_t snap_fence_max = 0;
     uint64_t gen_seq = 0;  // r53c: seq do snapshot guardado (so diag)
+    int r54c_early = 0;  // r54c: origem (early snap NAO promovido; sempre 0)
 };
 static std::mutex f1_seg_snap_mutex;
 // r53c contadores (ring de geracoes NAO promovido: mecanismo
 // GEN_KEEP refutado em campo, keep=0; so vigilancia barata).
 static std::atomic<uint64_t> r53c_prepare_n{0}, r53c_keep_n{0},
     r53c_store_n{0}, r53c_partial_keep_n{0};
+// r54c: early snapshot NAO promovido (captura real ~33/90s mas o
+// evento-alvo seg grande ib88 seguiu vetado r54c_early=0 e custo no
+// caminho do produtor nao e zero). So contadores baratos de
+// vigilancia: retornos cedo do prepare + partial hdr=0. Sem scan,
+// sem gatilhos flush/vdswap/doorbell, sem env early-snap.
+static std::atomic<uint64_t> r54c_partial_hdr0_n{0},
+    r54c_ret_early_n{0}, r54c_ret_device_n{0}, r54c_ret_cap_n{0},
+    r54c_ret_noslot_n{0};
 static std::array<F1SegSnapSlot, 512> f1_seg_snap_slots{};
 extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                                            uint32_t cpu,
@@ -1290,11 +1299,16 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         return !e || std::strcmp(e, "0") != 0;
     }();
     if (!enabled || !base || !guest_arena || !physical_memory ||
-        cpu >= 6 || seg < 0x10000u)
+        cpu >= 6 || seg < 0x10000u) {
+        r54c_ret_early_n.fetch_add(1, std::memory_order_relaxed);
         return 0;
+    }
     const uint32_t device =
         graphics_user_data.load(std::memory_order_relaxed);
-    if (!device) return 0;
+    if (!device) {
+        r54c_ret_device_n.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
     {
         const uint64_t pn =
             r53c_prepare_n.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1308,6 +1322,20 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                 (unsigned long long)r53c_store_n.load(
                     std::memory_order_relaxed),
                 (unsigned long long)r53c_partial_keep_n.load(
+                    std::memory_order_relaxed));
+        if (pn % 200 == 0)
+            std::fprintf(stderr,
+                "R54C_STATS partial_hdr0=%llu ret_early=%llu "
+                "ret_device=%llu ret_cap=%llu ret_noslot=%llu\n",
+                (unsigned long long)r54c_partial_hdr0_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r54c_ret_early_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r54c_ret_device_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r54c_ret_cap_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r54c_ret_noslot_n.load(
                     std::memory_order_relaxed));
     }
     const uint32_t queue = device + 11576u + 108u * cpu;
@@ -1422,6 +1450,8 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                          hdr);
         break;
     }
+    if (!walk_complete && walk_fail_hdr == 0)
+        r54c_partial_hdr0_n.fetch_add(1, std::memory_order_relaxed);
     if (!walk_complete) {
         // Snapshot parcial ate o pkt da falha (inclusive): restore
         // dos pacotes anteriores ainda salva o drain; descartar tudo
@@ -1481,7 +1511,10 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     }();
     const uint32_t kSlotBytes = r50c_ib_on ? 256u * 1024u : 16u * 1024u;
     constexpr uint32_t kSlots = 512;
-    if (!total || total > kSlotBytes) return 0;
+    if (!total || total > kSlotBytes) {
+        r54c_ret_cap_n.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
     // r48c closure (default ON; F1_R48C_CLOSURE=0 rollback): snapshot
     // tambem das listas
     // referenciadas por 0x89 (w1/w2) e 0x8a (w2/w3), estrutura C90
@@ -1639,7 +1672,10 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                 slot = i;
             }
         }
-        if (slot == kSlots) return 0;
+        if (slot == kSlots) {
+            r54c_ret_noslot_n.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
         slots[slot] = F1SegSnapSlot{};
         slots[slot].seg = seg;
     }
@@ -1805,10 +1841,12 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                 cur_fence > slot.snap_fence_max + 512u) {
                 std::fprintf(stderr,
                     "R50C_STALE_VETO seg=0x%08x pkt=0x%08x snap_fence_max=%u "
-                    "cur_fence=%u ib_chunks=%u r53c_seq=%llu\n",
+                    "cur_fence=%u ib_chunks=%u r53c_seq=%llu "
+                    "r54c_early=%d\n",
                     seg, pkt, slot.snap_fence_max, cur_fence,
                     slot.ib_chunks,
-                    (unsigned long long)slot.gen_seq);
+                    (unsigned long long)slot.gen_seq,
+                    slot.r54c_early);
                 return fail("snapshot-stale-fence");
             }
         }
@@ -1949,12 +1987,13 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                          "SEG_RESTORE n=%llu seg=0x%08x pkt=0x%08x "
                          "off=%u bytes=%zu hdr=0x%08x restores=%u "
                          "ib_chunks=%u ib_bytes=%u ib_incomplete=%d "
-                         "r53c_seq=%llu\n",
+                         "r53c_seq=%llu r54c_early=%d\n",
                          static_cast<unsigned long long>(n), seg, pkt,
                          off, slot.bytes.size(), snap_hdr,
                          slot.restores, slot.ib_chunks, slot.ib_bytes,
                          slot.ib_incomplete,
-                         (unsigned long long)slot.gen_seq);
+                         (unsigned long long)slot.gen_seq,
+                         slot.r54c_early);
         return 1;
     }
     return fail("sem-slot");
