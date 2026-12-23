@@ -29,6 +29,46 @@ bool r25_on() {
     static const bool on = std::getenv("F1_R25") != nullptr;
     return on;
 }
+// Rodada43 frente A (draws auxiliares): censo por superficie/destino/
+// tamanho/shader (F1_R43_CENSUS=1, so diag) + corte de draw aux sem
+// escrita (F1_R43_SKIP_NOWRITE=0 desliga; default ON r43 (censo 58% aux nowrite, record -12% par dump)). Predicado conservador:
+// write_mask=0 em todos os targets exportados (+RT0), depth_write=0,
+// stencil_test=0, alpha_to_mask=0. Memexport nao chega aqui (translator
+// rejeita alloc export no prepare) e viz condicional (bit 0x100) idem;
+// viz query nao-condicional ja nao e implementado guest-visivel.
+// O chamador ainda exige aux inicializada e sem clear pendente: com
+// clear_next o record faria loadOp CLEAR (escrita real da superficie)
+// e virgem faria a transicao inicial que o resolve espera.
+bool r43_nowrite(const xenos_draw::PreparedDraw& draw) {
+    const auto& ds = draw.state.depth_stencil;
+    if (ds.depth_write || ds.stencil_test ||
+        draw.state.raster.alpha_to_mask)
+        return false;
+    const uint32_t export_mask = draw.pixel_shader.color_export_mask;
+    if (!draw.mrt_state_valid && export_mask > 1) return false;
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (i != 0 && !(export_mask & (1u << i))) continue;
+        const uint32_t mask = draw.mrt_state_valid
+                                  ? draw.blends[i].write_mask
+                                  : draw.state.blend.write_mask;
+        if (mask != 0) return false;
+    }
+    return true;
+}
+bool r43_census_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R43_CENSUS");
+        return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+bool r43_skip_nowrite_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R43_SKIP_NOWRITE");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
 
 // Rodada27 diag: fetch constant completa (composite canal/pitch/UV).
 std::string tex_desc(const xenos_draw::PreparedTexture& t) {
@@ -663,6 +703,114 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
         needs_transition = &it->second.needs_transition;
         clear_next = &it->second.clear_next;
         clear_depth_ptr = &it->second.clear_depth;
+    }
+    // Rodada43 frente A: censo (diag) + corte aux sem escrita (flag OFF).
+    {
+        const bool nowrite = r43_nowrite(draw);
+        if (r43_census_on()) {
+            static std::map<std::string, std::array<uint64_t, 2>> census;
+            static uint64_t census_n = 0;
+            char key[512];
+            const uint32_t idx = draw.packet.num_indices;
+            const uint32_t idx_bucket =
+                idx <= 64 ? idx : (32u - uint32_t(__builtin_clz(idx)));
+            std::snprintf(
+                key, sizeof(key),
+                "%s pitch=%u fmt=%u msaa=%u base=%u dt=%u prim=%u idx%s%u "
+                "vp=%dx%d sc=%ux%u mask=%u export=%u depth=%d/%d sten=%d "
+                "tex=%zu tex0=%s ps=%08llx vs=%08llx viz=%u nowrite=%d "
+                "clear_next=%d virgin=%d",
+                is_front ? "FRONT" : "aux", surf.pitch_pixels,
+                surf.color_format, surf.msaa_samples_log2,
+                surf.color_base_tiles, surf.depth_base_tiles,
+                draw.packet.prim_type, idx <= 64 ? "=" : "~2^", idx_bucket,
+                int(draw.state.viewport.width),
+                int(draw.state.viewport.height), draw.state.scissor.width,
+                draw.state.scissor.height, draw.state.blend.write_mask,
+                draw.pixel_shader.color_export_mask,
+                draw.state.depth_stencil.depth_test ? 1 : 0,
+                draw.state.depth_stencil.depth_write ? 1 : 0,
+                draw.state.depth_stencil.stencil_test ? 1 : 0,
+                draw.textures.size(),
+                draw.textures.empty()
+                    ? "-"
+                    : (std::to_string(draw.textures[0].constant.base_address) +
+                       "/f" + std::to_string(draw.textures[0].constant.format) +
+                       "/" + std::to_string(draw.textures[0].constant.width) +
+                       "x" + std::to_string(draw.textures[0].constant.height))
+                          .c_str(),
+                (unsigned long long)(draw.pixel_shader.ucode_hash & 0xffffffffu),
+                (unsigned long long)(draw.vertex_shader.ucode_hash & 0xffffffffu),
+                draw.packet.viz_query, nowrite ? 1 : 0,
+                *clear_next ? 1 : 0, *needs_transition ? 1 : 0);
+            auto& cell = census[key];
+            ++cell[0];
+            cell[1] += idx;
+            if (++census_n >= 6000) {
+                std::vector<std::pair<uint64_t, std::string>> rows;
+                for (const auto& [k, v] : census)
+                    rows.emplace_back(v[0], k + " n=" + std::to_string(v[0]) +
+                                                " idx_sum=" +
+                                                std::to_string(v[1]));
+                std::sort(rows.begin(), rows.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first > b.first;
+                          });
+                log_line("R43_CENSUS_WIN seq=" +
+                         std::to_string(shared.sequence) + " swap=" +
+                         std::to_string(shared.swap_count.load(
+                             std::memory_order_acquire)) +
+                         " rendered=" + std::to_string(draws_rendered_) +
+                         " kinds=" + std::to_string(census.size()));
+                for (size_t i = 0; i < rows.size() && i < 24; ++i)
+                    log_line("R43_CENSUS " + rows[i].second);
+                census.clear();
+                census_n = 0;
+            }
+        }
+        // Corte: aux sem escrita, ja inicializada, sem clear pendente.
+        // Preserva a maquina de estados que o record alimentaria:
+        // last_mrt/last_surf (fonte do resolve por pitch+base),
+        // last_band e a cadencia de draws_since_latch (fallback de
+        // latch). Nao consome clear (condicao exige clear_next=0),
+        // nao toca guest_rect/front_content (aux nao alimenta latch)
+        // e draws_rendered_ nao sobe (contador honesto; corte logado).
+        if (!is_front && nowrite && r43_skip_nowrite_on() &&
+            !*needs_transition && !*clear_next) {
+            static uint64_t cut_n = 0;
+            ++cut_n;
+            ++draws_since_latch_;
+            last_mrt_ = target;
+            last_mrt_needs_transition_ = *needs_transition;
+            const uint64_t pb = uint64_t(surf.pitch_pixels) |
+                                (uint64_t(surf.color_base_tiles) << 16);
+            last_surf_by_pitch_base_[pb] =
+                uint64_t(surf.pitch_pixels) |
+                (uint64_t(surf.color_format) << 16) |
+                (uint64_t(surf.msaa_samples_log2) << 24) |
+                (uint64_t(surf.color_base_tiles) << 28);
+            const auto& sc = draw.state.scissor;
+            if (draw.packet.prim_type != 1 && surf.pitch_pixels &&
+                sc.width >= surf.pitch_pixels && sc.height >= 64 &&
+                sc.height <= 256) {
+                int32_t off_y = 0;
+                if (!(draw.state.scissor_raw[0] & (1u << 31))) {
+                    const uint32_t off = draw.state.scissor_raw[4];
+                    off_y = int32_t(((off >> 16) & 0x7FFFu) << 17) >> 17;
+                }
+                const int32_t band_y = -off_y;
+                if (band_y >= 0 && band_y + int32_t(sc.height) <= 1024)
+                    last_band_ = BandInfo{surf.pitch_pixels,
+                                          surf.color_base_tiles, band_y,
+                                          sc.height, true};
+            }
+            if (cut_n == 1 || cut_n % 6000 == 0)
+                log_line("R43_CUT_NOWRITE_AUX n=" + std::to_string(cut_n) +
+                         " pitch=" + std::to_string(surf.pitch_pixels) +
+                         " fmt=" + std::to_string(surf.color_format) +
+                         " prim=" + std::to_string(draw.packet.prim_type));
+            return true;
+        }
     }
     // Rodada25 diag: dump do front ANTES do draw fullscreen tex>=2
     // (composite que dispara o latch video-quad) — o menu pode estar

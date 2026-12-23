@@ -9,8 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <map>
+#include <string_view>
 #include <unordered_map>
 
 namespace xenos_draw {
@@ -415,6 +417,12 @@ struct VulkanDrawRenderer::Impl {
   std::unordered_map<uint64_t, VkPipeline> pipelines;
   std::unordered_map<uint64_t, VkPipelineLayout> layouts;
   std::unordered_map<uint64_t, VkDescriptorSetLayout> set_layouts;
+  // Rodada41 (default ON r43 (desc -70-85% us/draw, hit ~97%); F1_R41_DESC_CACHE=0 desliga): variantes com UBO
+  // dinamico (binding 0 UNIFORM_BUFFER_DYNAMIC) p/ o cache de
+  // descriptor set abaixo. Mapas separados: layout dinamico nao e
+  // compativel com pipeline layout estatico (descriptorType difere).
+  std::unordered_map<uint64_t, VkPipelineLayout> layouts_dyn;
+  std::unordered_map<uint64_t, VkDescriptorSetLayout> set_layouts_dyn;
   std::unordered_map<uint64_t, VkShaderModule> modules;
   // Rodada19: cache de VkImage+view+sampler por content_key do backend
   // (fetch constant crua + hash do conteúdo guest). Sem ele, cada draw
@@ -602,6 +610,7 @@ struct VulkanDrawRenderer::Impl {
       }
       if (lru == stash_images.end()) return false;
       if (!waited) { vkDeviceWaitIdle(device); waited = true; }
+      desc_cache_invalidate();  // r41: views do stash morrem abaixo
       stash_image_bytes -= lru->second.bytes;
       destroy_stash_image(lru->second);
       stash_images.erase(lru);
@@ -639,6 +648,7 @@ struct VulkanDrawRenderer::Impl {
         vkDeviceWaitIdle(device);
         waited = true;
       }
+      desc_cache_invalidate();  // r41: view/sampler do cache morrem abaixo
       if (lru->second.sampler)
         vkDestroySampler(device, lru->second.sampler, nullptr);
       if (lru->second.view) vkDestroyImageView(device, lru->second.view, nullptr);
@@ -702,6 +712,7 @@ struct VulkanDrawRenderer::Impl {
       }
       if (lru == ssbo_cache.end()) return VK_NULL_HANDLE;
       vkDeviceWaitIdle(device);
+      desc_cache_invalidate();  // r41: buffer SSBO cacheado morre abaixo
       vkDestroyBuffer(device, lru->second.buffer, nullptr);
       vkFreeMemory(device, lru->second.memory, nullptr);
       ssbo_cache_bytes -= lru->second.bytes;
@@ -767,6 +778,78 @@ struct VulkanDrawRenderer::Impl {
           (unsigned long long)(ssbo_cache_bytes >> 20));
     return buffer;
   }
+  // Rodada41: cache persistente de descriptor set (flag default OFF,
+  // F1_R41_DESC_CACHE=1 liga; sem prova, nao promover). Motivo: desc
+  // 14,6us/draw r40 = 1 vkAllocateDescriptorSets + 1
+  // vkUpdateDescriptorSets (1+tex+ssbo writes) por draw, mesmo com
+  // textura/SSBO cacheados identicos — set fresco (pool resetado por
+  // slot) tem conteudo indefinido, entao pular write exige reusar o
+  // set. O UBO muda de offset a cada draw (suballoc no scratch):
+  // binding 0 vira UNIFORM_BUFFER_DYNAMIC (base 0, range=ubo_size,
+  // offset dinamico=ubo_buf.off no bind; suballoc alinha 256) e o
+  // conteudo do set (buffer UBO + view/sampler + SSBO) fica
+  // cacheavel por tupla exata. Hit = sem alloc/update, so bind.
+  // So entra draw com handles persistentes (tex de cache/alias/
+  // stash, SSBO do cache r36); handle volátil (upload por draw,
+  // SSBO no scratch) faz bypass p/ o caminho legado. Invalidação =
+  // limpar o mapa (sets esquecidos vazam no pool, nunca reusados;
+  // destruir pool exigiria drenar todos os slots) em qualquer
+  // destruicao de handle referenciado: evict tex/ssbo/stash,
+  // recreate alias/stash, retired do scratch. Cap de entradas +
+  // pool finito: cheio = bypass permanente ate shutdown (sem
+  // eviction de set, que poderia estar em voo).
+  static bool desc_cache_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R41_DESC_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // attach() confirma minUniformBufferOffsetAlignment <= 256
+  // (alinhamento do suballoc); sem isso o offset dinamico seria
+  // invalido e o caminho legado vale mesmo com a flag ligada.
+  bool ubo_dyn_align_ok = false;
+  bool desc_dyn() const { return desc_cache_on() && ubo_dyn_align_ok; }
+  struct DescKeyHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const {
+      uint64_t h = 1469598103934665603ull;
+      for (size_t i = 0; i + 8 <= sv.size(); i += 8) {
+        uint64_t w;
+        std::memcpy(&w, sv.data() + i, 8);
+        h = (h ^ w) * 1099511628211ull;
+      }
+      return size_t(h);
+    }
+    size_t operator()(const std::string& s) const {
+      return (*this)(std::string_view(s));
+    }
+  };
+  // Chave = palavras uint64 serializadas (comparacao exata da tupla;
+  // hash so distribui). Lookup por string_view sobre buffer
+  // thread_local reusado: sem alloc no hit.
+  std::unordered_map<std::string, VkDescriptorSet, DescKeyHash,
+                     std::equal_to<>>
+      desc_cache;
+  VkDescriptorPool desc_cache_pool = VK_NULL_HANDLE;
+  bool desc_cache_full = false;
+  uint64_t desc_hit = 0, desc_miss = 0, desc_bypass_tex = 0,
+           desc_bypass_ssbo = 0, desc_bypass_full = 0,
+           desc_invalidations = 0;
+  static constexpr size_t kDescCacheMaxEntries = 1024;
+  void desc_cache_invalidate() {
+    if (desc_cache.empty()) return;
+    desc_cache.clear();
+    ++desc_invalidations;
+  }
+  // So com GPU drenada (shutdown/~Impl apos waitIdle).
+  void destroy_desc_cache() {
+    if (device && desc_cache_pool)
+      vkDestroyDescriptorPool(device, desc_cache_pool, nullptr);
+    desc_cache_pool = VK_NULL_HANDLE;
+    desc_cache.clear();
+    desc_cache_full = false;
+  }
   void tex_cache_maybe_log() {
     if (++vk_tex_log_n % 6000 != 0) return;
     std::fprintf(stderr,
@@ -780,13 +863,16 @@ struct VulkanDrawRenderer::Impl {
   ~Impl() {
     if (!device) return;
     vkDeviceWaitIdle(device);
+    destroy_desc_cache();
     destroy_scratch();
     destroy_tex_cache();
     destroy_ssbo_cache();
     destroy_stash_images();
     for (auto& [k, v] : pipelines) vkDestroyPipeline(device, v, nullptr);
     for (auto& [k, v] : layouts) vkDestroyPipelineLayout(device, v, nullptr);
+    for (auto& [k, v] : layouts_dyn) vkDestroyPipelineLayout(device, v, nullptr);
     for (auto& [k, v] : set_layouts) vkDestroyDescriptorSetLayout(device, v, nullptr);
+    for (auto& [k, v] : set_layouts_dyn) vkDestroyDescriptorSetLayout(device, v, nullptr);
     for (auto& [k, v] : modules) vkDestroyShaderModule(device, v, nullptr);
   }
   uint32_t find_memory(uint32_t type_bits, VkMemoryPropertyFlags want) {
@@ -871,6 +957,10 @@ struct VulkanDrawRenderer::Impl {
     VkDeviceSize cap = 0, cursor = 0;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     uint32_t pool_max_sets = 0;
+    // Rodada41: sets alocados do pool do slot desde o ultimo reset;
+    // com o cache de descriptor set ligado, ciclo so com hits nao
+    // aloca nada e o vkResetDescriptorPool pode ser pulado.
+    uint32_t desc_allocs = 0;
     std::vector<RetiredScratch> retired;
   };
   static constexpr uint32_t kScratchSlots = 8;
@@ -886,6 +976,8 @@ struct VulkanDrawRenderer::Impl {
   bool batch_mode = false;
   uint64_t scratch_grows = 0, scratch_allocs = 0;
   void scratch_destroy_retired(ScratchSlot& sl) {
+    // Rodada41: buffer retired pode ser o UBO de sets cacheados.
+    if (!sl.retired.empty()) desc_cache_invalidate();
     for (auto& r : sl.retired) {
       if (r.mapped) vkUnmapMemory(device, r.mem);
       if (r.buf) vkDestroyBuffer(device, r.buf, nullptr);
@@ -896,7 +988,9 @@ struct VulkanDrawRenderer::Impl {
   void scratch_reset_slot(ScratchSlot& sl) {
     scratch_destroy_retired(sl);
     sl.cursor = 0;
-    if (sl.pool) vkResetDescriptorPool(device, sl.pool, 0);
+    if (sl.pool && (!desc_cache_on() || sl.desc_allocs > 0))
+      vkResetDescriptorPool(device, sl.pool, 0);
+    sl.desc_allocs = 0;
   }
   void destroy_scratch() {
     if (!device) return;
@@ -1054,6 +1148,16 @@ bool VulkanDrawRenderer::attach(VkPhysicalDevice physical, VkDevice device,
   }
   impl_->physical = physical;
   impl_->device = device;
+  // Rodada41: offset dinamico do UBO = offset do suballoc (multiplo
+  // de 256); so habilita o cache de descriptor set se o device
+  // aceitar esse alinhamento.
+  impl_->ubo_dyn_align_ok =
+      props.limits.minUniformBufferOffsetAlignment <= 256;
+  if (Impl::desc_cache_on() && !impl_->ubo_dyn_align_ok)
+    std::fprintf(stderr,
+                 "R41_DESC_CACHE off: minUniformBufferOffsetAlignment=%u "
+                 "> 256\n",
+                 props.limits.minUniformBufferOffsetAlignment);
   vkGetPhysicalDeviceMemoryProperties(physical, &impl_->mem_props);
   return true;
 }
@@ -1063,18 +1167,24 @@ void VulkanDrawRenderer::shutdown() {
   auto& im = *impl_;
   if (!im.device) return;
   vkDeviceWaitIdle(im.device);
+  im.destroy_desc_cache();
   im.destroy_tex_cache();
   im.destroy_ssbo_cache();
   im.destroy_host_aliases();
   im.destroy_stash_images();
   for (auto& [k, v] : im.pipelines) vkDestroyPipeline(im.device, v, nullptr);
   for (auto& [k, v] : im.layouts) vkDestroyPipelineLayout(im.device, v, nullptr);
+  for (auto& [k, v] : im.layouts_dyn) vkDestroyPipelineLayout(im.device, v, nullptr);
   for (auto& [k, v] : im.set_layouts)
+    vkDestroyDescriptorSetLayout(im.device, v, nullptr);
+  for (auto& [k, v] : im.set_layouts_dyn)
     vkDestroyDescriptorSetLayout(im.device, v, nullptr);
   for (auto& [k, v] : im.modules) vkDestroyShaderModule(im.device, v, nullptr);
   im.pipelines.clear();
   im.layouts.clear();
+  im.layouts_dyn.clear();
   im.set_layouts.clear();
+  im.set_layouts_dyn.clear();
   im.modules.clear();
   im.device = VK_NULL_HANDLE;
   im.physical = VK_NULL_HANDLE;
@@ -1098,6 +1208,7 @@ void VulkanDrawRenderer::set_host_alias(uint32_t dest, VkImage src,
                  dest, a.width, a.height, int(a.format), width, height,
                  int(format));
     vkDeviceWaitIdle(im.device);
+    im.desc_cache_invalidate();  // r41: alias_views morrem abaixo
     for (auto it = im.alias_views.begin(); it != im.alias_views.end();) {
       if (uint32_t(it->first >> 32) == dest) {
         vkDestroySampler(im.device, it->second.sampler, nullptr);
@@ -1563,17 +1674,25 @@ bool VulkanDrawRenderer::record_draw_impl(
     return false;
 
   // descriptor set layout: binding 0 UBO + 1+tf texturas + 33+slot SSBO
+  // Rodada41: com F1_R41_DESC_CACHE=1 o binding 0 e dinamico em
+  // todos os draws (layouts/pipelines variantes proprios; o set
+  // cacheado e o fresco compartilham o mesmo layout).
+  const bool desc_dyn = im.desc_dyn();
   uint64_t layout_key = 0;
   for (const auto& t : draw.textures) layout_key |= 1ull << (t.binding % 63);
   for (const auto& u : draw.vertex_shader.ssbo_fetches)
     layout_key |= 1ull << (u.binding % 63);
+  auto& set_layout_map = desc_dyn ? im.set_layouts_dyn : im.set_layouts;
   VkDescriptorSetLayout set_layout;
-  auto slit = im.set_layouts.find(layout_key);
-  if (slit != im.set_layouts.end()) {
+  auto slit = set_layout_map.find(layout_key);
+  if (slit != set_layout_map.end()) {
     set_layout = slit->second;
   } else {
     std::vector<VkDescriptorSetLayoutBinding> bindings;
-    bindings.push_back({0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+    bindings.push_back({0,
+                        desc_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                 : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                        1,
                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                         nullptr});
     for (const auto& t : draw.textures)
@@ -1592,11 +1711,12 @@ bool VulkanDrawRenderer::record_draw_impl(
                                            &set_layout),
                "vkCreateDescriptorSetLayout", error))
       return false;
-    im.set_layouts[layout_key] = set_layout;
+    set_layout_map[layout_key] = set_layout;
   }
+  auto& pipe_layout_map = desc_dyn ? im.layouts_dyn : im.layouts;
   VkPipelineLayout pipe_layout;
-  auto plit = im.layouts.find(layout_key);
-  if (plit != im.layouts.end()) {
+  auto plit = pipe_layout_map.find(layout_key);
+  if (plit != pipe_layout_map.end()) {
     pipe_layout = plit->second;
   } else {
     VkPushConstantRange pc_range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
@@ -1608,7 +1728,7 @@ bool VulkanDrawRenderer::record_draw_impl(
     if (!vk_ok(vkCreatePipelineLayout(im.device, &info, nullptr, &pipe_layout),
                "vkCreatePipelineLayout", error))
       return false;
-    im.layouts[layout_key] = pipe_layout;
+    pipe_layout_map[layout_key] = pipe_layout;
   }
 
   uint64_t pipe_key = draw.vertex_shader.ucode_hash * 1099511628211ull ^
@@ -1630,6 +1750,7 @@ bool VulkanDrawRenderer::record_draw_impl(
   // acima + attachment_count misturado abaixo).
   // Estado fino entra no hash via mistura dos registradores relevantes:
   auto mix = [&](uint64_t v) { pipe_key = (pipe_key ^ v) * 1099511628211ull; };
+  if (desc_dyn) mix(0x52343144ull);  // r41: pipeline c/ layout dinamico
   mix(attachment_count);
   mix(alpha_key);
   for (uint32_t i = 0; i < attachment_count; ++i) {
@@ -1872,6 +1993,7 @@ bool VulkanDrawRenderer::record_draw_impl(
     vertex_buffers.push_back(buf);
   }
   std::vector<Impl::SubAlloc> ssbo_buffers;
+  std::vector<uint8_t> ssbo_persistent;  // r41, paralelo a ssbo_buffers
   std::vector<VkDeviceSize> ssbo_sizes;
   if (draw.ssbo_data.size() != draw.vertex_shader.ssbo_fetches.size()) {
     error = "ssbo_data nao paralelo aos ssbo_fetches do VS";
@@ -1880,7 +2002,10 @@ bool VulkanDrawRenderer::record_draw_impl(
   {
     // Slots com o mesmo shared_ptr (dedup do backend) ou mesma fonte
     // lazy (addr/size/endian) sobem 1x so.
-    std::map<uint64_t, Impl::SubAlloc> uploaded;
+    // Rodada41: persistent = buffer do cache SSBO r36 (handle estavel
+    // entre draws); suballoc no scratch = volatil (offset novo).
+    struct UploadedSsbo { Impl::SubAlloc buf; bool persistent; };
+    std::map<uint64_t, UploadedSsbo> uploaded;
     for (size_t i = 0; i < draw.ssbo_data.size(); ++i) {
       const auto& data_ptr = draw.ssbo_data[i];
       const PreparedDraw::SsboSource src =
@@ -1975,9 +2100,15 @@ bool VulkanDrawRenderer::record_draw_impl(
                            res, buf, error))
             return false;
         }
-        it = uploaded.emplace(key, buf).first;
+        // buf.buf aqui so veio do cache r36 (suballoc preenche
+        // buf.mapped no scratch; legado sem scratch tambem e
+        // volatil: buffer do res, destruido apos a fence).
+        const bool persistent = buf.buf && !buf.mapped &&
+                                Impl::scratch_on();
+        it = uploaded.emplace(key, UploadedSsbo{buf, persistent}).first;
       }
-      ssbo_buffers.push_back(it->second);
+      ssbo_buffers.push_back(it->second.buf);
+      ssbo_persistent.push_back(it->second.persistent ? 1 : 0);
       ssbo_sizes.push_back(size_dw * 4ull);
     }
   }
@@ -1989,7 +2120,12 @@ bool VulkanDrawRenderer::record_draw_impl(
 
   const int64_t rt3 = Impl::diag_timing() ? Impl::now_ns() : 0;
   if (rt0) im.rt_upload_ns += uint64_t(rt3 - rt2);
-  struct TexRes { VkImageView view; VkSampler sampler; uint32_t binding; };
+  // persistent (r41): view/sampler de cache/alias/stash (handle
+  // estavel entre draws); upload por draw = volatil (res destroi).
+  struct TexRes {
+    VkImageView view; VkSampler sampler; uint32_t binding;
+    bool persistent;
+  };
   // Rodada40: array fixo (tf<=32) sem alloc por draw.
   TexRes tex_res_buf[32];
   size_t tex_res_n = 0;
@@ -2140,7 +2276,8 @@ bool VulkanDrawRenderer::record_draw_impl(
         }
         vit = im.alias_views.emplace(vkey, Impl::AliasViewSampler{view, sampler}).first;
       }
-      tex_res.push_back({vit->second.view, vit->second.sampler, tex.binding});
+      tex_res.push_back({vit->second.view, vit->second.sampler, tex.binding,
+                         true});
       continue;
     }
     // Rodada33 frente B: textura do stash de resolve. Imagem
@@ -2168,6 +2305,7 @@ bool VulkanDrawRenderer::record_draw_impl(
                      tex.stash_key, sit->second.width, sit->second.height,
                      tex.constant.width, tex.constant.height);
         vkDeviceWaitIdle(im.device);
+        im.desc_cache_invalidate();  // r41: views do stash morrem abaixo
         im.stash_image_bytes -= sit->second.bytes;
         im.destroy_stash_image(sit->second);
         im.stash_images.erase(sit);
@@ -2312,7 +2450,7 @@ bool VulkanDrawRenderer::record_draw_impl(
                     .first;
         }
         tex_res.push_back({vit->second.view, vit->second.sampler,
-                           tex.binding});
+                           tex.binding, true});
         continue;
       }
     }
@@ -2355,7 +2493,8 @@ bool VulkanDrawRenderer::record_draw_impl(
       if (it != im.tex_cache.end()) {
         ++im.vk_tex_hit;
         it->second.last_used_draw = im.draw_counter;
-        tex_res.push_back({it->second.view, it->second.sampler, tex.binding});
+        tex_res.push_back({it->second.view, it->second.sampler, tex.binding,
+                           true});
         im.tex_cache_maybe_log();
         continue;
       }
@@ -2586,115 +2725,237 @@ bool VulkanDrawRenderer::record_draw_impl(
     } else {
       res.samplers.push_back(sampler);
     }
-    tex_res.push_back({view, sampler, tex.binding});
+    tex_res.push_back({view, sampler, tex.binding, admit_to_cache});
     im.tex_cache_maybe_log();
   }
   const int64_t rt4 = Impl::diag_timing() ? Impl::now_ns() : 0;
   if (rt0) im.rt_tex_ns += uint64_t(rt4 - rt3);
   // descritores
-  VkDescriptorPoolSize pool_sizes[3] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-       std::max<uint32_t>(uint32_t(tex_res.size()), 1)},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-       std::max<uint32_t>(uint32_t(ssbo_buffers.size()), 1)}};
-  VkDescriptorPoolCreateInfo pool_info{
-      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pool_info.maxSets = 1;
-  pool_info.poolSizeCount = 3;
-  pool_info.pPoolSizes = pool_sizes;
-  VkDescriptorPool pool = VK_NULL_HANDLE;
-  if (Impl::scratch_on()) {
-    // Batch: 1 set por draw do batch (cap 128 no sink) + folga de
-    // samplers/SSBO por set. Pool pequeno legado e recriado se o batch
-    // ligar depois (so acontece apos flush/wait do chamador).
-    // Pool do slot ativo: cabe 1 batch (batch_capacity_sets e o hint
-    // por slot; minimo 128). Reset ao reutilizar o slot apos fence.
-    auto& sl = im.slot();
-    const uint32_t want_sets =
-        im.batch_mode ? std::max(128u, im.batch_capacity_sets) : 1;
-    if (sl.pool && sl.pool_max_sets < want_sets) {
-      vkDestroyDescriptorPool(im.device, sl.pool, nullptr);
-      sl.pool = VK_NULL_HANDLE;
-      sl.pool_max_sets = 0;
-    }
-    if (!sl.pool) {
-      VkDescriptorPoolSize sizes[3] = {
-          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, want_sets},
-          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-           im.batch_mode ? want_sets * 32u : 128u},
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-           im.batch_mode ? want_sets * 8u : 64u}};
-      VkDescriptorPoolCreateInfo pi{
-          VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-      pi.maxSets = want_sets;
-      pi.poolSizeCount = 3;
-      pi.pPoolSizes = sizes;
-      if (!vk_ok(vkCreateDescriptorPool(im.device, &pi, nullptr,
-                                        &sl.pool),
-                 "vkCreateDescriptorPool(scratch)", error))
-        return false;
-      sl.pool_max_sets = want_sets;
-    }
-    pool = sl.pool;
-  } else {
-    if (!vk_ok(vkCreateDescriptorPool(im.device, &pool_info, nullptr,
-                                      &res.descriptor_pool),
-               "vkCreateDescriptorPool", error))
-      return false;
-    pool = res.descriptor_pool;
-  }
-  VkDescriptorSetAllocateInfo alloc_info{
-      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  alloc_info.descriptorPool = pool;
-  alloc_info.descriptorSetCount = 1;
-  alloc_info.pSetLayouts = &set_layout;
-  VkDescriptorSet set;
-  if (!vk_ok(vkAllocateDescriptorSets(im.device, &alloc_info, &set),
-             "vkAllocateDescriptorSets", error))
-    return false;
-  // Rodada40: arrays de pilha (tex<=32, ssbo<=64) sem alloc por draw.
-  VkDescriptorBufferInfo ubo_info{ubo_buf.buf, ubo_buf.off, ubo_size};
-  VkDescriptorImageInfo image_infos[32];
-  VkDescriptorBufferInfo ssbo_infos[64];
-  VkWriteDescriptorSet writes[1 + 32 + 64];
-  size_t writes_n = 0;
-  VkWriteDescriptorSet ubo_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-  ubo_write.dstSet = set;
-  ubo_write.dstBinding = 0;
-  ubo_write.descriptorCount = 1;
-  ubo_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  ubo_write.pBufferInfo = &ubo_info;
-  writes[writes_n++] = ubo_write;
-  for (size_t i = 0; i < tex_res.size(); ++i)
-    image_infos[i] = {tex_res[i].sampler, tex_res[i].view,
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-  for (size_t i = 0; i < tex_res.size(); ++i) {
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = tex_res[i].binding;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &image_infos[i];
-    writes[writes_n++] = w;
-  }
   if (ssbo_buffers.size() > 64) {
     error = "ssbo_fetches > 64 nao suportado";
     return false;
   }
   const size_t ssbo_n = ssbo_buffers.size();
-  for (size_t i = 0; i < ssbo_n; ++i)
-    ssbo_infos[i] = {ssbo_buffers[i].buf, ssbo_buffers[i].off, ssbo_sizes[i]};
-  for (size_t i = 0; i < ssbo_n; ++i) {
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = draw.vertex_shader.ssbo_fetches[i].binding;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    w.pBufferInfo = &ssbo_infos[i];
-    writes[writes_n++] = w;
+  // Rodada41: cache de descriptor set (F1_R41_DESC_CACHE=1; OFF =
+  // alloc+update por draw como antes). Hit pula alloc+update; miss
+  // aloca no pool persistente, escreve 1x e insere; bypass (handle
+  // volatil/pool cheio) cai no caminho legado com layout dinamico.
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  bool desc_cacheable = false;
+  std::string_view desc_key_view;
+  static thread_local std::vector<uint64_t> desc_key_words;
+  if (desc_dyn) {
+    bool tex_ok = true;
+    for (size_t i = 0; i < tex_res.size(); ++i)
+      if (!tex_res[i].persistent) tex_ok = false;
+    // UBO/SSBO no scratch exigem scratch ligado (sem ele os buffers
+    // sao do res e morrem apos a fence).
+    bool ssbo_ok = Impl::scratch_on();
+    for (uint8_t p : ssbo_persistent)
+      if (!p) ssbo_ok = false;
+    desc_cacheable = tex_ok && ssbo_ok;
+    if (!desc_cacheable) {
+      if (!tex_ok) ++im.desc_bypass_tex;
+      else ++im.desc_bypass_ssbo;
+    } else if (im.desc_cache_full ||
+               im.desc_cache.size() >= Impl::kDescCacheMaxEntries) {
+      ++im.desc_bypass_full;
+      desc_cacheable = false;
+    } else {
+      desc_key_words.clear();
+      auto push_handle = [](auto h) {
+        desc_key_words.push_back(uint64_t(h));
+      };
+      desc_key_words.push_back(layout_key);
+      push_handle(ubo_buf.buf);
+      desc_key_words.push_back(uint64_t(ubo_size));
+      for (size_t i = 0; i < tex_res.size(); ++i) {
+        desc_key_words.push_back(tex_res[i].binding);
+        push_handle(tex_res[i].view);
+        push_handle(tex_res[i].sampler);
+      }
+      for (size_t i = 0; i < ssbo_n; ++i) {
+        desc_key_words.push_back(
+            draw.vertex_shader.ssbo_fetches[i].binding);
+        push_handle(ssbo_buffers[i].buf);
+        desc_key_words.push_back(uint64_t(ssbo_buffers[i].off));
+        desc_key_words.push_back(uint64_t(ssbo_sizes[i]));
+      }
+      desc_key_view = {
+          reinterpret_cast<const char*>(desc_key_words.data()),
+          desc_key_words.size() * sizeof(uint64_t)};
+      auto it = im.desc_cache.find(desc_key_view);
+      if (it != im.desc_cache.end()) {
+        set = it->second;
+        ++im.desc_hit;
+      }
+    }
   }
-  vkUpdateDescriptorSets(im.device, uint32_t(writes_n), writes, 0, nullptr);
+  // Rodada40: arrays de pilha (tex<=32, ssbo<=64) sem alloc por draw.
+  auto write_set = [&](VkDescriptorSet dst) {
+    VkDescriptorBufferInfo ubo_info{
+        ubo_buf.buf, desc_dyn ? VkDeviceSize(0) : ubo_buf.off, ubo_size};
+    VkDescriptorImageInfo image_infos[32];
+    VkDescriptorBufferInfo ssbo_infos[64];
+    VkWriteDescriptorSet writes[1 + 32 + 64];
+    size_t writes_n = 0;
+    VkWriteDescriptorSet ubo_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    ubo_write.dstSet = dst;
+    ubo_write.dstBinding = 0;
+    ubo_write.descriptorCount = 1;
+    ubo_write.descriptorType =
+        desc_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                 : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    ubo_write.pBufferInfo = &ubo_info;
+    writes[writes_n++] = ubo_write;
+    for (size_t i = 0; i < tex_res.size(); ++i)
+      image_infos[i] = {tex_res[i].sampler, tex_res[i].view,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    for (size_t i = 0; i < tex_res.size(); ++i) {
+      VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      w.dstSet = dst;
+      w.dstBinding = tex_res[i].binding;
+      w.descriptorCount = 1;
+      w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      w.pImageInfo = &image_infos[i];
+      writes[writes_n++] = w;
+    }
+    for (size_t i = 0; i < ssbo_n; ++i)
+      ssbo_infos[i] = {ssbo_buffers[i].buf, ssbo_buffers[i].off,
+                       ssbo_sizes[i]};
+    for (size_t i = 0; i < ssbo_n; ++i) {
+      VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      w.dstSet = dst;
+      w.dstBinding = draw.vertex_shader.ssbo_fetches[i].binding;
+      w.descriptorCount = 1;
+      w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w.pBufferInfo = &ssbo_infos[i];
+      writes[writes_n++] = w;
+    }
+    vkUpdateDescriptorSets(im.device, uint32_t(writes_n), writes, 0,
+                           nullptr);
+  };
+  if (!set && desc_cacheable) {
+    if (!im.desc_cache_pool) {
+      VkDescriptorPoolSize sizes[3] = {
+          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+           uint32_t(Impl::kDescCacheMaxEntries)},
+          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+           uint32_t(Impl::kDescCacheMaxEntries) * 16u},
+          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           uint32_t(Impl::kDescCacheMaxEntries) * 8u}};
+      VkDescriptorPoolCreateInfo pi{
+          VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+      pi.maxSets = uint32_t(Impl::kDescCacheMaxEntries);
+      pi.poolSizeCount = 3;
+      pi.pPoolSizes = sizes;
+      if (vkCreateDescriptorPool(im.device, &pi, nullptr,
+                                 &im.desc_cache_pool) != VK_SUCCESS) {
+        im.desc_cache_pool = VK_NULL_HANDLE;
+        im.desc_cache_full = true;
+      }
+    }
+    if (im.desc_cache_pool) {
+      VkDescriptorSetAllocateInfo alloc_info{
+          VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      alloc_info.descriptorPool = im.desc_cache_pool;
+      alloc_info.descriptorSetCount = 1;
+      alloc_info.pSetLayouts = &set_layout;
+      if (vkAllocateDescriptorSets(im.device, &alloc_info, &set) ==
+          VK_SUCCESS) {
+        write_set(set);
+        im.desc_cache.emplace(std::string(desc_key_view), set);
+        ++im.desc_miss;
+      } else {
+        // Pool fragmentado/esgotado: bypass permanente, sem eviction
+        // (set cacheado pode estar em voo).
+        set = VK_NULL_HANDLE;
+        im.desc_cache_full = true;
+        ++im.desc_bypass_full;
+      }
+    } else {
+      ++im.desc_bypass_full;
+    }
+  }
+  if (!set) {
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (Impl::scratch_on()) {
+      // Batch: 1 set por draw do batch (cap 128 no sink) + folga de
+      // samplers/SSBO por set. Pool pequeno legado e recriado se o batch
+      // ligar depois (so acontece apos flush/wait do chamador).
+      // Pool do slot ativo: cabe 1 batch (batch_capacity_sets e o hint
+      // por slot; minimo 128). Reset ao reutilizar o slot apos fence.
+      auto& sl = im.slot();
+      const uint32_t want_sets =
+          im.batch_mode ? std::max(128u, im.batch_capacity_sets) : 1;
+      if (sl.pool && sl.pool_max_sets < want_sets) {
+        vkDestroyDescriptorPool(im.device, sl.pool, nullptr);
+        sl.pool = VK_NULL_HANDLE;
+        sl.pool_max_sets = 0;
+        sl.desc_allocs = 0;
+      }
+      if (!sl.pool) {
+        VkDescriptorPoolSize sizes[3] = {
+            {desc_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                      : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+             want_sets},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+             im.batch_mode ? want_sets * 32u : 128u},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+             im.batch_mode ? want_sets * 8u : 64u}};
+        VkDescriptorPoolCreateInfo pi{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = want_sets;
+        pi.poolSizeCount = 3;
+        pi.pPoolSizes = sizes;
+        if (!vk_ok(vkCreateDescriptorPool(im.device, &pi, nullptr,
+                                          &sl.pool),
+                   "vkCreateDescriptorPool(scratch)", error))
+          return false;
+        sl.pool_max_sets = want_sets;
+      }
+      pool = sl.pool;
+    } else {
+      VkDescriptorPoolSize pool_sizes[3] = {
+          {desc_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                    : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+           1},
+          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+           std::max<uint32_t>(uint32_t(tex_res.size()), 1)},
+          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           std::max<uint32_t>(uint32_t(ssbo_buffers.size()), 1)}};
+      VkDescriptorPoolCreateInfo pool_info{
+          VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+      pool_info.maxSets = 1;
+      pool_info.poolSizeCount = 3;
+      pool_info.pPoolSizes = pool_sizes;
+      if (!vk_ok(vkCreateDescriptorPool(im.device, &pool_info, nullptr,
+                                        &res.descriptor_pool),
+                 "vkCreateDescriptorPool", error))
+        return false;
+      pool = res.descriptor_pool;
+    }
+    VkDescriptorSetAllocateInfo alloc_info{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc_info.descriptorPool = pool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &set_layout;
+    if (!vk_ok(vkAllocateDescriptorSets(im.device, &alloc_info, &set),
+               "vkAllocateDescriptorSets", error))
+      return false;
+    if (Impl::scratch_on()) ++im.slot().desc_allocs;
+    write_set(set);
+  }
+  if (desc_dyn && im.draw_counter % 6000 == 0)
+    std::fprintf(stderr,
+        "R41_DESC_CACHE hit=%llu miss=%llu bypass_tex=%llu "
+        "bypass_ssbo=%llu bypass_full=%llu entries=%zu inval=%llu\n",
+        (unsigned long long)im.desc_hit,
+        (unsigned long long)im.desc_miss,
+        (unsigned long long)im.desc_bypass_tex,
+        (unsigned long long)im.desc_bypass_ssbo,
+        (unsigned long long)im.desc_bypass_full, im.desc_cache.size(),
+        (unsigned long long)im.desc_invalidations);
 
   const int64_t rt5 = Impl::diag_timing() ? Impl::now_ns() : 0;
   if (rt0) im.rt_desc_ns += uint64_t(rt5 - rt4);
@@ -2772,8 +3033,12 @@ bool VulkanDrawRenderer::record_draw_impl(
     scissor = {{0, 0}, extent};
   }
   vkCmdSetScissor(cmd, 0, 1, &scissor);
+  // Rodada41: offset dinamico do UBO (binding 0 dinamico; base 0 no
+  // descriptor). OFF = bind legado sem offset dinamico.
+  const uint32_t ubo_dyn_offset = uint32_t(ubo_buf.off);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0,
-                          1, &set, 0, nullptr);
+                          1, &set, desc_dyn ? 1u : 0u,
+                          desc_dyn ? &ubo_dyn_offset : nullptr);
   if (!vertex_buffers.empty()) {
     std::vector<VkBuffer> bufs;
     std::vector<VkDeviceSize> offsets;

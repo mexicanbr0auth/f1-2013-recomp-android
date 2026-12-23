@@ -256,6 +256,13 @@ struct DrawBackend::Impl {
     overlay_map.clear();
     std::memset(alu_mirror_valid, 0, sizeof(alu_mirror_valid));
     bool_loop_valid = 0;
+    // Rodada41/43: attr_cache NAO limpa aqui. Medido r43c: limpar no
+    // INVALIDATE_STATE zerava o cache entre a 2a ocorrencia (admissao)
+    // e qualquer hit (hit=0, admit=11910/75s, shapes 59->0 ciclando).
+    // A entrada e chaveada por forma+fingerprint de conteudo, sem
+    // relacao com o overlay; rede = fingerprint amostrado +
+    // revalidacao 64 hits + eviccao por resolve sobreposto, mesma
+    // classe do tex_cache (que tambem sobrevive ao INVALIDATE).
   }
   std::vector<uint32_t> vs_ucode, ps_ucode;
   bool have_vs = false, have_ps = false;
@@ -423,6 +430,60 @@ struct DrawBackend::Impl {
            memo_verify_ok = 0, memo_verify_mismatch = 0,
            inval_skipped = 0, bypass_footprint = 0, bypass_readfail = 0,
            hash_unreadable_pages = 0;
+  // Rodada41 frente attr (SEM PROVA, default OFF): cache de atributo
+  // decodificado entre draws, mesmo desenho do SSBO r36/r40.
+  // attr_ms r40 = 4,05s/135k draws (~30us/draw, maior sub-custo do
+  // prepare) e hoje cada atributo paga read_guest bulk do footprint
+  // (com gaps do stride) + decode float4/vc + alloc, mesmo se o
+  // conteudo guest for identico ao draw anterior. Chave de forma SEM
+  // endereco/vf_index/size_words/dest_swizzle (nao afetam a saida do
+  // decode; size/validade sao revalidados por draw antes do hit p/
+  // preservar o erro nomeado legado) + fingerprint amostrado do
+  // footprint (inicio/fim 512B, fingerprint_regions). Admissao so na
+  // 2a ocorrencia do fingerprint (placeholder r40: one-off nao paga
+  // copia p/ o cache). Hit copia float4[vc] p/ o PreparedDraw (alloc
+  // continua: vertex_data e vector por ABI; shared_ptr exigiria
+  // mexer no record). Revalidacao a cada 64 hits decodifica fresco e
+  // compara bit a bit; divergencia = volatil (bypass p/ sempre).
+  // Invalidacao: resolve sobreposto ao ultimo endereco servido
+  // (tex_cache_invalidate_overlap). NAO limpa no INVALIDATE_STATE
+  // (r43c: hit=0 com a limpeza; ver overlay_clear).
+  // Escrita guest CPU/DMA nao tem hook neste arquivo: a rede e
+  // fingerprint+revalidacao, mesma classe de risco ja promovida p/
+  // texfp/ssbo, NAO e exato. default ON r43 (attr -28% us/draw, verify_mismatch=0); F1_R41_ATTR_CACHE=0 desliga;
+  // F1_R41_ATTR_VERIFY=1 (com CACHE=1) revalida todo hit, serve o
+  // fresco e conta mismatch (run de correcao, nao de performance).
+  static bool r41_attr_cache() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R41_ATTR_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r41_attr_verify() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R41_ATTR_VERIFY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct AttrCacheEntry {
+    uint64_t fingerprint = 0;
+    // nullptr = placeholder (1a ocorrencia vista, ainda nao admitido).
+    std::shared_ptr<const std::vector<std::array<float, 4>>> data;
+    uint64_t hits = 0;
+    bool is_volatile = false;
+    // Ultimo footprint guest servido (p/ invalidacao por resolve).
+    uint32_t guest_begin = 0;
+    uint64_t guest_size = 0;
+  };
+  std::unordered_map<uint64_t, std::vector<AttrCacheEntry>> attr_cache;
+  uint64_t attr_cache_bytes = 0;
+  uint64_t attr_lookups = 0, attr_hit = 0, attr_miss = 0,
+           attr_admit = 0, attr_bypass_small = 0, attr_reval = 0,
+           attr_volatile_n = 0, attr_verify_ok = 0,
+           attr_verify_mismatch = 0, attr_inval = 0,
+           attr_hit_vcount = 0;
   static uint32_t r34b_reval_hits() {
     static const uint32_t v = [] {
       const char* e = std::getenv("F1_R34B_REVAL");
@@ -566,6 +627,178 @@ struct DrawBackend::Impl {
     out_fp = hash.finish();
     return true;
   }
+  void attr_cache_maybe_log() {
+    if (++attr_lookups % 6000 != 0) return;
+    std::fprintf(stderr,
+        "R41_ATTR_CACHE hit=%llu miss=%llu admit=%llu bypass_small=%llu "
+        "reval=%llu volatile=%llu verify_ok=%llu verify_mismatch=%llu "
+        "inval=%llu hit_vcount=%llu shapes=%zu MB=%llu\n",
+        (unsigned long long)attr_hit, (unsigned long long)attr_miss,
+        (unsigned long long)attr_admit,
+        (unsigned long long)attr_bypass_small,
+        (unsigned long long)attr_reval,
+        (unsigned long long)attr_volatile_n,
+        (unsigned long long)attr_verify_ok,
+        (unsigned long long)attr_verify_mismatch,
+        (unsigned long long)attr_inval,
+        (unsigned long long)attr_hit_vcount, attr_cache.size(),
+        (unsigned long long)(attr_cache_bytes >> 20));
+  }
+  // Rodada41: decode de atributo com cache opt-in (ver membros
+  // attr_cache). OFF = decode_vertex_attribute legado, byte a byte.
+  bool decode_attr_maybe_cached(
+      const VertexFetchConstant& constant,
+      const VertexAttributeFetch& fetch, uint32_t vertex_count,
+      std::vector<std::array<float, 4>>& out, std::string& error) {
+    if (!r41_attr_cache())
+      return decode_vertex_attribute(read_guest, constant, fetch,
+                                     vertex_count, out, error);
+    attr_cache_maybe_log();
+    const uint32_t fmt_bytes = vertex_format_bytes(fetch.format);
+    // vc pequeno: fingerprint (ate 2 read_guest) + lookup + copia
+    // tende a custar mais que decodificar; bypass_small no log diz
+    // que fracao dos atributos cai aqui (limiar e hipotese).
+    // Invalido/fora de bounds: legado produz o erro nomeado exato.
+    const int64_t last_dword =
+        vertex_count == 0
+            ? int64_t(fetch.offset_dwords)
+            : int64_t(fetch.offset_dwords) +
+                  int64_t(vertex_count - 1) * fetch.stride_dwords +
+                  (fmt_bytes + 3) / 4;
+    if (vertex_count < 16 || !constant.valid || fmt_bytes == 0 ||
+        fetch.offset_dwords < 0 ||
+        last_dword > int64_t(constant.size_words)) {
+      ++attr_bypass_small;
+      return decode_vertex_attribute(read_guest, constant, fetch,
+                                     vertex_count, out, error);
+    }
+    const uint64_t footprint =
+        uint64_t(last_dword - fetch.offset_dwords) * 4;
+    const uint32_t guest_begin =
+        (constant.address_bytes +
+         uint32_t(int64_t(fetch.offset_dwords) * 4)) &
+        kPhysicalMask;
+    // Footprint cruzando o fim fisico ou maior que o bulk do decode:
+    // fingerprint nao enxergaria igual ao decode; legado decide.
+    if (footprint == 0 || footprint > (16ull << 20) ||
+        uint64_t(guest_begin) + footprint > (uint64_t(kPhysicalMask) + 1)) {
+      ++attr_bypass_small;
+      return decode_vertex_attribute(read_guest, constant, fetch,
+                                     vertex_count, out, error);
+    }
+    uint64_t shape = hash_mix64(0x9e3779b97f4a7c15ull, fetch.format);
+    shape = hash_mix64(shape, fetch.stride_dwords);
+    shape = hash_mix64(shape, uint32_t(fetch.offset_dwords));
+    shape = hash_mix64(shape, uint32_t(fetch.exp_adjust));
+    shape = hash_mix64(shape, fetch.is_signed ? 1 : 0);
+    shape = hash_mix64(shape, fetch.is_normalized ? 1 : 0);
+    shape = hash_mix64(shape, uint64_t(uint32_t(constant.endian) & 3));
+    shape = hash_mix64(shape, vertex_count);
+    uint64_t fingerprint = 0;
+    const std::vector<GuestRegion> region = {{guest_begin, footprint}};
+    if (!fingerprint_regions(region, fingerprint)) {
+      // Amostra ilegivel: legado (bulk ou por-vertice) decide.
+      ++attr_bypass_small;
+      return decode_vertex_attribute(read_guest, constant, fetch,
+                                     vertex_count, out, error);
+    }
+    auto cit = attr_cache.find(shape);
+    if (cit != attr_cache.end()) {
+      for (auto& entry : cit->second) {
+        if (entry.fingerprint != fingerprint) continue;
+        if (entry.is_volatile) {
+          ++attr_miss;
+          return decode_vertex_attribute(read_guest, constant, fetch,
+                                         vertex_count, out, error);
+        }
+        if (!entry.data) break;  // placeholder: admitir abaixo
+        const bool verify = r41_attr_verify();
+        const bool reval = verify || (entry.hits + 1) % 64 == 0;
+        if (reval) {
+          std::vector<std::array<float, 4>> fresh;
+          if (!decode_vertex_attribute(read_guest, constant, fetch,
+                                       vertex_count, fresh, error))
+            return false;
+          const bool same =
+              fresh.size() == entry.data->size() &&
+              std::memcmp(fresh.data(), entry.data->data(),
+                          fresh.size() * sizeof(fresh[0])) == 0;
+          if (verify) {
+            if (same) ++attr_verify_ok;
+            else ++attr_verify_mismatch;
+          } else {
+            ++attr_reval;
+          }
+          if (!same) {
+            entry.is_volatile = true;
+            ++attr_volatile_n;
+            attr_cache_bytes -=
+                uint64_t(entry.data->size()) * sizeof(fresh[0]);
+            entry.data.reset();
+            ++attr_miss;
+            out = std::move(fresh);
+            return true;
+          }
+          if (verify) {  // correcao: serve o fresco, nao o cacheado
+            ++entry.hits;
+            ++attr_hit;
+            attr_hit_vcount += vertex_count;
+            entry.guest_begin = guest_begin;
+            entry.guest_size = footprint;
+            out = std::move(fresh);
+            return true;
+          }
+        }
+        ++entry.hits;
+        ++attr_hit;
+        attr_hit_vcount += vertex_count;
+        entry.guest_begin = guest_begin;
+        entry.guest_size = footprint;
+        out = *entry.data;  // alloc+memcpy float4[vc] (ABI atual)
+        return true;
+      }
+    }
+    // Miss ou placeholder (2a ocorrencia): decodifica legado e so
+    // admite na 2a, copiando p/ o cache (one-off nao paga a copia).
+    ++attr_miss;
+    if (!decode_vertex_attribute(read_guest, constant, fetch,
+                                 vertex_count, out, error))
+      return false;
+    const uint64_t decoded_bytes =
+        uint64_t(out.size()) * sizeof(out[0]);
+    if (attr_cache.size() >= 256 && cit == attr_cache.end()) {
+      attr_cache.clear();  // mesmo teto grosso do ssbo_cache
+      attr_cache_bytes = 0;
+      cit = attr_cache.end();
+    }
+    auto& entries = attr_cache[shape];
+    for (auto& entry : entries) {
+      if (entry.fingerprint != fingerprint || entry.is_volatile)
+        continue;
+      if (!entry.data &&
+          attr_cache_bytes + decoded_bytes <= (32ull << 20)) {
+        entry.data =
+            std::make_shared<const std::vector<std::array<float, 4>>>(out);
+        entry.guest_begin = guest_begin;
+        entry.guest_size = footprint;
+        attr_cache_bytes += decoded_bytes;
+        ++attr_admit;
+      }
+      return true;
+    }
+    if (entries.size() >= 8) {
+      if (entries.front().data)
+        attr_cache_bytes -=
+            uint64_t(entries.front().data->size()) * sizeof(out[0]);
+      entries.erase(entries.begin());
+    }
+    AttrCacheEntry placeholder;
+    placeholder.fingerprint = fingerprint;
+    placeholder.guest_begin = guest_begin;
+    placeholder.guest_size = footprint;
+    entries.push_back(std::move(placeholder));
+    return true;
+  }
   void tex_cache_evict_for(uint64_t incoming_bytes) {
     while (!tex_cache.empty() &&
            (tex_cache.size() >= tex_cache_max_entries() ||
@@ -611,6 +844,27 @@ struct DrawBackend::Impl {
         }
       } else {
         ++it;
+      }
+    }
+    // Rodada41: resolve sobreposto ao ultimo footprint servido de um
+    // atributo cacheado evicta a entrada (mesmo em stash mode2:
+    // conservador, custo e so um miss). Endereco rotativo nao visto
+    // ainda nao e coberto aqui; fingerprint/revalidacao sao a rede.
+    for (auto& shape_entries : attr_cache) {
+      auto& entries = shape_entries.second;
+      for (size_t i = 0; i < entries.size();) {
+        const auto& entry = entries[i];
+        if (entry.guest_size &&
+            uint64_t(entry.guest_begin) < end &&
+            begin < uint64_t(entry.guest_begin) + entry.guest_size) {
+          if (entry.data)
+            attr_cache_bytes -= uint64_t(entry.data->size()) *
+                                sizeof(std::array<float, 4>);
+          entries.erase(entries.begin() + i);
+          ++attr_inval;
+        } else {
+          ++i;
+        }
       }
     }
   }
@@ -1168,14 +1422,15 @@ struct DrawBackend::Impl {
     }
     const int64_t t_idx = diag_timing() ? now_ns() : 0;
     if (t0) t_index_ns += uint64_t(t_idx - t2);
-    // Atributos
+    // Atributos (rodada41: cache opt-in F1_R41_ATTR_CACHE=1, default
+    // OFF = decode legado; ver decode_attr_maybe_cached).
     out.vertex_data.resize(out.vertex_shader.vertex_fetches.size());
     for (const auto& use : out.vertex_shader.vertex_fetches) {
       const auto constant =
           decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
-      if (!decode_vertex_attribute(read_guest, constant, use.fetch,
-                                   out.vertex_count,
-                                   out.vertex_data[use.location], error))
+      if (!decode_attr_maybe_cached(constant, use.fetch,
+                                    out.vertex_count,
+                                    out.vertex_data[use.location], error))
         return false;
     }
     const int64_t t_attr = diag_timing() ? now_ns() : 0;
