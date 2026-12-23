@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -168,9 +169,39 @@ private:
         bool in_use{};
         VkFence fence{VK_NULL_HANDLE};  // r48 lazy: fence da copia
         bool dropped{};  // r48: pendente morto, espera fence p/ reusar
+        // r52c: cmd proprio da copia lazy. O legado reusava o
+        // sync_command_buffer_ unico e fazia vkResetCommandBuffer
+        // nele com a copia anterior ainda pending na queue
+        // (invalid usage; lavapipe libera a lista de cmds que a
+        // thread de execute ainda percorre = fault 0x68/0x0 em
+        // lvp_execute_cmds). Entrada livre => fence sinalizada =>
+        // reset do cmd proprio e seguro. Morre com o command_pool_.
+        VkCommandBuffer cmd{VK_NULL_HANDLE};
     };
     std::vector<ResolveRingEntry> resolve_ring_;
     uint32_t resolve_ring_cursor_{};
+    // r52a zero-copy put: pool de buffers readback adotados pelo
+    // stash (owner deleter desmapeia e devolve aqui; alocacao do
+    // anel reusa antes de vkAllocateMemory). Shutdown limpa o stash
+    // e destroi o pool com o device vivo.
+    struct R52AdoptPool {
+        VkDevice device{VK_NULL_HANDLE};
+        struct Buf {
+            VkBuffer buffer{VK_NULL_HANDLE};
+            VkDeviceMemory memory{VK_NULL_HANDLE};
+            VkDeviceSize size{};
+        };
+        std::vector<Buf> free_bufs;
+        uint64_t adopted = 0, reused = 0, returned = 0, destroyed = 0;
+        ~R52AdoptPool() {
+            if (!device) return;
+            for (auto& b : free_bufs) {
+                if (b.buffer) vkDestroyBuffer(device, b.buffer, nullptr);
+                if (b.memory) vkFreeMemory(device, b.memory, nullptr);
+            }
+        }
+    };
+    std::shared_ptr<R52AdoptPool> r52_pool_;
     bool ensure_async_slots(std::string& error);
     bool wait_async_slot(uint32_t index);
     bool drain_async();

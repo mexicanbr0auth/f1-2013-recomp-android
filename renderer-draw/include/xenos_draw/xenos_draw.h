@@ -337,6 +337,16 @@ struct TextureLevelRgba8 {
   uint32_t level = 0;
   uint32_t width = 0, height = 0;
   std::vector<uint8_t> rgba;  // width*height*4, canais = componentes x,y,z,w
+  // r52a zero-copy put: nivel adotado de buffer externo (readback Vk
+  // mapeado do anel de resolve) sem memcpy p/ rgba. ext_owner mantem
+  // o buffer vivo (deleter desmapeia/devolve ao pool); rgba fica
+  // vazio. Consumidor DEVE usar data()/size(), nao rgba direto.
+  const uint8_t* ext_data = nullptr;
+  size_t ext_size = 0;
+  std::shared_ptr<void> ext_owner;
+  const uint8_t* data() const { return ext_data ? ext_data : rgba.data(); }
+  size_t size() const { return ext_data ? ext_size : rgba.size(); }
+  bool empty() const { return size() == 0; }
 };
 struct DecodedTextureRgba8 {
   // Níveis presentes em memória guest, em ordem crescente de level.
@@ -394,6 +404,13 @@ class ResolveStash {
     const uint8_t* pixels = nullptr;      // readback host, w*h*4
     bool src_bgra = false;    // ordem dos canais do readback
     bool guest_synced = true; // pack guest deste retangulo vai acontecer
+    // r52a: adocao zero-copy (so full-cover x=y=0,w=pitch,h=height):
+    // adopt_data == pixels, adopt_owner transfere a posse do buffer
+    // mapeado p/ a entrada; sem memcpy. Rollback F1_R52_PUT_ZC=0 no
+    // chamador (nao oferece adocao) ou aqui (ignora e copia).
+    std::shared_ptr<void> adopt_owner;
+    const uint8_t* adopt_data = nullptr;
+    size_t adopt_size = 0;
   };
   struct Stats {
     uint64_t put = 0, put_reject = 0, hit = 0, miss_no_entry = 0,
@@ -417,6 +434,9 @@ class ResolveStash {
              pending_overflow = 0;
     // r50a: censo do scan de sync/invalidate (entradas visitadas).
     uint64_t sync_scan_calls = 0, sync_scan_visited = 0;
+    // r52a: puts adotados zero-copy + materializacoes (banda parcial
+    // ou flip R/B sobre nivel adotado volta p/ rgba com memcpy).
+    uint64_t adopt_put = 0, adopt_px = 0, adopt_materialize = 0;
   };
   using WriteGuest =
       std::function<bool(uint32_t, std::span<const std::byte>)>;
@@ -447,6 +467,16 @@ class ResolveStash {
   uint64_t bytes() const { return bytes_; }
   // r50a: ha entrada dirty (guest stale) p/ sync_overlapping?
   bool has_dirty() const { return dirty_count_ > 0; }
+  // r52a: shutdown da integracao (antes de destruir device/pool):
+  // sincroniza dirty e solta entradas (owners adotados devolvem os
+  // buffers ao pool enquanto o device ainda vive).
+  void clear_sync() {
+    for (auto& [dest, e] : map_)
+      if (e.guest_dirty) (void)sync_entry(e);
+    map_.clear();
+    bytes_ = 0;
+    dirty_count_ = 0;
+  }
   static bool r50_stash_fast() {
     static const bool on = [] {
       const char* e = std::getenv("F1_R50_STASH_FAST");
@@ -529,9 +559,39 @@ class ResolveStash {
     }();
     const auto t0 = diag ? std::chrono::steady_clock::now()
                          : std::chrono::steady_clock::time_point{};
-    uint8_t* dst_base = e.decoded->levels[0].rgba.data();
     const bool identity = (p.src_bgra != p.swap);
     const bool want_rb = rbflag && !identity;
+    // r52a zero-copy: adocao so full-cover com buffer >= nivel; os
+    // bytes adotados estao na ordem do readback, mesma semantica do
+    // memcpy rbflag (want_rb marca a ordem). Sem rbflag a ordem
+    // legada exige troca R/B = nao adota (copia com SWAR).
+    static const bool put_zc = [] {
+      const char* e2 = std::getenv("F1_R52_PUT_ZC");
+      return !e2 || std::strcmp(e2, "0") != 0;
+    }();
+    const bool adopt = put_zc && rbflag && p.adopt_owner &&
+                       p.adopt_data == p.pixels && p.x == 0 && p.y == 0 &&
+                       p.w == p.pitch && p.h == p.height &&
+                       p.adopt_size >= size_t(p.pitch) * p.height * 4;
+    auto& level0 = e.decoded->levels[0];
+    if (!adopt && level0.ext_data) {
+      // Banda parcial/flip sobre nivel adotado: materializa p/ rgba
+      // (memcpy 1x) e solta o owner. Full-cover sem adocao tambem
+      // cai aqui (sobrescreve tudo: so precisa do buffer, sem copia
+      // do conteudo velho).
+      const size_t need_bytes = size_t(p.pitch) * p.height * 4;
+      const bool full = p.x == 0 && p.y == 0 && p.w == p.pitch &&
+                        p.h == p.height;
+      level0.rgba.assign(need_bytes, 0);
+      if (!full && e.covered_px > 0)
+        std::memcpy(level0.rgba.data(), level0.ext_data,
+                    std::min(level0.ext_size, need_bytes));
+      level0.ext_data = nullptr;
+      level0.ext_size = 0;
+      level0.ext_owner.reset();
+      ++stats_.adopt_materialize;
+    }
+    uint8_t* dst_base = level0.rgba.data();
     if (!e.rb_set) {
       e.rb_swapped = want_rb;
       e.rb_set = true;
@@ -539,8 +599,11 @@ class ResolveStash {
       // Ordem mudou sem reset (src_bgra novo; swap muda reseta a
       // entrada acima): materializa o buffer existente trocando R/B
       // in-place (zeros nao cobertos seguem zero). Raro/never no
-      // caminho quente (formato RT fixo por device).
-      if (e.covered_px > 0) {
+      // caminho quente (formato RT fixo por device). Nivel adotado
+      // ja foi materializado acima (adopt=false neste put) ou sera
+      // substituido inteiro (adopt=true: conteudo velho descartado,
+      // sem flip).
+      if (!adopt && e.covered_px > 0) {
         uint8_t* b = dst_base;
         const size_t n = size_t(p.pitch) * p.height;
         for (size_t i = 0; i < n; ++i) std::swap(b[i * 4], b[i * 4 + 2]);
@@ -578,7 +641,19 @@ class ResolveStash {
       }
       e.pending_rects.push_back({p.x, p.y, p.w, p.h});
     }
-    for (uint32_t row = 0; row < p.h; ++row) {
+    if (adopt) {
+      // Zero-copy: troca o nivel pelo buffer do readback; rgba velho
+      // libera a capacidade (owner anterior, se havia, volta ao pool
+      // no reset). Cobertura/censo/dirty seguem o caminho comum.
+      level0.rgba.clear();
+      level0.rgba.shrink_to_fit();
+      level0.ext_data = p.adopt_data;
+      level0.ext_size = size_t(p.pitch) * p.height * 4;
+      level0.ext_owner = p.adopt_owner;
+      ++stats_.adopt_put;
+      stats_.adopt_px += uint64_t(p.w) * p.h;
+    }
+    for (uint32_t row = 0; !adopt && row < p.h; ++row) {
       const uint8_t* src = p.pixels + size_t(row) * p.w * 4;
       uint8_t* dst = dst_base + (size_t(p.y + row) * p.pitch + p.x) * 4;
       if (identity || rbflag) {
@@ -650,7 +725,7 @@ class ResolveStash {
             "full_px=%llu identity_px=%llu dead_overwrite_px=%llu "
             "dead_drop_px=%llu dead_put_full=%llu consumed_hit_px=%llu "
             "consumed_sync_px=%llu consumed_mismatch_px=%llu "
-            "pending_overflow=%llu\n",
+            "pending_overflow=%llu adopt=%llu/%llu materialize=%llu\n",
             rbflag ? 1 : 0, (unsigned long long)(stats_.put + 1),
             (unsigned long long)stats_.put_px,
             (unsigned long long)stats_.put_full_px,
@@ -661,7 +736,10 @@ class ResolveStash {
             (unsigned long long)stats_.consumed_hit_px,
             (unsigned long long)stats_.consumed_sync_px,
             (unsigned long long)stats_.consumed_mismatch_px,
-            (unsigned long long)stats_.pending_overflow);
+            (unsigned long long)stats_.pending_overflow,
+            (unsigned long long)stats_.adopt_put,
+            (unsigned long long)stats_.adopt_px,
+            (unsigned long long)stats_.adopt_materialize);
     }
     e.complete = e.covered_px >= uint64_t(p.pitch) * p.height;
     e.generation = ++generation_counter_;
@@ -939,7 +1017,7 @@ class ResolveStash {
   bool sync_entry(Entry& e, int cause = 2) {
     if (!e.guest_dirty) return true;
     if (!writer_) { ++stats_.sync_fail; return false; }
-    const uint8_t* base = e.decoded->levels[0].rgba.data();
+    const uint8_t* base = e.decoded->levels[0].data();  // r52a ext ou rgba
     for (const auto& r : e.dirty_rects) {
       const uint32_t x = r[0], y = r[1], w = r[2], h = r[3];
       auto word_at = [&](uint32_t px, uint32_t py) {

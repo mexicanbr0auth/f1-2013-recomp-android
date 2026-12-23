@@ -109,7 +109,8 @@ int main() {
       // r48: rb_swapped = decoded em ordem do readback; trocando R/B
       // volta a equivalencia byte a byte com o decode guest. Sem
       // rbflag (rollback) rb_swapped=0 e a equivalencia e direta.
-      auto stash_rgba = hit.decoded->levels[0].rgba;
+      auto& lvl0 = hit.decoded->levels[0];
+      std::vector<uint8_t> stash_rgba(lvl0.data(), lvl0.data() + lvl0.size());
       if (hit.rb_swapped)
         for (size_t i = 0; i < stash_rgba.size(); i += 4)
           std::swap(stash_rgba[i], stash_rgba[i + 2]);
@@ -247,6 +248,66 @@ int main() {
     CHECK(stash.put_rect(put(DEST, W, H, 0, 0, W, H, pixels.data())), "c3");
     CHECK(stash.stats().dead_overwrite_px == uint64_t(W) * H,
           "censo sem morto pos-hit");
+  }
+
+  // r52a zero-copy adopt: full-cover adota buffer externo sem copia;
+  // lookup/sync leem do ext; banda parcial materializa; rollback
+  // F1_R52_PUT_ZC=0 ignora adocao e copia (owner nao consumido).
+  {
+    ResolveStash stash; stash.set_mode_for_test(2);
+    std::map<uint32_t, uint8_t> guest;
+    stash.set_writer([&](uint32_t addr, std::span<const std::byte> data) {
+      for (size_t i = 0; i < data.size(); ++i)
+        guest[addr + uint32_t(i)] = uint8_t(data[i]);
+      return true;
+    });
+    auto buf = std::make_shared<std::vector<uint8_t>>(pixels);
+    auto pr = put(DEST, W, H, 0, 0, W, H, buf->data(), false, false, false);
+    pr.adopt_owner = buf;
+    pr.adopt_data = buf->data();
+    pr.adopt_size = buf->size();
+    CHECK(stash.put_rect(pr), "adopt put");
+    const bool zc_off = [] {
+      const char* e = std::getenv("F1_R52_PUT_ZC");
+      const char* r = std::getenv("F1_R48_STASH_RBFLAG");
+      return (e && std::strcmp(e, "0") == 0) ||
+             (r && std::strcmp(r, "0") == 0);  // sem rbflag nao adota
+    }();
+    CHECK(stash.stats().adopt_put == (zc_off ? 0u : 1u), "adopt census");
+    ResolveStash::Hit hit; int reason;
+    CHECK(stash.lookup(fetch(DEST, W, H), hit, reason), "adopt hit");
+    auto& al = hit.decoded->levels[0];
+    {
+      std::vector<uint8_t> expect(al.data(), al.data() + al.size());
+      const char* r = std::getenv("F1_R48_STASH_RBFLAG");
+      if (r && std::strcmp(r, "0") == 0)
+        for (size_t i = 0; i < expect.size(); i += 4)
+          std::swap(expect[i], expect[i + 2]);
+      // rbflag on: decoded=readback=pixels (rb_swapped so marca).
+      // rbflag off: decoded trocado na copia; volta = pixels.
+      CHECK(expect == pixels, "adopt bytes == pixels (modulo rb)");
+    }
+    if (!zc_off) CHECK(al.rgba.empty() && al.ext_data == buf->data(),
+                       "adopt sem copia (ext)");
+    CHECK(stash.sync_dest(DEST), "adopt sync");
+    CHECK(guest == pack_guest(DEST, W, pixels, W, H, false,
+                              Endian::k8in32),
+          "adopt sync == pack");
+    // Banda parcial sobre adotado: materializa e sobrescreve a banda.
+    auto band = make_pixels(W, 32, 99);
+    CHECK(stash.put_rect(put(DEST, W, H, 0, 0, W, 32, band.data(), false,
+                             false, false)),
+          "banda pos-adopt");
+    if (!zc_off) CHECK(stash.stats().adopt_materialize == 1,
+                       "materialize census");
+    CHECK(stash.lookup(fetch(DEST, W, H), hit, reason), "hit pos-banda");
+    auto& bl = hit.decoded->levels[0];
+    if (!zc_off)
+      CHECK(std::memcmp(bl.data(), band.data(), band.size()) == 0 &&
+                std::memcmp(bl.data() + band.size(),
+                            pixels.data() + band.size(),
+                            pixels.size() - band.size()) == 0,
+            "banda + resto adotado preservados");
   }
 
   if (failures == 0) std::printf("resolve_stash_test PASS\n");

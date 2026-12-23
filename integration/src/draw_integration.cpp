@@ -493,6 +493,8 @@ bool DrawIntegration::attach(DrawIntegrationConfig config, std::string& error) {
     // backend, put_rect no sink_resolve). Writer = write_guest p/ sync
     // preguicoso do modo 2 (mismatch/evict/overlap).
     stash_ = std::make_shared<xenos_draw::ResolveStash>();
+    r52_pool_ = std::make_shared<R52AdoptPool>();  // r52a
+    r52_pool_->device = config_.device;
     if (config_.write_guest) stash_->set_writer(config_.write_guest);
     // Rodada34 frente A: fetch/sync/invalidate sobre o dest do resolve
     // diferido completa o pendente antes de ler stash/guest.
@@ -601,6 +603,18 @@ void DrawIntegration::shutdown() {
         std::lock_guard frame_lock(shared.mutex);
         (void)complete_pending_resolve("shutdown");
         (void)flush_batch("shutdown");
+        // r52a: solta owners adotados (buffers voltam ao pool) e
+        // destroi o pool com o device ainda vivo.
+        if (stash_) stash_->clear_sync();
+        if (r52_pool_ && config_.device) {
+            for (auto& b : r52_pool_->free_bufs) {
+                if (b.buffer) vkDestroyBuffer(config_.device, b.buffer, nullptr);
+                if (b.memory) vkFreeMemory(config_.device, b.memory, nullptr);
+            }
+            r52_pool_->free_bufs.clear();
+            r52_pool_->device = VK_NULL_HANDLE;
+        }
+        r52_pool_.reset();
         // Nenhum blit novo pode referenciar o RT depois daqui; blits já
         // submetidos na mesma queue terminam com o wait idle abaixo.
         shared.image = VK_NULL_HANDLE;
@@ -1766,8 +1780,8 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                 const uint8_t* rgba = nullptr;
                 size_t rgba_n = 0;
                 if (!levels->empty()) {
-                    rgba = (*levels)[0].rgba.data();
-                    rgba_n = (*levels)[0].rgba.size();
+                    rgba = (*levels)[0].data();  // r52a ext/rgba
+                    rgba_n = (*levels)[0].size();
                 } else if (!t.rgba.empty()) {
                     rgba = t.rgba.data(); rgba_n = t.rgba.size();
                 }
@@ -2487,14 +2501,19 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
             // Rodada19: caminho com cache entrega cadeia compartilhada
             // (tex.decoded), rgba vazio; diag lê o nível frontal dela.
             static const std::vector<uint8_t> kEmpty;
-            const std::vector<uint8_t>& rgba =
-                (tex.decoded && !tex.decoded->levels.empty())
-                    ? tex.decoded->levels.front().rgba
-                    : (tex.rgba.empty() ? kEmpty : tex.rgba);
+            const uint8_t* rgba_ptr = kEmpty.data();
+            size_t rgba_n = 0;
+            if (tex.decoded && !tex.decoded->levels.empty()) {
+                rgba_ptr = tex.decoded->levels.front().data();
+                rgba_n = tex.decoded->levels.front().size();
+            } else if (!tex.rgba.empty()) {
+                rgba_ptr = tex.rgba.data();
+                rgba_n = tex.rgba.size();
+            }
             uint64_t nonzero = 0, sum = 0, alpha_nz = 0, alpha_sum = 0;
-            for (size_t i = 0; i < rgba.size(); ++i) {
-                nonzero += rgba[i] != 0; sum += rgba[i];
-                if (i % 4 == 3) { alpha_nz += rgba[i] != 0; alpha_sum += rgba[i]; }
+            for (size_t i = 0; i < rgba_n; ++i) {
+                nonzero += rgba_ptr[i] != 0; sum += rgba_ptr[i];
+                if (i % 4 == 3) { alpha_nz += rgba_ptr[i] != 0; alpha_sum += rgba_ptr[i]; }
             }
             n += std::snprintf(buf + n, sizeof(buf) - n,
                 " tex%u(base=0x%08x fmt=%u %ux%u pitch=%u tiled=%d "
@@ -2503,11 +2522,11 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                 tex.binding, tc.base_address, tc.format, tc.width,
                 tc.height, tc.pitch_pixels, tc.tiled ? 1 : 0,
                 uint32_t(tc.endian), tc.swizzle,
-                (unsigned long long)nonzero, rgba.size(),
-                rgba.empty() ? 0.0 : double(sum) / double(rgba.size()),
+                (unsigned long long)nonzero, rgba_n,
+                rgba_n == 0 ? 0.0 : double(sum) / double(rgba_n),
                 (unsigned long long)alpha_nz,
-                rgba.size() < 4 ? 0.0
-                                : double(alpha_sum) / double(rgba.size() / 4));
+                rgba_n < 4 ? 0.0
+                                : double(alpha_sum) / double(rgba_n / 4));
             if (n >= int(sizeof(buf)) - 256) break;
         }
         log_line(buf);
@@ -2774,6 +2793,27 @@ bool DrawIntegration::lazy_put_on() const {
     }();
     return env_on && defer_resolve_on() && !coalesce_resolve_on();
 }
+
+// r52c frente C: fix do reset-pending do sync cmd no resolve lazy
+// (default ON no candidato; F1_R52C_SYNC_CMD_FIX=0 = legado sync
+// unico, p/ A/B mesmo binario) + diag fatal-free: conta resets do
+// cmd de resolve com copia lazy anterior ainda pending (fence nao
+// sinalizada) no momento do vkResetCommandBuffer.
+static bool r52c_sync_cmd_fix_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R52C_SYNC_CMD_FIX");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+// Integrador r52: contador so sob F1_DIAG_TIMING (vkGetFenceStatus
+// por entrada in_use a cada resolve lazy nao paga no device).
+static bool r52c_diag_on() {
+    static const bool on = std::getenv("F1_DIAG_TIMING") != nullptr;
+    return on;
+}
+static uint64_t& r52c_reset_pending_n() { static uint64_t n = 0; return n; }
+static uint64_t& r52c_reset_total_n() { static uint64_t n = 0; return n; }
 
 void DrawIntegration::reap_dropped_ring() {
     for (size_t i = 0; i < resolve_ring_.size(); ++i) {
@@ -3321,12 +3361,29 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                     vkDestroyBuffer(config_.device, entry.buffer, nullptr);
                 if (entry.memory)
                     vkFreeMemory(config_.device, entry.memory, nullptr);
+                // r52c: preservar o cmd proprio da entrada (morre
+                // com o command_pool_ no shutdown; resetar o handle
+                // vazaria 1 cmd buffer por grow).
+                VkCommandBuffer keep_cmd = entry.cmd;
                 entry = ResolveRingEntry{};
+                entry.cmd = keep_cmd;
+                // r52a: reusa buffer devolvido pelo stash adotado.
+                if (r52_pool_)
+                    for (size_t i = 0; i < r52_pool_->free_bufs.size(); ++i)
+                        if (r52_pool_->free_bufs[i].size >= need) {
+                            entry.buffer = r52_pool_->free_bufs[i].buffer;
+                            entry.memory = r52_pool_->free_bufs[i].memory;
+                            entry.size = r52_pool_->free_bufs[i].size;
+                            r52_pool_->free_bufs.erase(
+                                r52_pool_->free_bufs.begin() + ptrdiff_t(i));
+                            ++r52_pool_->reused;
+                            break;
+                        }
                 VkBufferCreateInfo bci{};
                 bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
                 bci.size = need;
                 bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                entry_ok =
+                entry_ok = entry.buffer != VK_NULL_HANDLE ||
                     vkCreateBuffer(config_.device, &bci, nullptr,
                                    &entry.buffer) == VK_SUCCESS;
                 VkMemoryRequirements req{};
@@ -3348,7 +3405,7 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                             mem_type = i;
                     entry_ok = mem_type != UINT32_MAX;
                 }
-                if (entry_ok) {
+                if (entry_ok && !entry.memory) {
                     VkMemoryAllocateInfo mai{};
                     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
                     mai.allocationSize = req.size;
@@ -3359,7 +3416,7 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                         vkBindBufferMemory(config_.device, entry.buffer,
                                            entry.memory, 0) == VK_SUCCESS;
                 }
-                if (entry_ok) entry.size = need;
+                if (entry_ok && entry.size < need) entry.size = need;
             }
             if (entry_ok &&
                 renderer_.record_resolve_copy(
@@ -3477,11 +3534,24 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
             entry.buffer = VK_NULL_HANDLE;
             entry.memory = VK_NULL_HANDLE;
             entry.size = 0;
+            // r52a: reusa buffer devolvido pelo stash adotado.
+            if (r52_pool_)
+                for (size_t i = 0; i < r52_pool_->free_bufs.size(); ++i)
+                    if (r52_pool_->free_bufs[i].size >= readback_bytes) {
+                        entry.buffer = r52_pool_->free_bufs[i].buffer;
+                        entry.memory = r52_pool_->free_bufs[i].memory;
+                        entry.size = r52_pool_->free_bufs[i].size;
+                        r52_pool_->free_bufs.erase(
+                            r52_pool_->free_bufs.begin() + ptrdiff_t(i));
+                        ++r52_pool_->reused;
+                        break;
+                    }
             VkBufferCreateInfo bci{};
             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
             bci.size = readback_bytes;
             bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            if (vkCreateBuffer(config_.device, &bci, nullptr,
+            if (!entry.buffer &&
+                vkCreateBuffer(config_.device, &bci, nullptr,
                                &entry.buffer) != VK_SUCCESS)
                 return gate("r48 lazy vkCreateBuffer(readback)");
             VkMemoryRequirements req;
@@ -3504,12 +3574,13 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
             mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
             mai.allocationSize = req.size;
             mai.memoryTypeIndex = mem_type;
-            if (vkAllocateMemory(config_.device, &mai, nullptr,
-                                 &entry.memory) != VK_SUCCESS ||
-                vkBindBufferMemory(config_.device, entry.buffer,
-                                   entry.memory, 0) != VK_SUCCESS)
+            if (!entry.memory &&
+                (vkAllocateMemory(config_.device, &mai, nullptr,
+                                  &entry.memory) != VK_SUCCESS ||
+                 vkBindBufferMemory(config_.device, entry.buffer,
+                                    entry.memory, 0) != VK_SUCCESS))
                 return gate("r48 lazy vkAllocateMemory(readback)");
-            entry.size = readback_bytes;
+            if (entry.size < readback_bytes) entry.size = readback_bytes;
         }
         if (!entry.fence) {
             VkFenceCreateInfo fci{};
@@ -3518,6 +3589,16 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
             if (vkCreateFence(config_.device, &fci, nullptr,
                               &entry.fence) != VK_SUCCESS)
                 return gate("r48 lazy vkCreateFence");
+        }
+        if (r52c_sync_cmd_fix_on() && !entry.cmd) {
+            VkCommandBufferAllocateInfo cai{};
+            cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cai.commandPool = command_pool_;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            if (vkAllocateCommandBuffers(config_.device, &cai,
+                                         &entry.cmd) != VK_SUCCESS)
+                return gate("r52c vkAllocateCommandBuffers(resolve)");
         }
         entry.in_use = true;
         entry.dropped = false;
@@ -3582,29 +3663,68 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
         }
         if (tf0) resolve_timing().flush_ns += uint64_t(now_ns() - tf0);
     }
-    if (vkResetCommandBuffer(command_buffer_, 0) != VK_SUCCESS)
+    // r52c: copia lazy grava no cmd da propria entrada do anel
+    // (fix ON); legado/fallback usa o sync unico.
+    VkCommandBuffer resolve_cmd = command_buffer_;
+    if (lazy && r52c_sync_cmd_fix_on() &&
+        resolve_ring_[uint32_t(lazy_idx)].cmd)
+        resolve_cmd = resolve_ring_[uint32_t(lazy_idx)].cmd;
+    if (lazy && r52c_diag_on()) {
+        // Diag: alguma copia lazy anterior ainda pending neste
+        // reset? No legado isso e reset de cmd em pending state.
+        uint32_t pending = 0;
+        for (size_t i = 0; i < resolve_ring_.size(); ++i) {
+            const auto& e = resolve_ring_[i];
+            if (int32_t(i) == lazy_idx || !e.in_use || !e.fence)
+                continue;
+            if (i < 32 && r49().ring_coalesced[i]) continue;
+            if (vkGetFenceStatus(config_.device, e.fence) != VK_SUCCESS)
+                ++pending;
+        }
+        ++r52c_reset_total_n();
+        if (pending && resolve_cmd == sync_command_buffer_) {
+            ++r52c_reset_pending_n();
+            if (r52c_reset_pending_n() <= 5 ||
+                r52c_reset_pending_n() % 100 == 0)
+                std::fprintf(stderr,
+                    "R52C_SYNC_RESET_PENDING n=%llu total=%llu "
+                    "pending=%u rendered=%llu\n",
+                    (unsigned long long)r52c_reset_pending_n(),
+                    (unsigned long long)r52c_reset_total_n(), pending,
+                    (unsigned long long)draws_rendered_);
+        } else if (r52c_reset_total_n() % 1000 == 0) {
+            std::fprintf(stderr,
+                "R52C_SYNC_RESET_OK total=%llu pending_n=%llu "
+                "fix=%d rendered=%llu\n",
+                (unsigned long long)r52c_reset_total_n(),
+                (unsigned long long)r52c_reset_pending_n(),
+                int(resolve_cmd != sync_command_buffer_),
+                (unsigned long long)draws_rendered_);
+        }
+    }
+    if (vkResetCommandBuffer(resolve_cmd, 0) != VK_SUCCESS)
         return gate("vkResetCommandBuffer(resolve)");
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(command_buffer_, &begin) != VK_SUCCESS)
+    if (vkBeginCommandBuffer(resolve_cmd, &begin) != VK_SUCCESS)
         return gate("vkBeginCommandBuffer(resolve)");
     VkBufferImageCopy buffer_copy{};
     buffer_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     buffer_copy.imageOffset = {src_x, src_y, 0};
     buffer_copy.imageExtent = {src_w, src_h, 1};
     vkCmdCopyImageToBuffer(
-        command_buffer_, src_mrt.color_images[source],
+        resolve_cmd, src_mrt.color_images[source],
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         lazy ? resolve_ring_[uint32_t(lazy_idx)].buffer
              : resolve_readback_,
         1, &buffer_copy);
-    VkResult result = vkEndCommandBuffer(command_buffer_);
+    VkResult result = vkEndCommandBuffer(resolve_cmd);
     if (result == VK_SUCCESS) {
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &command_buffer_;
+        submit.pCommandBuffers = &resolve_cmd;
         VkFence submit_fence =
             lazy ? resolve_ring_[uint32_t(lazy_idx)].fence : fence_;
         (void)vkResetFences(config_.device, 1, &submit_fence);
@@ -3830,6 +3950,8 @@ bool DrawIntegration::complete_one_pending_resolve(
             // pack guest (byte-identico); modo 2 pula o pack se o put
             // couber (guest sincroniza preguicoso em mismatch/evict).
             bool stash_skip_pack = false;
+            bool r52_adopted = false;  // r52a: buffer do anel adotado
+            std::shared_ptr<void> r52_owner_keep;  // vive ate pos-pack
             if (stash_ && stash_->mode() != 0 && copy_height != 0) {
                 const int64_t tst0 = diag_timing() ? now_ns() : 0;
                 xenos_draw::ResolveStash::PutRect put;
@@ -3847,7 +3969,58 @@ bool DrawIntegration::complete_one_pending_resolve(
                 put.pixels = pixels;
                 put.src_bgra = bgra;
                 put.guest_synced = stash_->mode() == 1;
+                // r52a zero-copy put consumido: full-cover do anel
+                // transfere o buffer mapeado p/ o stash (sem memcpy
+                // readback->decoded; upload le do mapeado). Owner
+                // deleter desmapeia e devolve ao pool p/ reuso no
+                // anel. Rollback F1_R52_PUT_ZC=0 (copia legada).
+                // Modo1 (pack depois) tambem adota: pack le pixels
+                // do mesmo mapeado antes do fim da completion.
+                static const bool r52_put_zc = [] {
+                    const char* e = std::getenv("F1_R52_PUT_ZC");
+                    return !e || std::strcmp(e, "0") != 0;
+                }();
+                if (r52_put_zc && r52_pool_ && pr.ring_idx >= 0 &&
+                    pr.ring_idx < int32_t(resolve_ring_.size()) &&
+                    dest_x == 0 && dest_y == 0 && src_w == dest_pitch &&
+                    src_h == copy_height) {
+                    auto& ring = resolve_ring_[uint32_t(pr.ring_idx)];
+                    if (ring.buffer && ring.memory == readback_memory &&
+                        ring.size >= VkDeviceSize(src_w) * src_h * 4) {
+                        auto pool = r52_pool_;
+                        VkBuffer buf = ring.buffer;
+                        VkDeviceMemory mem = ring.memory;
+                        VkDeviceSize buf_size = ring.size;
+                        VkDevice dev = config_.device;
+                        r52_owner_keep = std::shared_ptr<void>(
+                            reinterpret_cast<void*>(uintptr_t(1)),
+                            [pool, buf, mem, buf_size, dev](void*) {
+                                vkUnmapMemory(dev, mem);
+                                if (pool->device == dev &&
+                                    pool->free_bufs.size() < 8) {
+                                    pool->free_bufs.push_back(
+                                        {buf, mem, buf_size});
+                                    ++pool->returned;
+                                } else {
+                                    vkDestroyBuffer(dev, buf, nullptr);
+                                    vkFreeMemory(dev, mem, nullptr);
+                                    ++pool->destroyed;
+                                }
+                            });
+                        put.adopt_owner = r52_owner_keep;
+                        put.adopt_data = pixels;
+                        put.adopt_size = size_t(src_w) * src_h * 4;
+                        ring.buffer = VK_NULL_HANDLE;
+                        ring.memory = VK_NULL_HANDLE;
+                        ring.size = 0;
+                        r52_adopted = true;
+                        ++r52_pool_->adopted;
+                    }
+                }
                 const bool put_ok = stash_->put_rect(put);
+                // Put recusado: r52_owner_keep segura o mapeado ate
+                // depois do pack (modo1 le pixels); solta no unmap
+                // abaixo e o deleter devolve o buffer ao pool.
                 if (tst0) {
                     resolve_timing().stash_ns +=
                         uint64_t(now_ns() - tst0);
@@ -4099,7 +4272,9 @@ bool DrawIntegration::complete_one_pending_resolve(
                 }
                 flush_segment();
             }
-            vkUnmapMemory(config_.device, readback_memory);
+            if (!r52_adopted)
+                vkUnmapMemory(config_.device, readback_memory);
+            r52_owner_keep.reset();  // adotado: stash segura; recusado: deleter
         }
     }
     if (tpack0)

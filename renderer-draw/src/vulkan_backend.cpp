@@ -1307,6 +1307,45 @@ struct VulkanDrawRenderer::Impl {
     }();
     return on;
   }
+  // r52b: scratch 224-256MB (r51b census) = cap por slot dobrando
+  // (4->8->16->32MB) x slots tocados, sem teto; cursor maximo por
+  // batch ~29MB (scratch_max_mb r51int) e UBO consumindo 8KB/draw
+  // no cursor mesmo com sparse (~60 vec4 escritos). Tres cortes:
+  // (a) range/cursor do UBO por maior slot usado (quantizado 1KB,
+  //     bool_loop/dynamic = cheio), (b) grow fino (+25%/need*1,25
+  //     arredondado 1MB em vez de dobrar), (c) teto por slot
+  //     (default 32MB): acima dele o suballoc vira buffer overflow
+  //     exato transiente (retired, liberado no reset pos-fence),
+  //     nao crescimento permanente do slot. Rollbacks:
+  //     F1_R52_UBO_RANGE=0, F1_R52_SCRATCH_GROW=0 (dobra legado),
+  //     F1_R52_SCRATCH_CEIL_MB=0 (sem teto).
+  static bool r52_ubo_range_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R52_UBO_RANGE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r52_scratch_grow_fine() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R52_SCRATCH_GROW");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static VkDeviceSize r52_scratch_ceil() {
+    static const VkDeviceSize ceil = [] {
+      const char* e = std::getenv("F1_R52_SCRATCH_CEIL_MB");
+      long v = e ? std::atol(e) : 32;
+      if (v < 0) v = 0;
+      if (v > 1024) v = 1024;
+      return VkDeviceSize(v) << 20;
+    }();
+    return ceil;
+  }
+  uint64_t r52_ubo_range_B = 0, r52_ubo_range_n = 0,
+           r52_ubo_full_n = 0, r52_overflow_n = 0,
+           r52_overflow_B = 0, r52_grows_fine = 0;
   struct CachedBuf {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -2169,6 +2208,7 @@ struct VulkanDrawRenderer::Impl {
     VkBuffer buf;
     VkDeviceMemory mem;
     void* mapped;
+    VkDeviceSize cap = 0;  // r52b census
   };
   // Rodada23 integrador: scratch+pool por slot (max 8 batches em voo).
   struct ScratchSlot {
@@ -2176,6 +2216,7 @@ struct VulkanDrawRenderer::Impl {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* mapped = nullptr;
     VkDeviceSize cap = 0, cursor = 0;
+    VkDeviceSize cursor_peak = 0;  // r52b census
     VkDescriptorPool pool = VK_NULL_HANDLE;
     uint32_t pool_max_sets = 0;
     // Rodada41: sets alocados do pool do slot desde o ultimo reset;
@@ -2231,10 +2272,71 @@ struct VulkanDrawRenderer::Impl {
       sl.cap = sl.cursor = 0;
     }
   }
+  // r52b: buffer host-visible/coherent mapeado avulso (overflow).
+  bool make_mapped_buffer(VkDeviceSize size, VkBuffer& buf,
+                          VkDeviceMemory& mem, void*& mapped,
+                          std::string& error) {
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (!vk_ok(vkCreateBuffer(device, &info, nullptr, &buf),
+               "vkCreateBuffer(scratch-overflow)", error))
+      return false;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buf, &req);
+    const uint32_t type = find_memory(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) {
+      vkDestroyBuffer(device, buf, nullptr);
+      error = "scratch-overflow: sem memoria host-visible/coherent";
+      return false;
+    }
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    if (!vk_ok(vkAllocateMemory(device, &alloc, nullptr, &mem),
+               "vkAllocateMemory(scratch-overflow)", error)) {
+      vkDestroyBuffer(device, buf, nullptr);
+      return false;
+    }
+    if (!vk_ok(vkBindBufferMemory(device, buf, mem, 0),
+               "vkBindBufferMemory(scratch-overflow)", error)) {
+      vkDestroyBuffer(device, buf, nullptr);
+      vkFreeMemory(device, mem, nullptr);
+      return false;
+    }
+    if (!vk_ok(vkMapMemory(device, mem, 0, size, 0, &mapped),
+               "vkMapMemory(scratch-overflow)", error)) {
+      vkDestroyBuffer(device, buf, nullptr);
+      vkFreeMemory(device, mem, nullptr);
+      return false;
+    }
+    return true;
+  }
   bool scratch_grow(VkDeviceSize need, std::string& error) {
     ScratchSlot& sl = slot();
     VkDeviceSize cap = sl.cap ? sl.cap : (4ull << 20);
-    while (cap < need) cap *= 2;
+    if (r52_scratch_grow_fine()) {
+      // r52b: dobrar desperdicava ate 2x/slot (cap 176MB p/ cursor
+      // ~29MB). Cresce p/ need*1,25 (headroom p/ resto do batch,
+      // cursor reinicia no grow) ou +25% do cap, arredondado a
+      // 1MB; teto por slot limita o permanente.
+      const VkDeviceSize want_cap = std::max<VkDeviceSize>(
+          need + need / 4, cap + cap / 4);
+      cap = (want_cap + (1ull << 20) - 1) & ~VkDeviceSize((1ull << 20) - 1);
+      const VkDeviceSize ceil = r52_scratch_ceil();
+      if (ceil && cap > ceil) cap = ceil;
+      ++r52_grows_fine;
+    } else {
+      while (cap < need) cap *= 2;
+    }
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = cap;
     info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
@@ -2281,7 +2383,7 @@ struct VulkanDrawRenderer::Impl {
       return false;
     }
     if (sl.buf)
-      sl.retired.push_back({sl.buf, sl.mem, sl.mapped});
+      sl.retired.push_back({sl.buf, sl.mem, sl.mapped, sl.cap});
     sl.buf = buf; sl.mem = mem; sl.mapped = mapped;
     sl.cap = cap; sl.cursor = 0;
     ++scratch_grows;
@@ -2302,6 +2404,27 @@ struct VulkanDrawRenderer::Impl {
     const VkDeviceSize want = std::max<VkDeviceSize>(size, 16);
     const VkDeviceSize off = (sl.cursor + 255) & ~VkDeviceSize(255);
     if (!sl.buf || off + want > sl.cap) {
+      // r52b teto: slot ja no teto (ou alloc unico > teto) nao
+      // cresce permanente — buffer overflow exato, aposentado no
+      // slot e liberado no reset pos-fence (desc cache invalida
+      // junto, mesmo contrato do retired de grow). Batch gigante
+      // isolado nao infla o RSS residente dos proximos.
+      const VkDeviceSize ceil = r52_scratch_ceil();
+      if (ceil && sl.buf && sl.cap >= ceil) {
+        VkBuffer buf;
+        VkDeviceMemory mem;
+        void* mapped = nullptr;
+        if (!make_mapped_buffer(want, buf, mem, mapped, error))
+          return false;
+        if (data && size)
+          std::memcpy(mapped, data, size_t(size));
+        sl.retired.push_back({buf, mem, mapped, want});
+        ++r52_overflow_n;
+        r52_overflow_B += want;
+        ++scratch_allocs;
+        out = {buf, 0, mapped};
+        return true;
+      }
       if (!scratch_grow(off + want, error)) return false;
       return suballoc(size, usage, data, res, out, error);
     }
@@ -2309,6 +2432,7 @@ struct VulkanDrawRenderer::Impl {
       std::memcpy(static_cast<uint8_t*>(sl.mapped) + off, data,
                   size_t(size));
     sl.cursor = off + want;
+    if (sl.cursor > sl.cursor_peak) sl.cursor_peak = sl.cursor;
     ++scratch_allocs;
     out = {sl.buf, off, static_cast<uint8_t*>(sl.mapped) + off};
     return true;
@@ -3429,7 +3553,7 @@ bool VulkanDrawRenderer::record_draw_impl(
   // fora do buffer/zero no caminho integrado).
   const bool uses_bool_loop = draw.vertex_shader.uses_bool_loop_constants ||
                               draw.pixel_shader.uses_bool_loop_constants;
-  const VkDeviceSize ubo_size =
+  VkDeviceSize ubo_size =
       sizeof(draw.alu_constants) +
       (uses_bool_loop ? sizeof(draw.bool_loop_constants) : 0);
   Impl::SubAlloc ubo_buf;
@@ -3441,6 +3565,40 @@ bool VulkanDrawRenderer::record_draw_impl(
     return !e || std::strcmp(e, "0") != 0;
   }();
   if (record_direct && Impl::scratch_on()) {
+    // r52b UBO range: mascara de usados calculada ANTES do suballoc
+    // p/ encolher cursor+range do descriptor ao maior slot lido
+    // (quantizado 1KB p/ nao explodir a chave do desc cache, que ja
+    // inclui ubo_size). bool_loop (offset 8192) ou banco dinamico
+    // = range cheio do banco. Mesma premissa do sparse r51b: slot
+    // fora da mascara nao e lido (dynamic cobre indexacao aL).
+    uint64_t r52_used[8]{};
+    uint32_t r52_used_n = 0;
+    for (int w = 0; w < 4; ++w) {
+      r52_used[w] = draw.vertex_shader.alu_const_dynamic
+                        ? ~0ull : draw.vertex_shader.alu_const_used[w];
+      r52_used[4 + w] = draw.pixel_shader.alu_const_dynamic
+                            ? ~0ull : draw.pixel_shader.alu_const_used[w];
+      r52_used_n += uint32_t(__builtin_popcountll(r52_used[w]) +
+                             __builtin_popcountll(r52_used[4 + w]));
+    }
+    if (Impl::r52_ubo_range_on() && !uses_bool_loop) {
+      int max_slot = -1;
+      for (int w = 7; w >= 0; --w) {
+        if (r52_used[w]) {
+          max_slot = w * 64 + 63 - __builtin_clzll(r52_used[w]);
+          break;
+        }
+      }
+      VkDeviceSize range = VkDeviceSize(max_slot + 1) * 16;
+      range = (range + 1023) & ~VkDeviceSize(1023);
+      if (range < 256) range = 256;
+      if (range < ubo_size) ubo_size = range;
+    }
+    if (rt0) {
+      im.r52_ubo_range_B += ubo_size;
+      ++im.r52_ubo_range_n;
+      if (ubo_size >= sizeof(draw.alu_constants)) ++im.r52_ubo_full_n;
+    }
     if (!im.suballoc(ubo_size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr,
                      res, ubo_buf, error))
       return false;
@@ -3455,16 +3613,8 @@ bool VulkanDrawRenderer::record_draw_impl(
     // Rollback F1_R51_UBO_SPARSE=0 = memcpy legado exato.
     bool r51_sparse_done = false;
     if (Impl::r51_ubo_sparse_on()) {
-      uint64_t used[8]{};
-      uint32_t used_n = 0;
-      for (int w = 0; w < 4; ++w) {
-        used[w] = draw.vertex_shader.alu_const_dynamic
-                      ? ~0ull : draw.vertex_shader.alu_const_used[w];
-        used[4 + w] = draw.pixel_shader.alu_const_dynamic
-                          ? ~0ull : draw.pixel_shader.alu_const_used[w];
-        used_n += uint32_t(__builtin_popcountll(used[w]) +
-                           __builtin_popcountll(used[4 + w]));
-      }
+      const uint64_t* used = r52_used;  // r52b: mascara ja calculada
+      const uint32_t used_n = r52_used_n;
       if (used_n <= 384) {
         for (uint32_t w = 0; w < 8; ++w) {
           uint64_t bits = used[w];
@@ -3484,7 +3634,9 @@ bool VulkanDrawRenderer::record_draw_impl(
       }
     }
     if (!r51_sparse_done) {
-      std::memcpy(dst, draw.alu_constants, sizeof(draw.alu_constants));
+      std::memcpy(dst, draw.alu_constants,
+                  size_t(std::min<VkDeviceSize>(
+                      ubo_size, sizeof(draw.alu_constants))));
       if (rt0) ++im.r51_ubo_full;
     }
     if (uses_bool_loop)
@@ -3923,7 +4075,7 @@ bool VulkanDrawRenderer::record_draw_impl(
       if (levels.empty() || levels[0].level != 0 ||
           levels[0].width != tex.constant.width ||
           levels[0].height != tex.constant.height ||
-          levels[0].rgba.size() !=
+          levels[0].size() !=
               size_t(tex.constant.width) * tex.constant.height * 4) {
         error = "stash: nivel base inconsistente dest=0x" +
                 std::to_string(tex.stash_key);
@@ -3982,12 +4134,12 @@ bool VulkanDrawRenderer::record_draw_impl(
         if (!e.ever_uploaded ||
             e.uploaded_generation != tex.stash_generation) {
           r45_path = Impl::kTexStashUp;
-          r45_bytes = levels[0].rgba.size();
+          r45_bytes = levels[0].size();  // r52a ext/rgba
           im.end_open_rp(cmd);  // transfer fora de render pass
           Impl::SubAlloc staging;
-          if (!im.suballoc(levels[0].rgba.size(),
+          if (!im.suballoc(levels[0].size(),
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           levels[0].rgba.data(), res, staging, error))
+                           levels[0].data(), res, staging, error))
             return false;
           VkImageMemoryBarrier barrier{
               VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -4848,6 +5000,34 @@ bool VulkanDrawRenderer::record_draw_impl(
           (unsigned long long)(im.lazy_ssbo_bytes >> 20),
           (unsigned long long)(im.stash_image_bytes >> 20),
           (unsigned long long)(im.r51_buf_bytes >> 20));
+        uint64_t retired_cap = 0, peak_max = 0;
+        for (const auto& sl : im.scratch_slots) {
+          for (const auto& r : sl.retired) retired_cap += r.cap;
+          peak_max = std::max<uint64_t>(peak_max, sl.cursor_peak);
+        }
+        std::fprintf(stderr,
+          "R52_RECORD draws=%llu scratch[cap_MB=%llu retired_MB=%llu "
+          "cursor_max_MB=%llu peak_MB=%llu grows=%llu fine=%llu "
+          "overflow=%llu/%lluMB] ubo_range[avg_B=%llu full=%llu/%llu] "
+          "desc[hit=%llu miss=%llu inval=%llu entries=%zu]\n",
+          (unsigned long long)im.draw_counter,
+          (unsigned long long)(scratch_cap >> 20),
+          (unsigned long long)(retired_cap >> 20),
+          (unsigned long long)(scratch_cursor_max >> 20),
+          (unsigned long long)(peak_max >> 20),
+          (unsigned long long)im.scratch_grows,
+          (unsigned long long)im.r52_grows_fine,
+          (unsigned long long)im.r52_overflow_n,
+          (unsigned long long)(im.r52_overflow_B >> 20),
+          (unsigned long long)(im.r52_ubo_range_n
+                                   ? im.r52_ubo_range_B / im.r52_ubo_range_n
+                                   : 0),
+          (unsigned long long)im.r52_ubo_full_n,
+          (unsigned long long)im.r52_ubo_range_n,
+          (unsigned long long)im.desc_hit,
+          (unsigned long long)im.desc_miss,
+          (unsigned long long)im.desc_invalidations,
+          im.desc_cache.size());
       }
   }
   return true;
