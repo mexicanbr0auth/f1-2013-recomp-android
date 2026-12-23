@@ -882,6 +882,72 @@ struct DrawBackend::Impl {
   // legado (read+swap; no indice inclui o scan de max).
   uint64_t t_idx_fp_ns = 0, t_idx_copy_ns = 0, t_idx_decode_ns = 0,
            t_attr_fp_ns = 0, t_attr_copy_ns = 0, t_attr_decode_ns = 0;
+  // Rodada54 frente A: attr pequeno (vc<16) era bypass direto p/ o
+  // decode legado: censo r54 21.706 chamadas/150k draws, vc medio
+  // 5,9, attr_decode 428ms (~20us/chamada = read_guest bulk com scan
+  // de alocacoes no runner, nao o decode float). Distintos por
+  // shape+endereco+footprint: 3.588; repeticao 18.118, conteudo
+  // igual 18.103, mudou 15. Fingerprint p/ validar custaria 2
+  // read_guest (~2x o decode), entao a revalidacao e o proprio
+  // re-decode+memcmp a cada janela (16 serves/4096 draws, mesma do
+  // memo r45) e o serve e copia de <=240B. Estavel so apos 1
+  // revalidacao igual; mudou = volatil (decode legado sempre).
+  // Resolve sobreposto evicta (mesma regra conservadora do memo).
+  // Rollback F1_R54_ATTR_SMALL_CACHE=0; verify
+  // F1_R54_ATTR_SMALL_VERIFY=1 re-decodifica em todo serve.
+  static bool r54_attr_small_cache() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_ATTR_SMALL_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r54_attr_small_verify() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_ATTR_SMALL_VERIFY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // Rodada54 frente A: fingerprint 1 amostra/regiao (era inicio+fim,
+  // r39). Censo r54: 19.668 fingerprints/150k draws = 41.652
+  // read_guest (2,12/fp; tex base+mip = ate 4), cada um pagando o
+  // scan de alocacoes do runner (~15-20us) p/ 512B amostrados --
+  // hash_ms/attr_fp/ssbo_fp sao dominados pelo numero de leituras,
+  // nao pelos bytes. Fica a amostra do FIM da regiao (+size na
+  // sequencia); regiao <=512B ja era 1 leitura inteira. Rede igual
+  // a das rodadas r38/r39: revalidacao periodica (hash completo
+  // texfp a cada 64 hits, janela memo 16/4096, volatilidade em
+  // mismatch) e verify (F1_R34B_VERIFY/F1_R36_VERIFY/
+  // F1_R45_MEMO_VERIFY) mede a colisao de amostra. Chave so vive no
+  // processo. Rollback F1_R54_FP_ONE=0 = inicio+fim legado.
+  static bool r54_hook_dedup() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_HOOK_DEDUP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r54_fp_one() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_FP_ONE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct AttrSmallEntry {
+    std::vector<std::array<float, 4>> data;
+    uint32_t guest_begin = 0;
+    uint64_t guest_size = 0;
+    uint64_t last_validate_draw = 0;
+    uint32_t hits_since_validate = 0;
+    uint32_t stable = 0;
+    bool is_volatile = false;
+  };
+  std::unordered_map<uint64_t, AttrSmallEntry> attr_small_cache;
+  uint64_t r54_small_hit = 0, r54_small_decode = 0, r54_small_change = 0,
+           r54_small_verify_ok = 0, r54_small_verify_mismatch = 0,
+           r54_small_inval = 0, r54_fp_reads = 0, r54_hook_skip = 0;
   std::vector<uint32_t> pool_indices;
   std::vector<std::vector<std::array<float, 4>>> pool_vertex;
   std::vector<std::vector<std::array<float, 4>>> pool_vertex_spare;
@@ -1101,10 +1167,12 @@ struct DrawBackend::Impl {
       }();
       const uint64_t offsets[3] = {0, (size - sample) / 2, size - sample};
       for (int i = 0; i < 3; ++i) {
+        if (r54_fp_one() && i < 2) continue;  // r54a: so o fim
         if (fp_samples == 2 && i == 1) continue;
         if (i > 0 && offsets[i] == offsets[i - 1]) continue;
         hash.add_word(offsets[i], 3);
         std::span<std::byte> span(hash_scratch.data(), size_t(sample));
+        ++r54_fp_reads;
         if (!read_guest(region.address + uint32_t(offsets[i]), span))
           return false;
         hash.add(reinterpret_cast<const uint8_t*>(hash_scratch.data()),
@@ -1143,10 +1211,12 @@ struct DrawBackend::Impl {
     const uint64_t sample = std::min<uint64_t>(size, fp_sample);
     const uint64_t offsets[3] = {0, (size - sample) / 2, size - sample};
     for (int i = 0; i < 3; ++i) {
+      if (r54_fp_one() && i < 2) continue;  // r54a: so o fim
       if (fp_samples == 2 && i == 1) continue;
       if (i > 0 && offsets[i] == offsets[i - 1]) continue;
       hash.add_word(offsets[i], 3);
       std::span<std::byte> span(hash_scratch.data(), size_t(sample));
+      ++r54_fp_reads;
       if (!read_guest(begin + uint32_t(offsets[i]), span)) return false;
       hash.add(reinterpret_cast<const uint8_t*>(hash_scratch.data()),
                size_t(sample));
@@ -1226,8 +1296,76 @@ struct DrawBackend::Impl {
         fetch.offset_dwords < 0 ||
         last_dword > int64_t(constant.size_words)) {
       ++attr_bypass_small;
-      return legacy_decode( constant, fetch,
-                                     vertex_count, out, error);
+      // r54a: vc<16 valido vai p/ o cache pequeno; invalido/fora de
+      // bounds segue legado (erro nomeado exato).
+      if (!r54_attr_small_cache() || vertex_count >= 16 ||
+          !constant.valid || fmt_bytes == 0 || fetch.offset_dwords < 0 ||
+          last_dword > int64_t(constant.size_words))
+        return legacy_decode(constant, fetch, vertex_count, out, error);
+      const uint64_t small_footprint =
+          uint64_t(last_dword - fetch.offset_dwords) * 4;
+      const uint32_t small_begin =
+          (constant.address_bytes +
+           uint32_t(int64_t(fetch.offset_dwords) * 4)) &
+          kPhysicalMask;
+      if (small_footprint == 0 ||
+          uint64_t(small_begin) + small_footprint >
+              uint64_t(kPhysicalMask) + 1)
+        return legacy_decode(constant, fetch, vertex_count, out, error);
+      uint64_t small_shape = hash_mix64(0x9e3779b97f4a7c15ull, fetch.format);
+      small_shape = hash_mix64(small_shape, fetch.stride_dwords);
+      small_shape = hash_mix64(small_shape, uint32_t(fetch.offset_dwords));
+      small_shape = hash_mix64(small_shape, uint32_t(fetch.exp_adjust));
+      small_shape = hash_mix64(small_shape, fetch.is_signed ? 1 : 0);
+      small_shape = hash_mix64(small_shape, fetch.is_normalized ? 1 : 0);
+      small_shape =
+          hash_mix64(small_shape, uint64_t(uint32_t(constant.endian) & 3));
+      small_shape = hash_mix64(small_shape, vertex_count);
+      const uint64_t small_key =
+          hash_mix64(hash_mix64(small_shape, small_begin), small_footprint);
+      auto sit = attr_small_cache.find(small_key);
+      if (sit != attr_small_cache.end() && !sit->second.is_volatile &&
+          sit->second.stable >= 1 &&
+          sit->second.hits_since_validate < r34b_reval_hits() &&
+          draws_prepared - sit->second.last_validate_draw <= 4096 &&
+          !r54_attr_small_verify()) {
+        ++sit->second.hits_since_validate;
+        ++r54_small_hit;
+        ++attr_hit;
+        attr_hit_vcount += vertex_count;
+        out = sit->second.data;  // <=15 float4
+        // out_key fica 0 (como no bypass legado): chave por endereco
+        // serviria VkBuffer velho se o conteudo mutar no mesmo addr.
+        return true;
+      }
+      // Miss/1a ocorrencia/janela fechada/verify: decode legado e
+      // compara com o guardado (revalidacao = o proprio decode).
+      ++r54_small_decode;
+      if (!legacy_decode(constant, fetch, vertex_count, out, error))
+        return false;
+      if (attr_small_cache.size() >= 8192 &&
+          sit == attr_small_cache.end())
+        attr_small_cache.clear();
+      AttrSmallEntry& entry = attr_small_cache[small_key];
+      if (!entry.data.empty() &&
+          (entry.data.size() != out.size() ||
+           std::memcmp(entry.data.data(), out.data(),
+                       out.size() * sizeof(out[0])) != 0)) {
+        ++r54_small_change;
+        if (r54_attr_small_verify()) ++r54_small_verify_mismatch;
+        entry.is_volatile = true;  // conteudo muta: decode sempre
+        entry.data.clear();
+        return true;
+      }
+      if (r54_attr_small_verify() && !entry.data.empty())
+        ++r54_small_verify_ok;
+      if (!entry.data.empty()) ++entry.stable;
+      entry.data = out;
+      entry.guest_begin = small_begin;
+      entry.guest_size = small_footprint;
+      entry.last_validate_draw = draws_prepared;
+      entry.hits_since_validate = 0;
+      return true;
     }
     const uint64_t footprint =
         uint64_t(last_dword - fetch.offset_dwords) * 4;
@@ -1702,7 +1840,10 @@ struct DrawBackend::Impl {
           if (e.valid) {
             std::vector<GuestRegion> rs(e.regions,
                                         e.regions + e.regions_n);
-            if (overlaps(rs)) e = R52TfTex{};
+            if (overlaps(rs)) {
+              r54_tf_pinned_bytes -= e.bytes;  // r54d v2
+              e = R52TfTex{};
+            }
           }
     for (auto it = hash_memo.begin(); guest_written && it != hash_memo.end();) {
       if (overlaps(it->second.regions))
@@ -1755,6 +1896,18 @@ struct DrawBackend::Impl {
         } else {
           ++i;
         }
+      }
+    }
+    // Rodada54: cache attr pequeno sobreposto cai (conservador).
+    for (auto it = attr_small_cache.begin();
+         it != attr_small_cache.end();) {
+      const uint64_t b = it->second.guest_begin;
+      if (it->second.guest_size && b < end &&
+          begin < b + it->second.guest_size) {
+        it = attr_small_cache.erase(it);
+        ++r54_small_inval;
+      } else {
+        ++it;
       }
     }
     // Rodada45: memo attr/index sobreposto cai (conservador).
@@ -1892,16 +2045,52 @@ struct DrawBackend::Impl {
     uint32_t regions_n = 0;
     uint64_t last_validate_draw = 0;
     uint32_t hits_since_validate = 0;
+    uint32_t stable = 0, changes = 0;  // r54d
+    uint64_t bytes = 0;  // r54d v2 pin accounting
   };
   // 4 vias por tf: 1 via thrashava (populate=7k, hit=7,1k,
   // expire=2k @120k on3; tf alterna texturas entre draws).
-  R52TfTex r52_tf_tex[32][4];
+  R52TfTex r52_tf_tex[32][16];  // r54d v2 (vias via env, teto 16)
+  static uint32_t r54_tf_ways() {
+    static const uint32_t v = [] {
+      const char* e = std::getenv("F1_R54_TF_WAYS");
+      long n = e ? std::atol(e) : 16;
+      return uint32_t(n <= 4 ? 4 : n <= 8 ? 8 : 16);
+    }();
+    return v;
+  }
   static uint32_t r52_tf_slot(const uint32_t narrow_dw[8]) {
     uint64_t h = 0x243f6a8885a308d3ull;
     for (int i = 0; i < 8; ++i) h = hash_mix64(h, narrow_dw[i]);
-    return uint32_t(h & 3);
+    return uint32_t(h & (r54_tf_ways() - 1));
   }
+  uint64_t r54_tf_pinned_bytes = 0, r54_tf_pop_skip_cap = 0;
   uint64_t r52_tf_hit = 0, r52_tf_expire = 0, r52_tf_populate = 0;
+  // r54d: ver vm-test/r54d/instrument.py. Rollback =0 cada.
+  static bool r54_tf_memo_populate() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_TF_MEMO_POPULATE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r54_tf_stable_window() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_TF_STABLE_WINDOW");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  bool r54_tf_window_ok(const R52TfTex& e, uint64_t now_draw) const {
+    const bool stable = r54_tf_stable_window() && e.stable >= 2;
+    const uint32_t hits_lim = stable ? 64 : r34b_reval_hits();
+    const uint64_t draws_lim = stable ? 16384 : 4096;
+    return e.hits_since_validate < hits_lim &&
+           now_draw - e.last_validate_draw <= draws_lim;
+  }
+  uint64_t r54_tf_memo_pop = 0, r54_tf_stable_serve = 0,
+           r54_tf_expire_hits = 0, r54_tf_expire_draws = 0,
+           r54_tf_slot_mismatch = 0, r54_tf_no_entry = 0;
   static void r52_narrow_dw(const TextureFetchConstant& tc,
                             uint32_t narrow_dw[8]) {
     narrow_dw[0] = tc.base_address;
@@ -2063,7 +2252,7 @@ struct DrawBackend::Impl {
         std::memcpy(&v, p, 8); p += 8; return true;
       };
       TranslatedShader sh;
-      uint32_t stage, flags, n;
+      uint32_t stage = 0, flags = 0, n = 0;  // r54int: uninit em cauda truncada
       bool ok = rd32(stage) && stage <= 1 &&
                 rd32(sh.interpolator_mask) &&
                 rd32(sh.color_export_mask) && rd32(flags) &&
@@ -3300,6 +3489,10 @@ struct DrawBackend::Impl {
       const uint32_t tf = tf_indices_buf[tf_i];
       uint32_t r52_narrow[8] = {};
       bool r52_narrow_done = false, r52_nonvolatile = false;
+      // r54d: ancora da janela do populate (memo-hit herda a do memo).
+      uint64_t r54_anchor_draw = draws_prepared;
+      uint32_t r54_anchor_hits = 0;
+      bool r54_from_memo = false;
       auto r52_populate = [&](
           uint64_t key,
           const std::shared_ptr<const DecodedTextureRgba8>& decoded) {
@@ -3311,7 +3504,30 @@ struct DrawBackend::Impl {
         for (const auto& l : decoded->levels) bytes += l.size();
         if (bytes > (8ull << 20)) return;  // nao pinar decoded gigante
         auto& e = r52_tf_tex[tf][r52_tf_slot(r52_narrow)];
+        // r54d v2: teto pin total 64MB (decoded retido alem do
+        // tex_cache); refresh do mesmo slot sempre cabe.
+        const uint64_t r54_old_bytes = e.valid ? e.bytes : 0;
+        if (r54_tf_pinned_bytes - r54_old_bytes + bytes > (64ull << 20)) {
+          ++r54_tf_pop_skip_cap;
+          return;
+        }
+        r54_tf_pinned_bytes =
+            r54_tf_pinned_bytes - r54_old_bytes + bytes;
+        // r54d: estabilidade atraves de revalidacoes do mesmo slot.
+        uint32_t r54_stable = 0, r54_changes = 0;
+        if (e.valid &&
+            std::memcmp(e.narrow_dw, r52_narrow, sizeof(r52_narrow)) == 0) {
+          if (e.content_key == key) {
+            r54_stable = e.stable + 1;
+            r54_changes = e.changes;
+          } else {
+            r54_changes = e.changes + 1;
+          }
+        }
         e = R52TfTex{};
+        e.stable = r54_stable;
+        e.changes = r54_changes;
+        e.bytes = bytes;  // r54d v2
         e.valid = true;
         std::memcpy(e.narrow_dw, r52_narrow, sizeof(e.narrow_dw));
         e.content_key = key;
@@ -3319,8 +3535,10 @@ struct DrawBackend::Impl {
         e.regions_n = uint32_t(regions.size());
         for (uint32_t i = 0; i < e.regions_n; ++i)
           e.regions[i] = regions[i];
-        e.last_validate_draw = draws_prepared;
+        e.last_validate_draw = r54_anchor_draw;  // r54d
+        e.hits_since_validate = r54_anchor_hits;
         ++r52_tf_populate;
+        if (r54_from_memo) ++r54_tf_memo_pop;
       };
       PreparedTexture tex;
       tex.constant = texture_fetch_bulk(tf);  // r53b
@@ -3399,21 +3617,31 @@ struct DrawBackend::Impl {
                      r52_narrow,
                      r52_tf_tex[tf][r52_tf_slot(r52_narrow)].narrow_dw,
                      sizeof(r52_narrow)) == 0 &&
-                 r52_tf_tex[tf][r52_tf_slot(r52_narrow)]
-                         .hits_since_validate < r34b_reval_hits() &&
-                 draws_prepared -
-                         r52_tf_tex[tf][r52_tf_slot(r52_narrow)]
-                             .last_validate_draw <=
-                     4096) {
+                 r54_tf_window_ok(
+                     r52_tf_tex[tf][r52_tf_slot(r52_narrow)],
+                     draws_prepared)) {
           // r52a: hit por tf na janela do memo. Sync overlap com as
           // regions guardadas (mesmas do footprint deterministico);
           // footprint/memo/fingerprint/tex_cache find pulados.
           auto& e = r52_tf_tex[tf][r52_tf_slot(r52_narrow)];
-          for (uint32_t i = 0; i < e.regions_n; ++i)
-            stash->sync_overlapping(e.regions[i].address,
-                                    e.regions[i].size);
+          // r54a: lookup ja hookou [base, base+w*h*4+64K)
+          const uint64_t hook_end =
+              uint64_t(tex.constant.base_address) +
+              uint64_t(tex.constant.width) * tex.constant.height * 4 +
+              (64ull << 10);
+          for (uint32_t i = 0; i < e.regions_n; ++i) {
+            const bool covered = r54_hook_dedup() &&
+                uint64_t(e.regions[i].address) >=
+                    tex.constant.base_address &&
+                uint64_t(e.regions[i].address) + e.regions[i].size <=
+                    hook_end;
+            if (covered) ++r54_hook_skip;
+            stash->sync_overlapping(e.regions[i].address, e.regions[i].size,
+                                    covered);
+          }
           ++e.hits_since_validate;
           ++r52_tf_hit;
+          if (e.stable >= 2) ++r54_tf_stable_serve;  // r54d
           tex.content_key = e.content_key;
           tex.decoded = e.decoded;
           out.textures.push_back(std::move(tex));
@@ -3425,13 +3653,25 @@ struct DrawBackend::Impl {
           continue;
         }
         else {
-          if (r52_tex_fast() && tf < 32 && r52_narrow_done &&
-              r52_tf_tex[tf][r52_tf_slot(r52_narrow)].valid &&
-              std::memcmp(
-                  r52_narrow,
-                  r52_tf_tex[tf][r52_tf_slot(r52_narrow)].narrow_dw,
-                  sizeof(r52_narrow)) == 0)
-            ++r52_tf_expire;  // janela fechou: revalida no caminho normal
+          if (r52_tex_fast() && tf < 32 && r52_narrow_done) {
+            // r54d censo: motivo do tf miss neste draw.
+            const auto& te = r52_tf_tex[tf][r52_tf_slot(r52_narrow)];
+            if (!te.valid) {
+              ++r54_tf_no_entry;
+            } else if (std::memcmp(r52_narrow, te.narrow_dw,
+                                   sizeof(r52_narrow)) != 0) {
+              ++r54_tf_slot_mismatch;
+            } else {
+              ++r52_tf_expire;  // janela fechou: revalida normal
+              const bool stable =
+                  r54_tf_stable_window() && te.stable >= 2;
+              if (te.hits_since_validate >=
+                  (stable ? 64u : r34b_reval_hits()))
+                ++r54_tf_expire_hits;
+              else
+                ++r54_tf_expire_draws;
+            }
+          }
           // Footprint exato da fetch (base+mips): o aprox w*h*4 gerava
           // sync falso de frame inteiro (fetch 0x1c008000+1MB vs dest
           // 0x1c028000, 52 syncs/47Mpx na VM r33b) sem overlap real.
@@ -3441,8 +3681,17 @@ struct DrawBackend::Impl {
           r50_fp_ok = texture_footprint(tex.constant, fp_regions);
           r50_fp_done = r50_tex_fast();
           if (r50_fp_ok) {
-            for (const auto& r : fp_regions)
-              stash->sync_overlapping(r.address, r.size);
+            const uint64_t hook_end =
+                uint64_t(tex.constant.base_address) +
+                uint64_t(tex.constant.width) * tex.constant.height * 4 +
+                (64ull << 10);
+            for (const auto& r : fp_regions) {
+              const bool covered = r54_hook_dedup() &&
+                  uint64_t(r.address) >= tex.constant.base_address &&
+                  uint64_t(r.address) + r.size <= hook_end;
+              if (covered) ++r54_hook_skip;
+              stash->sync_overlapping(r.address, r.size, covered);
+            }
           } else {
             stash->sync_overlapping(
                 tex.constant.base_address,
@@ -3529,6 +3778,14 @@ struct DrawBackend::Impl {
             ++memo_hit;
             ++mit->second.hits_since_validate;
             content_key = mit->second.content_key;
+            // r54d: memo nao-volatil dentro da janela = mesmo bound
+            // do tf-cache; popula herdando a ancora (sem estender).
+            if (r54_tf_memo_populate()) {
+              r52_nonvolatile = true;
+              r54_anchor_draw = mit->second.last_validate_draw;
+              r54_anchor_hits = mit->second.hits_since_validate;
+              r54_from_memo = true;
+            }
             // r52a: copia (alloc) de regions por memo hit so serve
             // ao verify; fetch_key ja inclui addr/size das regions.
             if (!r52_tex_fast() || r34b_verify())
@@ -4094,7 +4351,10 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
           "ssbo_read_ms=%llu ssbo_read_n=%llu ssbo_read_MB=%llu tex_n=%llu "
           "tex_stash_ms=%llu stash_hit=%llu tex_key_ms=%llu tex_hit=%llu tex_post_ms=%llu r52[tf_hit=%llu tf_expire=%llu tf_populate=%llu] r50tr[loaded=%llu disk_hit=%llu appended=%llu load_ms=%llu save_ms=%llu entries=%zu cap=%zu] r51[reg_flat=%llu reg_legacy=%llu] "
           "r53[bulk_calls=%llu bulk_regs=%llu bulk_cp=%llu shared=%llu "
-          "shared_MB=%llu fp=%llu vmis=%llu unk=%llu]\n",
+          "shared_MB=%llu fp=%llu vmis=%llu unk=%llu] "
+          "r54d[memo_pop=%llu stable_serve=%llu expire_hits=%llu "
+          "expire_draws=%llu slot_mismatch=%llu no_entry=%llu "
+          "pinned_MB=%llu pop_skip_cap=%llu]\n",
           (unsigned long long)im.draws_prepared,
           (unsigned long long)(im.r49_gate_ns/1000000),
           (unsigned long long)(im.r49_vs_ns/1000000),
@@ -4127,7 +4387,29 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
           (unsigned long long)(im.r53_shared_bytes >> 20),
           (unsigned long long)im.r53_fp_calls,
           (unsigned long long)im.r53_verify_mismatch,
-          (unsigned long long)im.r53_unknown);
+          (unsigned long long)im.r53_unknown,
+          (unsigned long long)im.r54_tf_memo_pop,
+          (unsigned long long)im.r54_tf_stable_serve,
+          (unsigned long long)im.r54_tf_expire_hits,
+          (unsigned long long)im.r54_tf_expire_draws,
+          (unsigned long long)im.r54_tf_slot_mismatch,
+          (unsigned long long)im.r54_tf_no_entry,
+          (unsigned long long)(im.r54_tf_pinned_bytes >> 20),
+          (unsigned long long)im.r54_tf_pop_skip_cap);
+      if (Impl::diag_timing() && im.draws_prepared % 6000 == 0)
+        std::fprintf(stderr,
+            "R54_PREP small[hit=%llu decode=%llu change=%llu vok=%llu "
+            "vmis=%llu inval=%llu entries=%zu] fp_reads=%llu "
+            "hook_skip=%llu\n",
+            (unsigned long long)im.r54_small_hit,
+            (unsigned long long)im.r54_small_decode,
+            (unsigned long long)im.r54_small_change,
+            (unsigned long long)im.r54_small_verify_ok,
+            (unsigned long long)im.r54_small_verify_mismatch,
+            (unsigned long long)im.r54_small_inval,
+            im.attr_small_cache.size(),
+            (unsigned long long)im.r54_fp_reads,
+            (unsigned long long)im.r54_hook_skip);
       const bool sink_ok = im.sink ? im.sink(prepared, error) : true;
       im.reclaim_pool(prepared);
       return sink_ok;

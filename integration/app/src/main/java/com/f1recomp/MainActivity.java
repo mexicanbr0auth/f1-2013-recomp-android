@@ -40,6 +40,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.concurrent.Executors;
 
 /**
@@ -86,6 +88,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private Button hudChip;
     private Button logChip;
     private Button controlsChip;
+    private Button hubChip;
+    private LinearLayout hubPanel;
+    private LinearLayout hubContent;
+    private boolean hubVisible;
+    private HubConfig hub = new HubConfig();
     private InputStateWriter inputWriter;
     private TouchControlsView touchControls;
     private boolean controlsVisible;
@@ -147,6 +154,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        hub = loadHubConfig();
+        hudVisible = hub.hudOnStart;
         getWindow().getDecorView().setSystemUiVisibility(
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
             View.SYSTEM_UI_FLAG_FULLSCREEN |
@@ -181,6 +190,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         logPanel.setVisibility(View.GONE);
         root.addView(logPanel, logParams);
 
+        hubPanel = buildHubPanel();
+        hubPanel.setVisibility(View.GONE);
+        FrameLayout.LayoutParams hubParams = new FrameLayout.LayoutParams(
+            Math.min(dp(640),
+                (int) (getResources().getDisplayMetrics().widthPixels * 0.92f)),
+            (int) (getResources().getDisplayMetrics().heightPixels * 0.86f),
+            Gravity.CENTER);
+        root.addView(hubPanel, hubParams);
+
         // Coluna superior: barra de chips (sempre visível) + setup + HUD.
         LinearLayout topColumn = new LinearLayout(this);
         topColumn.setOrientation(LinearLayout.VERTICAL);
@@ -206,11 +224,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (!controlsVisible) touchControls.releaseAll();
             updateOverlay();
         });
+        hubChip = chipButton("Hub", v -> {
+            hubVisible = !hubVisible;
+            if (hubVisible) refreshHubPanel();
+            updateOverlay();
+        });
         Button exportChip = chipButton("Exportar", v -> shareLog());
         toolbar.addView(setupChip);
         toolbar.addView(hudChip);
         toolbar.addView(logChip);
         toolbar.addView(controlsChip);
+        toolbar.addView(hubChip);
         toolbar.addView(exportChip);
         topColumn.addView(toolbar);
 
@@ -410,6 +434,277 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         updateOverlay();
+    }
+
+
+    // ---------- Hub de configurações (v235) ----------
+    // Painel sólido (sem blur/backdrop: custo no G57), tema seguindo o
+    // sistema (claro/escuro), linhas profissionais label+descrição+valor.
+    // Toda mudança persiste na hora em hub.cfg (+audio.cfg); valores
+    // nativos aplicam na próxima execução (host lê antes da surface e do
+    // runner, log HUB_CONFIG), HUD/controles aplicam imediatamente.
+
+    private File hubFile() { return new File(getFilesDir(), "hub.cfg"); }
+
+    private HubConfig loadHubConfig() {
+        try {
+            if (hubFile().isFile())
+                return HubConfig.parse(
+                    new String(readAll(hubFile()), StandardCharsets.UTF_8));
+        } catch (Exception ignored) { }
+        return new HubConfig();
+    }
+
+    private void saveHubConfig() {
+        try {
+            writeAll(hubFile(), hub.serialize().getBytes(StandardCharsets.UTF_8));
+            writeAll(new File(getFilesDir(), "audio.cfg"),
+                     hub.audioCfg().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            lastError = "Falha salvando hub.cfg: " + e.getMessage();
+        }
+    }
+
+    private boolean hubNight() {
+        int mask = getResources().getConfiguration().uiMode
+            & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        return mask == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private LinearLayout buildHubPanel() {
+        boolean night = hubNight();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(12), dp(16), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(night ? 0xF210151D : 0xF2F4F6F9);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(1, night ? 0x33FFFFFF : 0x22000000);
+        panel.setBackground(bg);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("Hub — Configurações");
+        title.setTextSize(17);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setTextColor(night ? 0xFFFFFFFF : 0xFF10151D);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(chipButton("Fechar", v -> {
+            hubVisible = false; updateOverlay();
+        }));
+        panel.addView(header);
+
+        TextView note = new TextView(this);
+        note.setText("Valores salvos na hora. Vídeo/performance/textura/áudio "
+            + "aplicam na próxima execução (log HUB_CONFIG); HUD e controles, "
+            + "imediatamente. Render interno do guest: 1280x720.");
+        note.setTextSize(12);
+        note.setTextColor(night ? 0xFFB9C4D4 : 0xFF46536A);
+        note.setPadding(0, dp(4), 0, dp(8));
+        panel.addView(note);
+
+        ScrollView scroll = new ScrollView(this);
+        hubContent = new LinearLayout(this);
+        hubContent.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(hubContent, new ScrollView.LayoutParams(-1, -2));
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        refreshHubPanel();
+        return panel;
+    }
+
+    private TextView hubSection(String text) {
+        boolean night = hubNight();
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(12);
+        t.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        t.setTextColor(night ? 0xFF8FB4E8 : 0xFF2456A6);
+        t.setPadding(0, dp(14), 0, dp(4));
+        return t;
+    }
+
+    /** Linha do hub: label + descrição à esquerda, valor ativo (botão) à direita. */
+    private void hubRow(String label, String desc, Supplier<String> value,
+                        Runnable onTap) {
+        boolean night = hubNight();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(5), 0, dp(5));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(14);
+        l.setTextColor(night ? 0xFFFFFFFF : 0xFF10151D);
+        texts.addView(l);
+        if (desc != null) {
+            TextView d = new TextView(this);
+            d.setText(desc);
+            d.setTextSize(11);
+            d.setTextColor(night ? 0xFF93A2B8 : 0xFF5A6B84);
+            texts.addView(d);
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+        Button b = new Button(this);
+        b.setText(value.get());
+        b.setTextSize(12);
+        b.setAllCaps(false);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        b.setTextColor(night ? 0xFFFFFFFF : 0xFF10151D);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(night ? 0xFF1B2432 : 0xFFFFFFFF);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(1, night ? 0x33FFFFFF : 0x22000000);
+        b.setBackground(bg);
+        b.setOnClickListener(v -> { onTap.run(); });
+        row.addView(b);
+        hubContent.addView(row);
+    }
+
+    private void hubToggle(String label, String desc, Supplier<Boolean> get,
+                           Consumer<Boolean> set) {
+        hubRow(label, desc, () -> get.get() ? "Ligado" : "Desligado", () -> {
+            set.accept(!get.get());
+            hub.markCustom();
+            saveHubConfig();
+            refreshHubPanel();
+            updateOverlay();
+        });
+    }
+
+    private void hubCycle(String label, String desc, String[] values,
+                          String[] labels, Supplier<String> get,
+                          Consumer<String> set) {
+        hubCycle(label, desc, values, labels, get, set, true);
+    }
+
+    private void hubCycle(String label, String desc, String[] values,
+                          String[] labels, Supplier<String> get,
+                          Consumer<String> set, boolean markCustom) {
+        hubRow(label, desc,
+            () -> {
+                for (int i = 0; i < values.length; i++)
+                    if (values[i].equals(get.get())) return labels[i];
+                return get.get();
+            },
+            () -> {
+                int cur = 0;
+                for (int i = 0; i < values.length; i++)
+                    if (values[i].equals(get.get())) cur = i;
+                set.accept(values[(cur + 1) % values.length]);
+                if (markCustom) hub.markCustom();
+                saveHubConfig();
+                refreshHubPanel();
+                updateOverlay();
+            });
+    }
+
+    private void refreshHubPanel() {
+        if (hubContent == null) return;
+        hubContent.removeAllViews();
+
+        hubContent.addView(hubSection("PERFORMANCE"));
+        hubCycle("Preset", "Aplica um conjunto às opções abaixo",
+            new String[]{"equilibrado", "maximo", "compatibilidade", "personalizado"},
+            new String[]{"Equilibrado", "Máximo", "Compatibilidade", "Personalizado"},
+            () -> hub.preset,
+            v -> { if (!"personalizado".equals(v)) hub.applyPreset(v);
+                   else hub.preset = v; },
+            false);
+        hubToggle("Cache de pipelines (disco)",
+            "Blob VkPipelineCache entre execuções (opt-in)",
+            () -> hub.pipeCache, v -> hub.pipeCache = v);
+        hubToggle("Cache de tradução de shaders (disco)",
+            "SPIR-V traduzido entre execuções (opt-in)",
+            () -> hub.translateCache, v -> hub.translateCache = v);
+        hubToggle("Descriptor memo", "Reuso do último descriptor set (opt-in, neutro medido)",
+            () -> hub.descMemo, v -> hub.descMemo = v);
+
+        hubContent.addView(hubSection("VÍDEO / PRESENT"));
+        hubCycle("Present mode", "Auto = MAILBOX, depois FIFO_RELAXED, depois FIFO",
+            new String[]{"auto", "fifo_relaxed", "fifo"},
+            new String[]{"Auto", "FIFO relaxado", "FIFO"},
+            () -> hub.presentMode, v -> hub.presentMode = v);
+        hubToggle("Present só em frame novo",
+            "Sem re-blit do mesmo frame (correção do flicker r54e)",
+            () -> hub.presentOnLatch, v -> hub.presentOnLatch = v);
+        hubToggle("1 latch completo por swap",
+            "Não publica estágio intermediário vídeo/UI (flicker r54e)",
+            () -> hub.latchDefer, v -> hub.latchDefer = v);
+        hubCycle("Imagens da swapchain", "3 = triple buffer",
+            new String[]{"2", "3", "4"}, new String[]{"2", "3", "4"},
+            () -> String.valueOf(hub.swapchainImages),
+            v -> hub.swapchainImages = Integer.parseInt(v));
+        hubCycle("Resolução de apresentação",
+            "Swapchain/compositor; render interno segue 1280x720",
+            new String[]{"native", "1920x1080", "1280x720", "960x540"},
+            new String[]{"Nativa", "1920x1080", "1280x720", "960x540"},
+            () -> hub.presentRes, v -> hub.presentRes = v);
+
+        hubContent.addView(hubSection("TEXTURA / PREPARE"));
+        hubToggle("Upload de textura via GPU copy", "Sem memcpy p/ staging (r53)",
+            () -> hub.texGpuCopy, v -> hub.texGpuCopy = v);
+        hubToggle("Cache rápido de textura", "TF cache por fetch constant (r52)",
+            () -> hub.texFast, v -> hub.texFast = v);
+        hubToggle("Cache de atributos pequenos", "Rects/UI sem re-decode (r54)",
+            () -> hub.attrSmall, v -> hub.attrSmall = v);
+        hubToggle("Fingerprint 1 amostra", "Menos leituras guest por textura (r54)",
+            () -> hub.fpOne, v -> hub.fpOne = v);
+        hubToggle("Dedup de hook de resolve", "Sync sem re-hookar região (r54)",
+            () -> hub.hookDedup, v -> hub.hookDedup = v);
+        hubToggle("SSBO lazy fundido", "Swap-copy direto, write-only (r54)",
+            () -> hub.lazyFused, v -> hub.lazyFused = v);
+        hubToggle("SSBO dedup pequeno", "Array linear em vez de map (r54)",
+            () -> hub.ssboSmallmap, v -> hub.ssboSmallmap = v);
+        hubToggle("TF cache estável 16 vias", "Memo-populate + janela estável (r54d)",
+            () -> hub.tfCache, v -> hub.tfCache = v);
+
+        hubContent.addView(hubSection("CONTROLES"));
+        hubToggle("Mostrar ao executar", "Overlay touch ao iniciar o jogo",
+            () -> hub.controlsOnStart, v -> {
+                hub.controlsOnStart = v;
+                controlsVisible = v && runnerActive;
+                touchControls.setControlsVisible(controlsVisible);
+            });
+        hubCycle("Opacidade dos controles", null,
+            new String[]{"40", "60", "80", "100"},
+            new String[]{"40%", "60%", "80%", "100%"},
+            () -> String.valueOf(hub.controlsOpacity),
+            v -> {
+                hub.controlsOpacity = Integer.parseInt(v);
+                touchControls.setAlpha(hub.controlsOpacity / 100f);
+            });
+
+        hubContent.addView(hubSection("ÁUDIO"));
+        hubCycle("Volume", "audio.cfg lido pelo runner ao registrar o áudio",
+            new String[]{"0", "25", "50", "75", "100"},
+            new String[]{"Mudo", "25%", "50%", "75%", "100%"},
+            () -> String.valueOf(hub.volume),
+            v -> hub.volume = Integer.parseInt(v));
+
+        hubContent.addView(hubSection("HUD / LOG"));
+        hubToggle("HUD ao executar", "FPS/frame/draws em tempo real",
+            () -> hub.hudOnStart, v -> { hub.hudOnStart = v; hudVisible = v; });
+        hubToggle("Log ao executar", "Abre o visualizador de runner.log",
+            () -> hub.logOnStart, v -> hub.logOnStart = v);
+        hubToggle("Diagnóstico de timing", "Contadores por etapa no log (custo extra)",
+            () -> hub.diagTiming, v -> hub.diagTiming = v);
+
+        hubContent.addView(hubSection("RESTAURAR"));
+        hubRow("Padrões seguros", "Equilibrado + nativa + volume 100%",
+            () -> "Restaurar", () -> {
+                hub = new HubConfig();
+                hudVisible = hub.hudOnStart;
+                touchControls.setAlpha(1f);
+                saveHubConfig();
+                refreshHubPanel();
+                updateOverlay();
+            });
     }
 
     // ---------- seleção ----------
@@ -735,8 +1030,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastHudText = null;
         lastWatchdogText = null;
         setupVisible = false;  // recolhe o setup; volta pelo chip "Setup"
-        controlsVisible = true;  // controles na tela ao executar (chip oculta)
-        touchControls.setControlsVisible(true);
+        hubVisible = false;
+        saveHubConfig();  // hub.cfg/audio.cfg frescos p/ o processo :runner
+        controlsVisible = hub.controlsOnStart;
+        touchControls.setControlsVisible(controlsVisible);
+        touchControls.setAlpha(hub.controlsOpacity / 100f);
+        hudVisible = hub.hudOnStart;
+        if (hub.logOnStart) setLogVisible(true);
         runnerLogOffset = 0;
         updateOverlay();
         new File(getFilesDir(), "present.stats").delete();
@@ -1053,6 +1353,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hudChip.setAlpha(hudVisible ? 1f : 0.55f);
         logChip.setAlpha(logVisible ? 1f : 0.55f);
         controlsChip.setAlpha(controlsVisible ? 1f : 0.55f);
+        if (hubPanel != null)
+            hubPanel.setVisibility(hubVisible ? View.VISIBLE : View.GONE);
+        if (hubChip != null) hubChip.setAlpha(hubVisible ? 1f : 0.55f);
 
         boolean hasXex = xexFile().isFile();
         boolean hasMapped = mappedFile().isFile()
@@ -1080,6 +1383,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + (runnerActive ? "" : " | FPS tela diagnóstica: "
                               + String.format(Locale.US, "%.1f", diagFps)) + "\n"
             + (metrics.lastGate != null ? "Último gate: " + metrics.lastGate + "\n" : "")
+            + "Hub: " + hub.summary() + "\n"
             + "Último erro: " + lastError;
         if (!text.equals(lastDiagnosticsText)) {
             lastDiagnosticsText = text;

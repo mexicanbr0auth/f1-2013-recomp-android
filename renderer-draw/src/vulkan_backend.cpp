@@ -1127,6 +1127,75 @@ struct VulkanDrawRenderer::Impl {
     }();
     return on;
   }
+  // Rodada54 frente B (record ssbo_lazy copy restante/desc).
+  // Censo r53int @36k: ssbo_lazy 537ms/1851/630MB (maior item do
+  // record fora tex_upload/pipecreate one-off), desc_write 111ms
+  // (miss 5966 + bypass 211; hit 29823), desc_key 28ms.
+  // Lazy legado: guest->staging 256KB + swap RMW no staging +
+  // memcpy staging->mapped = 3 passadas. Fused: guest->staging
+  // (chunk env, default 256KB) + swap-copy 4-wide staging->mapped
+  // (write-only sequencial, sem RMW no mapped WC do Mali nem
+  // passada extra no staging). Microbench VM 340KB: cur 2,7GB/s
+  // vs fused4/32KB 3,4GB/s. kNone: reader direto no dst tambem
+  // no fallback scratch (era 2 copias). Rollback =0 cada.
+  static bool r54_lazy_fused() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_LAZY_FUSED");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r54_desc_memo() {
+    // r54int: medido neutro na frente B -> opt-in (F1_R54_DESC_MEMO=1),
+    // nao default ON sem A/B limpo.
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_DESC_MEMO");
+      return e && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+  }
+  static bool r54_ssbo_smallmap() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R54_SSBO_SMALLMAP");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  uint64_t r54_fused_n = 0, r54_fused_B = 0, r54_none_direct_n = 0,
+           r54_desc_memo_hit = 0, r54_desc_memo_miss = 0,
+           r54_ssbo_dedup_hit = 0;
+  // Swap-copy fundido staging->dst, 4x uint64 por iteracao (ILP;
+  // semantica identica a r50_swap_dwords + memcpy). dst e
+  // write-only sequencial: seguro em mapped WC/uncached.
+  static void r54_swap_copy(uint32_t* d, const uint32_t* s, uint32_t n,
+                            Endian e) {
+    auto sw = [e](uint64_t v) -> uint64_t {
+      if (e == Endian::k8in16)
+        return ((v & 0x00FF00FF00FF00FFull) << 8) |
+               ((v & 0xFF00FF00FF00FF00ull) >> 8);
+      if (e == Endian::k8in32)
+        return ((v & 0x000000FF000000FFull) << 24) |
+               ((v & 0x0000FF000000FF00ull) << 8) |
+               ((v >> 8) & 0x0000FF000000FF00ull) |
+               ((v >> 24) & 0x000000FF000000FFull);
+      return ((v & 0x0000FFFF0000FFFFull) << 16) |
+             ((v >> 16) & 0x0000FFFF0000FFFFull);  // k16in32
+    };
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t a, b, c, f;
+      std::memcpy(&a, s + i, 8); std::memcpy(&b, s + i + 2, 8);
+      std::memcpy(&c, s + i + 4, 8); std::memcpy(&f, s + i + 6, 8);
+      a = sw(a); b = sw(b); c = sw(c); f = sw(f);
+      std::memcpy(d + i, &a, 8); std::memcpy(d + i + 2, &b, 8);
+      std::memcpy(d + i + 4, &c, 8); std::memcpy(d + i + 6, &f, 8);
+    }
+    for (; i + 2 <= n; i += 2) {
+      uint64_t v; std::memcpy(&v, s + i, 8); v = sw(v);
+      std::memcpy(d + i, &v, 8);
+    }
+    if (i < n) d[i] = gpu_swap32(s[i], e);
+  }
   static bool r50_swap_fast() {
     static const bool on = [] {
       const char* e = std::getenv("F1_R50_SSBO_SWAP_FAST");
@@ -1550,7 +1619,16 @@ struct VulkanDrawRenderer::Impl {
            desc_bypass_ssbo = 0, desc_bypass_full = 0,
            desc_invalidations = 0;
   static constexpr size_t kDescCacheMaxEntries = 1024;
+  // r54b: memo de 1 entrada (ultima chave->set cacheado). Draws
+  // consecutivos repetem a tupla (hit 83% r53int); memo pula hash
+  // FNV + unordered_map<string>. Invalida junto do cache (mesma
+  // guarda ABA de handle destruido).
+  uint64_t r54_memo_key[3 + 32 * 3 + 64 * 4] = {};
+  size_t r54_memo_n = 0;
+  VkDescriptorSet r54_memo_set = VK_NULL_HANDLE;
   void desc_cache_invalidate() {
+    r54_memo_set = VK_NULL_HANDLE;
+    r54_memo_n = 0;
     if (desc_cache.empty()) return;
     desc_cache.clear();
     ++desc_invalidations;
@@ -1561,6 +1639,8 @@ struct VulkanDrawRenderer::Impl {
       vkDestroyDescriptorPool(device, desc_cache_pool, nullptr);
     desc_cache_pool = VK_NULL_HANDLE;
     desc_cache.clear();
+    r54_memo_set = VK_NULL_HANDLE;
+    r54_memo_n = 0;
     desc_cache_full = false;
   }
   void tex_cache_maybe_log() {
@@ -3725,6 +3805,12 @@ bool VulkanDrawRenderer::record_draw_impl(
     // Rodada41: persistent = buffer do cache SSBO r36 (handle estavel
     // entre draws); suballoc no scratch = volatil (offset novo).
     struct UploadedSsbo { Impl::SubAlloc buf; bool persistent; };
+    // r54b: dedup por array pequeno (slots ~2,3/draw; std::map
+    // alocava no por slot unico em todo draw). >16 unicos cai no
+    // map legado (raro; ssbo_fetches <= 64).
+    struct UploadedEntry { uint64_t key; UploadedSsbo val; };
+    UploadedEntry uploaded_buf[16];
+    size_t uploaded_n = 0;
     std::map<uint64_t, UploadedSsbo> uploaded;
     for (size_t i = 0; i < draw.ssbo_data.size(); ++i) {
       const auto& data_ptr = draw.ssbo_data[i];
@@ -3744,8 +3830,20 @@ bool VulkanDrawRenderer::record_draw_impl(
                   uint64_t(uint32_t(src.endian) & 3))
                : uint64_t(reinterpret_cast<uintptr_t>(data_ptr.get()));
       if (rt0) ++im.r49_ssbo_slots;
-      auto it = uploaded.find(key);
-      if (it == uploaded.end()) {
+      UploadedSsbo* up_hit = nullptr;
+      if (Impl::r54_ssbo_smallmap()) {
+        for (size_t u = 0; u < uploaded_n; ++u)
+          if (uploaded_buf[u].key == key) { up_hit = &uploaded_buf[u].val; break; }
+        if (!up_hit && uploaded_n >= 16) {
+          auto mit = uploaded.find(key);
+          if (mit != uploaded.end()) up_hit = &mit->second;
+        }
+        if (up_hit && rt0) ++im.r54_ssbo_dedup_hit;
+      } else {
+        auto mit = uploaded.find(key);
+        if (mit != uploaded.end()) up_hit = &mit->second;
+      }
+      if (!up_hit) {
         const int64_t r49_ts0 = Impl::diag_timing() ? Impl::now_ns() : 0;
         Impl::SubAlloc buf;
         const uint64_t content_key =
@@ -3790,12 +3888,26 @@ bool VulkanDrawRenderer::record_draw_impl(
           // memcpy write-only p/ o scratch volta ao custo legado
           // sem alloc/snapshot de 360KB por draw no prepare.
           static thread_local std::vector<uint32_t> staging;
-          constexpr uint32_t kChunkDw = 65536;  // 256KB
+          // r54b: chunk fused parametrizavel (default 256KB =
+          // mesmo n. de chamadas ao reader guest do legado;
+          // 32KB mediu pior in situ: 8x lookup fisico->guest
+          // come o ganho do microbench). Legado 256KB.
+          static const uint32_t r54_chunk_dw = [] {
+            const char* e = std::getenv("F1_R54_LAZY_CHUNK_KB");
+            long kb = e ? std::atol(e) : 256;
+            if (kb < 16) kb = 16;
+            if (kb > 1024) kb = 1024;
+            return uint32_t(kb) * 256u;
+          }();
+          const uint32_t kChunkDw =
+              Impl::r54_lazy_fused() ? r54_chunk_dw : 65536u;
           if (staging.size() < kChunkDw) staging.resize(kChunkDw);
           uint8_t* dst = r50_lazy
               ? static_cast<uint8_t*>(r50_lazy->mapped)
               : static_cast<uint8_t*>(buf.mapped);
-          if (r50_lazy && src.endian == Endian::kNone) {
+          if (src.endian == Endian::kNone &&
+              (r50_lazy || Impl::r54_lazy_fused())) {
+            if (rt0 && !r50_lazy) ++im.r54_none_direct_n;
             // Sem endian: leitura direta no mapped (1 copia).
             if (!im.ssbo_reader(
                     src.guest_address & 0x1FFFFFFFu,
@@ -3818,17 +3930,30 @@ bool VulkanDrawRenderer::record_draw_impl(
                         std::to_string(src.guest_address) + ")";
                 return false;
               }
-              if (src.endian != Endian::kNone) {
-                if (Impl::r50_swap_fast()) {
-                  Impl::r50_swap_dwords(staging.data(), n, src.endian);
-                  if (rt0) { ++im.r50_swap_fast_n;
-                             im.r50_swap_fast_B += n * 4ull; }
-                } else {
-                  for (uint32_t d = 0; d < n; ++d)
-                    staging[d] = gpu_swap32(staging[d], src.endian);
+              if (Impl::r54_lazy_fused() &&
+                  src.endian != Endian::kNone) {
+                // r54b: swap-copy fundido staging->dst (sem RMW
+                // no staging, sem memcpy extra).
+                Impl::r54_swap_copy(
+                    reinterpret_cast<uint32_t*>(dst + done * 4ull),
+                    staging.data(), n, src.endian);
+                if (rt0) { ++im.r54_fused_n;
+                           im.r54_fused_B += n * 4ull;
+                           ++im.r50_swap_fast_n;
+                           im.r50_swap_fast_B += n * 4ull; }
+              } else {
+                if (src.endian != Endian::kNone) {
+                  if (Impl::r50_swap_fast()) {
+                    Impl::r50_swap_dwords(staging.data(), n, src.endian);
+                    if (rt0) { ++im.r50_swap_fast_n;
+                               im.r50_swap_fast_B += n * 4ull; }
+                  } else {
+                    for (uint32_t d = 0; d < n; ++d)
+                      staging[d] = gpu_swap32(staging[d], src.endian);
+                  }
                 }
+                std::memcpy(dst + done * 4ull, staging.data(), n * 4ull);
               }
-              std::memcpy(dst + done * 4ull, staging.data(), n * 4ull);
               done += n;
             }
           }
@@ -3863,7 +3988,14 @@ bool VulkanDrawRenderer::record_draw_impl(
         // volatil: buffer do res, destruido apos a fence).
         const bool persistent = buf.buf && !buf.mapped &&
                                 Impl::scratch_on();
-        it = uploaded.emplace(key, UploadedSsbo{buf, persistent}).first;
+        if (Impl::r54_ssbo_smallmap() && uploaded_n < 16) {
+          uploaded_buf[uploaded_n] = {key, UploadedSsbo{buf, persistent}};
+          up_hit = &uploaded_buf[uploaded_n].val;
+          ++uploaded_n;
+        } else {
+          up_hit = &uploaded.emplace(key, UploadedSsbo{buf, persistent})
+                        .first->second;
+        }
         if (rt0) { const uint64_t r49_el = uint64_t(Impl::now_ns()-r49_ts0);
           if (lazy) { im.r49_ssbo_lazy_ns += r49_el; ++im.r49_ssbo_lazy_n; im.r49_ssbo_lazy_B += size_dw*4ull; }
           else if (persistent) { im.r49_ssbo_cache_ns += r49_el; ++im.r49_ssbo_cache_n; }
@@ -3872,8 +4004,8 @@ bool VulkanDrawRenderer::record_draw_impl(
             if (im.r49_lazy_seen[lk]++) ++im.r49_lazy_repeat; }
           else if (content_key) { if (im.r49_ssbo_keys_seen[content_key]++) ++im.r49_copy_repeat; } }
       }
-      ssbo_buffers.push_back(it->second.buf);
-      ssbo_persistent.push_back(it->second.persistent ? 1 : 0);
+      ssbo_buffers.push_back(up_hit->buf);
+      ssbo_persistent.push_back(up_hit->persistent ? 1 : 0);
       ssbo_sizes.push_back(size_dw * 4ull);
     }
   }
@@ -4666,7 +4798,12 @@ bool VulkanDrawRenderer::record_draw_impl(
   VkDescriptorSet set = VK_NULL_HANDLE;
   bool desc_cacheable = false;
   std::string_view desc_key_view;
+  // r54b: chave em array de pilha (3 + tex*3 + ssbo*4; tex<=32,
+  // ssbo<=64) sem push_back de vector thread_local por draw.
+  // Rollback F1_R54_DESC_MEMO=0 volta ao vector legado.
   static thread_local std::vector<uint64_t> desc_key_words;
+  uint64_t desc_key_stack[3 + 32 * 3 + 64 * 4];
+  size_t desc_key_n = 0;
   if (desc_dyn) {
     bool tex_ok = true;
     for (size_t i = 0; i < tex_res.size(); ++i)
@@ -4684,6 +4821,42 @@ bool VulkanDrawRenderer::record_draw_impl(
                im.desc_cache.size() >= Impl::kDescCacheMaxEntries) {
       ++im.desc_bypass_full;
       desc_cacheable = false;
+    } else if (Impl::r54_desc_memo()) {
+      auto push_word = [&](uint64_t w) { desc_key_stack[desc_key_n++] = w; };
+      push_word(layout_key);
+      push_word(uint64_t(ubo_buf.buf));
+      push_word(uint64_t(ubo_size));
+      for (size_t i = 0; i < tex_res.size(); ++i) {
+        push_word(tex_res[i].binding);
+        push_word(uint64_t(tex_res[i].view));
+        push_word(uint64_t(tex_res[i].sampler));
+      }
+      for (size_t i = 0; i < ssbo_n; ++i) {
+        push_word(draw.vertex_shader.ssbo_fetches[i].binding);
+        push_word(uint64_t(ssbo_buffers[i].buf));
+        push_word(uint64_t(ssbo_buffers[i].off));
+        push_word(uint64_t(ssbo_sizes[i]));
+      }
+      desc_key_view = {reinterpret_cast<const char*>(desc_key_stack),
+                       desc_key_n * sizeof(uint64_t)};
+      if (im.r54_memo_set && im.r54_memo_n == desc_key_n &&
+          std::memcmp(im.r54_memo_key, desc_key_stack,
+                      desc_key_n * sizeof(uint64_t)) == 0) {
+        set = im.r54_memo_set;
+        ++im.desc_hit;
+        if (rt0) ++im.r54_desc_memo_hit;
+      } else {
+        if (rt0) ++im.r54_desc_memo_miss;
+        auto it = im.desc_cache.find(desc_key_view);
+        if (it != im.desc_cache.end()) {
+          set = it->second;
+          ++im.desc_hit;
+          std::memcpy(im.r54_memo_key, desc_key_stack,
+                      desc_key_n * sizeof(uint64_t));
+          im.r54_memo_n = desc_key_n;
+          im.r54_memo_set = set;
+        }
+      }
     } else {
       desc_key_words.clear();
       auto push_handle = [](auto h) {
@@ -4791,6 +4964,12 @@ bool VulkanDrawRenderer::record_draw_impl(
         write_set(set);
         im.desc_cache.emplace(std::string(desc_key_view), set);
         ++im.desc_miss;
+        if (Impl::r54_desc_memo() && desc_key_n) {
+          std::memcpy(im.r54_memo_key, desc_key_stack,
+                      desc_key_n * sizeof(uint64_t));
+          im.r54_memo_n = desc_key_n;
+          im.r54_memo_set = set;
+        }
       } else {
         // Pool fragmentado/esgotado: bypass permanente, sem eviction
         // (set cacheado pode estar em voo).
@@ -4996,13 +5175,13 @@ bool VulkanDrawRenderer::record_draw_impl(
           (unsigned long long)(im.rt_tex_ns / 1000000),
           (unsigned long long)(im.rt_desc_ns / 1000000),
           (unsigned long long)(im.rt_cmd_ns / 1000000));
-      if (im.draw_counter % 6000 == 0) std::fprintf(stderr,
+    if (im.draw_counter % 6000 == 0) std::fprintf(stderr,
         "R49_RECORD_SUB draws=%llu module_ms=%llu/%llu layout_ms=%llu/%llu pipekey_ms=%llu pipecreate_ms=%llu/%llu "
         "ubo_ms=%llu/%lluMB vtxup_ms=%llu/%lluMB ssboup_ms=%llu/%lluMB/%llu idxup_ms=%llu/%lluMB "
         "tex_n=%llu tex_stash_ms=%llu/%llu tex_cache_ms=%llu/%llu tex_upload_ms=%llu/%llu/%lluMB "
         "ssbo_cache_ms=%llu/%llu ssbo_lazy_ms=%llu/%llu/%lluMB ssbo_copy_ms=%llu/%llu/%lluMB slots=%llu desc_key_ms=%llu desc_write_ms=%llu vkssbo[hit=%llu admit=%llu evict=%llu entries=%zu MB=%llu] distinct_key=%zu copy_repeat=%llu distinct_lazy=%zu lazy_repeat=%llu "
           "r53[gpu_copy=%llu/%lluMB staging_ext=%llu/%lluMB] "
-          "r50_lazy[persist=%llu/%lluMB epoch_repeat=%llu first_skip=%llu fallback=%llu admit=%llu evict=%llu entries=%zu MB=%llu swap_fast=%llu/%lluMB] r50pipe[state=%d saves=%llu save_ms=%llu loaded_KB=%llu saved_KB=%llu]\n",
+          "r50_lazy[persist=%llu/%lluMB epoch_repeat=%llu first_skip=%llu fallback=%llu admit=%llu evict=%llu entries=%zu MB=%llu swap_fast=%llu/%lluMB] r54[fused=%llu/%lluMB none_direct=%llu memo_hit=%llu memo_miss=%llu dedup_hit=%llu] r50pipe[state=%d saves=%llu save_ms=%llu loaded_KB=%llu saved_KB=%llu]\n",
         (unsigned long long)im.draw_counter,
         (unsigned long long)(im.r49_module_ns/1000000),(unsigned long long)im.r49_module_miss,
         (unsigned long long)(im.r49_layout_ns/1000000),(unsigned long long)im.r49_layout_miss,
@@ -5045,6 +5224,12 @@ bool VulkanDrawRenderer::record_draw_impl(
           (unsigned long long)(im.lazy_ssbo_bytes/1048576),
           (unsigned long long)im.r50_swap_fast_n,
           (unsigned long long)(im.r50_swap_fast_B/1048576),
+          (unsigned long long)im.r54_fused_n,
+          (unsigned long long)(im.r54_fused_B / 1048576),
+          (unsigned long long)im.r54_none_direct_n,
+          (unsigned long long)im.r54_desc_memo_hit,
+          (unsigned long long)im.r54_desc_memo_miss,
+          (unsigned long long)im.r54_ssbo_dedup_hit,
           im.r50_pipe_state, (unsigned long long)im.r50_pipe_saves,
           (unsigned long long)(im.r50_pipe_save_ns / 1000000),
           (unsigned long long)(im.r50_pipe_loaded_B / 1024),

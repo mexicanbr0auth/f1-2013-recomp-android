@@ -67,6 +67,8 @@ public:
     const std::vector<VkImage>& images() const noexcept { return images_; }
     // v193 integração: swapchain aceita blit (TRANSFER_DST) do host RT.
     bool transfer_dst_supported() const noexcept { return transfer_dst_; }
+    // Rodada54e: modo de present escolhido (MAILBOX->FIFO_RELAXED->FIFO).
+    VkPresentModeKHR present_mode() const noexcept { return present_mode_; }
 
 private:
     void reset() noexcept;
@@ -80,6 +82,7 @@ private:
         VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR};
     std::vector<VkImage> images_;
     bool transfer_dst_{};
+    VkPresentModeKHR present_mode_{VK_PRESENT_MODE_FIFO_KHR};
 };
 
 }  // namespace xenos_vk

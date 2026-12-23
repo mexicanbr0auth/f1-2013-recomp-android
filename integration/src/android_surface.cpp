@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace xenos_vk {
@@ -77,7 +79,9 @@ AndroidSwapchain::AndroidSwapchain(AndroidSwapchain&& other) noexcept
       pre_transform_(std::exchange(
           other.pre_transform_, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)),
       images_(std::move(other.images_)),
-      transfer_dst_(std::exchange(other.transfer_dst_, false)) {}
+      transfer_dst_(std::exchange(other.transfer_dst_, false)),
+      present_mode_(std::exchange(other.present_mode_,
+                                  VK_PRESENT_MODE_FIFO_KHR)) {}
 
 AndroidSwapchain& AndroidSwapchain::operator=(AndroidSwapchain&& other) noexcept {
     if (this == &other) return *this;
@@ -92,6 +96,7 @@ AndroidSwapchain& AndroidSwapchain::operator=(AndroidSwapchain&& other) noexcept
                                    VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
     images_ = std::move(other.images_);
     transfer_dst_ = std::exchange(other.transfer_dst_, false);
+    present_mode_ = std::exchange(other.present_mode_, VK_PRESENT_MODE_FIFO_KHR);
     return *this;
 }
 
@@ -105,6 +110,7 @@ void AndroidSwapchain::reset() noexcept {
     pre_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     images_.clear();
     transfer_dst_ = false;
+    present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
 }
 
 bool AndroidSwapchain::create(VkPhysicalDevice physical, VkDevice device,
@@ -177,7 +183,17 @@ bool AndroidSwapchain::create(VkPhysicalDevice physical, VkDevice device,
         return false;
     }
 
+    // Rodada54e (tecnica presenter, clean-room): minImageCount>=3
+    // (triple buffer) p/ acquire nao travar no compositor com
+    // present-on-latch; clamp ao max da superficie. Rollback
+    // F1_R54E_SWAPCHAIN_IMAGES=2 (legado min+1 em superficies min=1).
     uint32_t image_count = capabilities.minImageCount + 1;
+    {
+        const char* e = std::getenv("F1_R54E_SWAPCHAIN_IMAGES");
+        const long want = e ? std::atol(e) : 3;
+        if (want > 0)
+            image_count = std::max(image_count, uint32_t(want));
+    }
     if (capabilities.maxImageCount && image_count > capabilities.maxImageCount)
         image_count = capabilities.maxImageCount;
     VkCompositeAlphaFlagBitsKHR composite = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -234,7 +250,46 @@ bool AndroidSwapchain::create(VkPhysicalDevice physical, VkDevice device,
             capabilities.supportedTransforms, capabilities.currentTransform);
     info.preTransform = pre_transform;
     info.compositeAlpha = composite;
-    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // Rodada54e (tecnica presenter, clean-room; sem codigo copiado):
+    // MAILBOX -> FIFO_RELAXED -> FIFO. MAILBOX descarta frame
+    // enfileirado velho (latest wins), sem fila de present cheia
+    // atrasando o latch novo (device v234: FIFO 90Hz re-blit
+    // saturava BLASTBufferQueue). Com present-on-latch no host,
+    // present so acontece em frame novo. Rollback
+    // F1_R54E_PRESENT_MODE=fifo|fifo_relaxed|mailbox.
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    {
+        uint32_t mode_count = 0;
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(
+                physical, surface.handle(), &mode_count, nullptr) ==
+                VK_SUCCESS &&
+            mode_count) {
+            std::vector<VkPresentModeKHR> modes(mode_count);
+            if (vkGetPhysicalDeviceSurfacePresentModesKHR(
+                    physical, surface.handle(), &mode_count,
+                    modes.data()) == VK_SUCCESS) {
+                const char* e = std::getenv("F1_R54E_PRESENT_MODE");
+                const VkPresentModeKHR wanted[] = {
+                    VK_PRESENT_MODE_MAILBOX_KHR,
+                    VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+                    VK_PRESENT_MODE_FIFO_KHR};
+                for (VkPresentModeKHR candidate : wanted) {
+                    if (e && std::strcmp(e, "fifo") == 0 &&
+                        candidate != VK_PRESENT_MODE_FIFO_KHR)
+                        continue;
+                    if (e && std::strcmp(e, "fifo_relaxed") == 0 &&
+                        candidate == VK_PRESENT_MODE_MAILBOX_KHR)
+                        continue;
+                    if (std::find(modes.begin(), modes.end(), candidate) !=
+                        modes.end()) {
+                        present_mode = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    info.presentMode = present_mode;
     info.clipped = VK_TRUE;
 
     VkSwapchainKHR candidate = VK_NULL_HANDLE;
@@ -259,6 +314,7 @@ bool AndroidSwapchain::create(VkPhysicalDevice physical, VkDevice device,
             pre_transform_ = pre_transform;
             images_ = std::move(images);
             transfer_dst_ = transfer_dst;
+            present_mode_ = present_mode;
             return true;
         }
     }

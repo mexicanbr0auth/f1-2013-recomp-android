@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <dlfcn.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <unistd.h>
 #include <mutex>
@@ -260,6 +262,19 @@ private:
                 transform_name(swapchain_.current_transform()) +
                 " preTransform=" +
                 transform_name(swapchain_.pre_transform()) +
+                // Rodada54e: prova device do presenter (modo +
+                // imagens + present-on-latch).
+                " presentMode=" +
+                std::to_string(int(swapchain_.present_mode())) +
+                " images=" +
+                std::to_string(swapchain_.images().size()) +
+                " present_on_latch=" +
+                std::string(std::getenv("F1_R54E_PRESENT_ON_LATCH") &&
+                                    std::strcmp(std::getenv(
+                                                    "F1_R54E_PRESENT_ON_LATCH"),
+                                                "0") == 0
+                                ? "0"
+                                : "1") +
                 " (draw Xenos via host RT" +
                 (swapchain_.transfer_dst_supported()
                      ? "+blit letterbox"
@@ -382,6 +397,21 @@ private:
     }
 
     void render_loop() {
+        // Rodada54e (flicker/saturacao device v234): present so em
+        // latch novo. O legado re-blitava o mesmo latch a 90,8/s
+        // (FIFO 90Hz, BLASTBufferQueue max frames 4 saturado
+        // ~88/s) sem frame novo do guest — trabalho GPU/compositor
+        // puro e fila de present cheia atrasando o latch novo.
+        // Agora: sem sequence nova, nao adquire/submete/presenta;
+        // a tela segura o ultimo frame. Clear diagnostico (seq=0)
+        // apresenta 1x e espera o 1o latch. Rollback
+        // F1_R54E_PRESENT_ON_LATCH=0 = legado re-blit continuo.
+        static const bool present_on_latch = [] {
+            const char* e = std::getenv("F1_R54E_PRESENT_ON_LATCH");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        uint64_t last_presented_seq = UINT64_MAX;
+        bool clear_presented = false;
         size_t frame = 0;
         uint64_t presented = 0;
         uint64_t presented_total = 0;
@@ -392,6 +422,21 @@ private:
         uint64_t game_presented_window = 0;
         auto interval_start = std::chrono::steady_clock::now();
         while (running_.load(std::memory_order_acquire)) {
+            if (present_on_latch) {
+                uint64_t seq = 0;
+                {
+                    std::lock_guard frame_lock(shared_frame_.mutex);
+                    seq = shared_frame_.sequence;
+                }
+                const bool nothing_new =
+                    (seq == 0 && clear_presented) ||
+                    (seq != 0 && seq == last_presented_seq);
+                if (nothing_new) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(1));
+                    continue;
+                }
+            }
             VkResult result = vkWaitForFences(device_, 1, &frame_fences_[frame], VK_TRUE, UINT64_MAX);
             if (result != VK_SUCCESS) { set_error("vkWaitForFences: " + std::to_string(result)); break; }
             uint32_t image_index = 0;
@@ -526,6 +571,15 @@ private:
             }
             if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
                 set_error("vkQueuePresentKHR: " + std::to_string(result)); break;
+            }
+            // Rodada54e: registra o que foi apresentado p/ o gate
+            // present-on-latch nao re-blitar a mesma sequence.
+            {
+                std::lock_guard frame_lock(shared_frame_.mutex);
+                if (shared_frame_.sequence == 0)
+                    clear_presented = true;
+                else
+                    last_presented_seq = shared_frame_.presented_sequence;
             }
             ++presented;
             ++presented_total;
@@ -702,6 +756,110 @@ private:
     bool present_path_logged_{false};
 };
 
+
+// Hub v235: le filesDir/hub.cfg (escrito pelo app Java) ANTES da
+// surface/swapchain e do dlopen do runner, traduz a whitelist p/ as env
+// flags que host/backend/runner ja leem na inicializacao. Valor fora da
+// whitelist = ignorado (default seguro). Loga HUB_CONFIG no runner.log
+// (stdout ja redirecionado). Retorna present_res ("native" ou "WxH").
+std::string apply_hub_config(const std::string& files_dir) {
+    std::string present_res = "native";
+    const std::string path = files_dir + "/hub.cfg";
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) {
+        std::fprintf(stderr, "HUB_CONFIG absent (defaults seguros)\n");
+        return present_res;
+    }
+    char buf[8192]{};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    struct BoolEnv { const char* key; const char* env; };
+    static const BoolEnv kBools[] = {
+        {"present_on_latch", "F1_R54E_PRESENT_ON_LATCH"},
+        {"latch_defer", "F1_R54E_LATCH_DEFER"},
+        {"tex_gpu_copy", "F1_R53_TEX_GPU_COPY"},
+        {"tex_fast", "F1_R52_TEX_FAST"},
+        {"attr_small", "F1_R54_ATTR_SMALL_CACHE"},
+        {"fp_one", "F1_R54_FP_ONE"},
+        {"hook_dedup", "F1_R54_HOOK_DEDUP"},
+        {"lazy_fused", "F1_R54_LAZY_FUSED"},
+        {"ssbo_smallmap", "F1_R54_SSBO_SMALLMAP"},
+        {"desc_memo", "F1_R54_DESC_MEMO"},
+    };
+    std::string applied;
+    for (char* line = std::strtok(buf, "\n"); line;
+         line = std::strtok(nullptr, "\n")) {
+        char* eq = std::strchr(line, '=');
+        if (!eq || line[0] == '#') continue;
+        *eq = '\0';
+        const std::string key(line), val(eq + 1);
+        auto note = [&](const std::string& what) {
+            if (!applied.empty()) applied += ' ';
+            applied += key + "=" + what;
+        };
+        bool handled = false;
+        for (const auto& be : kBools) {
+            if (key != be.key) continue;
+            if (val == "1" || val == "0") {
+                setenv(be.env, val.c_str(), 1);
+                note(val);
+            }
+            handled = true;
+            break;
+        }
+        if (handled) continue;
+        if (key == "present_mode") {
+            if (val == "fifo" || val == "fifo_relaxed") {
+                setenv("F1_R54E_PRESENT_MODE", val.c_str(), 1);
+                note(val);
+            } else if (val == "auto") {
+                unsetenv("F1_R54E_PRESENT_MODE");
+                note("auto(mailbox-first)");
+            }
+        } else if (key == "swapchain_images") {
+            if (val == "2" || val == "3" || val == "4") {
+                setenv("F1_R54E_SWAPCHAIN_IMAGES", val.c_str(), 1);
+                note(val);
+            }
+        } else if (key == "present_res") {
+            if (val == "native" || val == "1920x1080" ||
+                val == "1280x720" || val == "960x540") {
+                present_res = val;
+                note(val);
+            }
+        } else if (key == "pipe_cache" || key == "translate_cache") {
+            const char* env = key == "pipe_cache"
+                ? "F1_R50_PIPE_CACHE_PATH" : "F1_R50_TRANSLATE_CACHE_PATH";
+            if (val == "1") {
+                const std::string cache = files_dir +
+                    (key == "pipe_cache" ? "/pipe.cache" : "/translate.cache");
+                setenv(env, cache.c_str(), 1);
+                note("1");
+            } else if (val == "0") {
+                unsetenv(env);
+                note("0");
+            }
+        } else if (key == "tf_cache") {
+            if (val == "1" || val == "0") {
+                setenv("F1_R54_TF_MEMO_POPULATE", val.c_str(), 1);
+                setenv("F1_R54_TF_STABLE_WINDOW", val.c_str(), 1);
+                note(val);
+            }
+        } else if (key == "diag_timing") {
+            // F1_DIAG_TIMING e por presenca da env: OFF = unsetenv.
+            if (val == "1") { setenv("F1_DIAG_TIMING", "1", 1); note("1"); }
+            else if (val == "0") { unsetenv("F1_DIAG_TIMING"); note("0"); }
+        }
+        // preset/volume/controles/hud/log: consumidos pelo app Java.
+    }
+    std::fprintf(stderr, "HUB_CONFIG %s\n",
+                 applied.empty() ? "(nenhuma chave valida; defaults)"
+                                 : applied.c_str());
+    std::fflush(stderr);
+    return present_res;
+}
+
 DiagnosticSurface surface;
 
 jstring to_java(JNIEnv* env, const std::string& text) {
@@ -860,6 +1018,13 @@ Java_com_f1recomp_RunnerService_nativeRun(JNIEnv* env, jclass, jobject java_surf
         setvbuf(stderr, nullptr, _IOLBF, 0);
         setvbuf(stdout, nullptr, _IOLBF, 0);
     }
+    // Hub v235: config do app aplicada antes da surface e do runner.
+    std::string hub_files_dir = ".";
+    {
+        const size_t slash = log.rfind('/');
+        if (slash != std::string::npos) hub_files_dir = log.substr(0, slash);
+    }
+    const std::string hub_present_res = apply_hub_config(hub_files_dir);
     // Rodada 9: a Activity entrega uma SurfaceView NOVA (BufferQueue
     // novo) a cada execução e destrói a diagnóstica antes, então IN_USE
     // aqui só pode ser disconnect ainda propagando no SurfaceFlinger.
@@ -871,6 +1036,18 @@ Java_com_f1recomp_RunnerService_nativeRun(JNIEnv* env, jclass, jobject java_surf
     std::string surface_status;
     for (int attempt = 1; attempt <= 3; ++attempt) {
         ANativeWindow* window = ANativeWindow_fromSurface(env, java_surface);
+        if (window && hub_present_res != "native") {
+            // Resolucao de APRESENTACAO (swapchain/compositor); o render
+            // interno guest segue 1280x720, o present escala p/ ca.
+            int w = 0, h = 0;
+            if (std::sscanf(hub_present_res.c_str(), "%dx%d", &w, &h) == 2 &&
+                w > 0 && h > 0) {
+                const int rc = ANativeWindow_setBuffersGeometry(window, w, h, 0);
+                std::fprintf(stderr,
+                             "HUB_CONFIG present_res=%s setBuffersGeometry rc=%d\n",
+                             hub_present_res.c_str(), rc);
+            }
+        }
         if (!window) {
             surface_status = "ERROR ANativeWindow_fromSurface falhou (surface inválida/destruída)";
         } else {

@@ -215,6 +215,7 @@ def apk(host_so, runner_so, out_name):
          APP/"src/main/java/com/f1recomp/RunnerService.java",
          APP/"src/main/java/com/f1recomp/SurfaceCycle.java",
          APP/"src/main/java/com/f1recomp/HudMetrics.java",
+         APP/"src/main/java/com/f1recomp/HubConfig.java",
          APP/"src/main/java/com/f1recomp/HudView.java",
          APP/"src/main/java/com/f1recomp/InputStateWriter.java",
          APP/"src/main/java/com/f1recomp/TouchMath.java",

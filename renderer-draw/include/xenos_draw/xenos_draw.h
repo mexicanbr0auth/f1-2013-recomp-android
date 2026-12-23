@@ -872,8 +872,14 @@ class ResolveStash {
   }
   // Fetch cuja base cai dentro de uma entrada (mismatch de endereco):
   // sincroniza p/ o decode legado ler o dado do resolve, nao o stale.
-  void sync_overlapping(uint32_t base, uint64_t size) {
-    if (pending_hook_ && base && size) pending_hook_(base, size, 0);
+  // r54a: skip_hook=true quando o lookup do mesmo fetch ja chamou o
+  // pending_hook cobrindo [base, base+size) (hook = r49 census find +
+  // scan de pendentes por chamada; lookup+sync eram 2 hooks/tex).
+  // O sync de dirty continua identico.
+  void sync_overlapping(uint32_t base, uint64_t size,
+                        bool skip_hook = false) {
+    if (!skip_hook && pending_hook_ && base && size)
+      pending_hook_(base, size, 0);
     if (mode_ != 2) return;
     // r50a (F1_R50_STASH_FAST=0 = scan legado de map_ inteiro):
     // miss_no_entry era 67k/90s com 75 entradas e sync overlap=0;

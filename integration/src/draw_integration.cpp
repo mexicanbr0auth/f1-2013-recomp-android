@@ -357,6 +357,40 @@ std::map<const void*, LatchRing>& latch_rings() {
     static std::map<const void*, LatchRing> rings;
     return rings;
 }
+// Rodada54 frente E (flicker device v234): 2 latches/swap alternando
+// estagios do mesmo frame guest. No video, video-quad (incondicional)
+// + ui-resolve publicam ~8,9Hz com swap 4,5/s; o gate do ui-resolve
+// (swap_count > last_latched_swap_) usa o contador da thread guest,
+// que corre a frente da worker PM4, entao nao garante 1 latch/swap
+// na ordem do stream. Correcao: ui-resolve vira candidato diferido —
+// o 1o candidato so marca pending; quem publica e o proximo ponto
+// completo do stream (video-quad/boundary/swap, que ja latcham e
+// limpam o pending) ou o 2o candidato ui-resolve (estagio final,
+// quando ha 2 resolves front/frame). Resultado: 1 latch completo
+// por swap, sempre no mesmo estagio. Cap de draws evita pending
+// eterno se os candidatos param (troca de fase). Rollback
+// F1_R54E_LATCH_DEFER=0 = legado (latch imediato no ui-resolve).
+bool r54e_latch_defer_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R54E_LATCH_DEFER");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+struct R54eLatchState {
+    bool ui_pending{};
+    bool cand_seen{};
+    uint64_t last_cand_rendered{};
+    uint64_t pending_swap{};
+    uint64_t pending_rendered{};
+    uint64_t cand_n{}, defer_n{}, publish_cand_n{}, publish_cap_n{},
+        cleared_by_other_n{}, front_resolve_n{}, front_resolve_ui8_n{},
+        suppressed_video_n{};
+};
+std::map<const void*, R54eLatchState>& r54e_states() {
+    static std::map<const void*, R54eLatchState> states;
+    return states;
+}
 bool r31a_alias_on() {
     static const bool on = [] {
         const char* e = std::getenv("F1_R31A_ALIAS");
@@ -1018,6 +1052,24 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                 (unsigned long long)rt.lazy_drop_n,
                 (unsigned long long)rt.lazy_drop_px,
                 (unsigned long long)rt.lazy_forced_n);
+            {
+                const auto& q = r54e_states()[this];
+                std::fprintf(stderr,
+                    "R54E_STATS defer=%d cand=%llu defer_n=%llu "
+                    "publish_cand=%llu publish_cap=%llu cleared_other=%llu "
+                    "suppressed_video=%llu "
+                    "front_resolve=%llu front_resolve_ui8=%llu pending=%d\n",
+                    r54e_latch_defer_on() ? 1 : 0,
+                    (unsigned long long)q.cand_n,
+                    (unsigned long long)q.defer_n,
+                    (unsigned long long)q.publish_cand_n,
+                    (unsigned long long)q.publish_cap_n,
+                    (unsigned long long)q.cleared_by_other_n,
+                    (unsigned long long)q.suppressed_video_n,
+                    (unsigned long long)q.front_resolve_n,
+                    (unsigned long long)q.front_resolve_ui8_n,
+                    q.ui_pending ? 1 : 0);
+            }
             if (r49_census_on()) {
                 const auto& q = r49();
                 std::fprintf(stderr,
@@ -2414,7 +2466,20 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                                            ".ppm");
                 }
             }
-            if (front_content && draw.textures.size() >= 2 && yuv_planes) {
+            // Rodada54e: cap do candidato diferido — se os candidatos
+            // ui-resolve param (troca de fase) e nenhum latch completo
+            // veio, publica apos 2000 draws em vez de segurar frame
+            // velho. No regime normal quem publica e video-quad/
+            // boundary/2o candidato, bem antes do cap.
+            auto& r54e = r54e_states()[this];
+            if (r54e_latch_defer_on() && r54e.ui_pending &&
+                draws_rendered_ - r54e.pending_rendered > 2000) {
+                if (latch_frame("ui-defer-cap")) {
+                    ++r54e.publish_cap_n;
+                    last_latched_swap_ = swaps;
+                }
+            } else if (front_content && draw.textures.size() >= 2 &&
+                       yuv_planes) {
                 // Quad de video e o composite final do ciclo: publica
                 // ja. Esperar o swap e corrida com o clear do ciclo
                 // seguinte (latch alternava preto/video na VM r18b).
@@ -2422,7 +2487,19 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                     last_latched_swap_ = swaps;
                     front_content_since_clear_ = false;
                 }
-            } else if (swaps > last_latched_swap_) {
+            } else if (swaps > last_latched_swap_ &&
+                       !(r54e_latch_defer_on() &&
+                         (r54e.ui_pending ||
+                          (r54e.cand_seen &&
+                           draws_rendered_ - r54e.last_cand_rendered <=
+                               2000)))) {
+                // Rodada54e: um unico ponto de latch por fase. Com
+                // candidatos ui ativos, o latch "swap" (1o
+                // front_content apos VdSwap, estagio inicial)
+                // alternava com o ui-resolve (estagio final) entre
+                // frames — 1 latch/swap mas estagio alternando =
+                // flicker. Swap so volta se candidatos param por
+                // >2000 draws (troca de fase; cap cobre o pending).
                 if (front_content && !video_active) {
                     if (latch_frame("swap")) last_latched_swap_ = swaps;
                 } else if (draws_since_latch_ > 2000 && front_clear &&
@@ -3139,12 +3216,46 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
     // Rodada28: resolve front apos a UI (mask7, >=8 draws) e o ponto
     // de frame completo do menu (tonemap+UI ja desenhados, antes da
     // reutilizacao do front pelos draws prim4 tex0 do ciclo seguinte).
-    if (src_ptr == &mrt_ && ui_draws_since_latch_ >= 8 &&
-        shared.swap_count.load(std::memory_order_acquire) >
-            last_latched_swap_) {
-        if (latch_frame("ui-resolve"))
-            last_latched_swap_ =
-                shared.swap_count.load(std::memory_order_acquire);
+    // Rodada54e: candidato diferido (ver r54e_latch_defer_on). O 1o
+    // candidato marca pending sem publicar nem resetar ui_draws; o
+    // 2o candidato (ou video-quad/boundary/swap) publica o frame
+    // completo e limpa o pending. 1 latch/swap, mesmo estagio.
+    {
+        auto& r54e = r54e_states()[this];
+        if (src_ptr == &mrt_) {
+            ++r54e.front_resolve_n;
+            if (ui_draws_since_latch_ >= 8) ++r54e.front_resolve_ui8_n;
+        }
+        if (src_ptr == &mrt_ && ui_draws_since_latch_ >= 8 &&
+            shared.swap_count.load(std::memory_order_acquire) >
+                last_latched_swap_) {
+            ++r54e.cand_n;
+            r54e.cand_seen = true;
+            r54e.last_cand_rendered = draws_rendered_;
+            // Com video ativo quem publica e o video-quad (frame
+            // completo); candidato ui no mesmo swap e o 2o latch
+            // que alternava com o video a ~8,9Hz no device v234.
+            const bool video_active =
+                video_quad_seen_ &&
+                draws_rendered_ - last_video_quad_rendered_ <= 1000;
+            if (r54e_latch_defer_on() && video_active) {
+                ++r54e.suppressed_video_n;
+            } else if (!r54e_latch_defer_on()) {
+                if (latch_frame("ui-resolve"))
+                    last_latched_swap_ =
+                        shared.swap_count.load(std::memory_order_acquire);
+            } else if (!r54e.ui_pending) {
+                r54e.ui_pending = true;
+                r54e.pending_swap =
+                    shared.swap_count.load(std::memory_order_acquire);
+                r54e.pending_rendered = draws_rendered_;
+                ++r54e.defer_n;
+            } else if (latch_frame("ui-resolve")) {
+                ++r54e.publish_cand_n;
+                last_latched_swap_ =
+                    shared.swap_count.load(std::memory_order_acquire);
+            }
+        }
     }
     // Rodada28 diag: dump fonte do resolve (RT0..3) p/ destinos da
     // cadeia menu, readback correto (flush+drain via dump_image_ppm,
@@ -4801,6 +4912,18 @@ bool DrawIntegration::latch_frame(const char* reason) {
     ++shared.sequence;
     draws_since_latch_ = 0;
     ui_draws_since_latch_ = 0;
+    // Rodada54e: qualquer latch publicado resolve o candidato
+    // diferido (video-quad/boundary/swap publicam o frame completo;
+    // ui-resolve e o 2o candidato). Sem isso o pending vazaria p/
+    // fase seguinte e suprimiria o 1o latch dela.
+    {
+        auto& r54e = r54e_states()[this];
+        if (r54e.ui_pending) {
+            r54e.ui_pending = false;
+            if (std::strcmp(reason, "ui-resolve") != 0)
+                ++r54e.cleared_by_other_n;
+        }
+    }
     if (shared.sequence == 1 || shared.sequence % 10 == 0 ||
         std::getenv("F1_DIAG_PINK"))
         log_line("PM4_FRAME_LATCHED sequence=" +
