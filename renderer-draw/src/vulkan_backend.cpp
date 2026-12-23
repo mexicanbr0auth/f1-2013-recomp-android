@@ -21,6 +21,8 @@
 #include <vector>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <unistd.h>
 
 namespace xenos_draw {
 namespace {
@@ -673,6 +675,580 @@ struct VulkanDrawRenderer::Impl {
         : r50_pipe_state == 2 ? "persistent-loaded" : "persistent-cold",
         data.size(), reject ? reject : "-", r50_pipe_path.empty() ? 0 : 1);
   }
+  // ---- r56 warmup: specs de pipeline persistentes + pre-compilacao
+  // O VkPipelineCache persistente (r50) so paga se o driver guardar
+  // blob (Mali sim, lavapipe nao: blob=32B) e mesmo assim o compile
+  // acontece no 1o draw que cria cada pipeline. Aqui a spec completa
+  // de cada pipeline criado (VS/PS por ucode_hash + alpha variant,
+  // topologia, vertex locations, bindings do layout, blend/depth/
+  // stencil/raster finais, formatos do RP, pipe_key exato do record)
+  // e gravada append-only em F1_R56_PIPE_SPEC_PATH; no proximo attach
+  // com F1_R56_SHADER_WARMUP=1 o warmup recria modulos de todos os
+  // shaders do cache de traducao e replaya as specs com o MESMO
+  // pipe_key, entao o 1o draw real acerta pipelines[] e nao paga
+  // vkCreateGraphicsPipelines no loading/menu. Spec com shader fora
+  // do snapshot (cache de traducao desligado/limpo) e pulada contada.
+  // Rollback: sem F1_R56_SHADER_WARMUP=1 nada grava nem replaya.
+  struct R56PipeSpec {
+    uint64_t pipe_key = 0, vs_hash = 0, ps_hash = 0, layout_key = 0;
+    uint32_t alpha_key = 0, topology = 0, restart = 0;
+    uint32_t attachment_count = 1, color_format = 0, depth_format = 0;
+    uint32_t desc_dyn = 0, cull_mode = 0, front_face = 0;
+    uint32_t depth_test = 0, depth_write = 0, depth_compare = 0;
+    uint32_t stencil_test = 0;
+    VkStencilOpState stencil_front{}, stencil_back{};
+    struct Blend {
+      uint32_t enable = 0, src_color = 0, dst_color = 0, op_color = 0;
+      uint32_t src_alpha = 0, dst_alpha = 0, op_alpha = 0, write_mask = 0;
+    };
+    Blend blends[4]{};
+    float blend_const[4]{};
+    std::vector<uint32_t> vtx_locations;
+    // (binding, VkDescriptorType, stageFlags) sem o binding 0
+    // (tipo do 0 vem de desc_dyn); stage exato do record (SSBO so VS)
+    struct Binding { uint32_t binding, type, stages; };
+    std::vector<Binding> bindings;
+  };
+  bool r56_specs_loaded = false, r56_spec_broken = false;
+  bool r56_warmup_done = false;
+  std::vector<R56PipeSpec> r56_specs;
+  std::unordered_set<uint64_t> r56_known_pipes;
+  std::vector<uint8_t> r56_spec_buf;
+  uint64_t r56_spec_buf_n = 0, r56_specs_recorded = 0;
+  uint64_t r56_warmup_modules = 0, r56_warmup_pipelines = 0;
+  VulkanDrawRenderer::ShaderWarmupStats r56_last_stats;
+  std::unordered_map<uint64_t, VkRenderPass> r56_dummy_rps;
+  static const char* r56_spec_path() {
+    static const char* p = [] {
+      const char* path = std::getenv("F1_R56_PIPE_SPEC_PATH");
+      return (path && *path) ? path : (const char*)nullptr;
+    }();
+    return p;
+  }
+  static bool r56_recording() {
+    return shader_warmup_enabled() && r56_spec_path() != nullptr;
+  }
+  static uint32_t r56_fnv(const uint8_t* p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 16777619u; }
+    return h;
+  }
+  void r56_spec_flush() {
+    const char* path = r56_spec_path();
+    if (!path || r56_spec_broken || r56_spec_buf.empty()) return;
+    bool ok = false;
+    if (FILE* f = std::fopen(path, "ab")) {
+      std::fseek(f, 0, SEEK_END);
+      if (std::ftell(f) == 0) {
+        const uint64_t magic = 0x0000363550503146ull;  // "F1PP56\0\0" LE
+        const uint32_t ver = 1, res = kShaderTranslatorVersion;
+        ok = std::fwrite(&magic, 8, 1, f) == 1 &&
+             std::fwrite(&ver, 4, 1, f) == 1 &&
+             std::fwrite(&res, 4, 1, f) == 1;
+      } else ok = true;
+      ok = ok && std::fwrite(r56_spec_buf.data(), 1, r56_spec_buf.size(),
+                             f) == r56_spec_buf.size();
+      ok = (std::fclose(f) == 0) && ok;
+    }
+    if (!ok) r56_spec_broken = true;
+    r56_spec_buf.clear();
+    r56_spec_buf_n = 0;
+  }
+  void r56_spec_record(const R56PipeSpec& s) {
+    if (!r56_recording() || r56_spec_broken) return;
+    if (!r56_known_pipes.insert(s.pipe_key).second) return;
+    std::vector<uint8_t> payload;
+    auto w32 = [&](uint32_t v) {
+      const size_t at = payload.size(); payload.resize(at + 4);
+      std::memcpy(payload.data() + at, &v, 4);
+    };
+    auto w64 = [&](uint64_t v) {
+      const size_t at = payload.size(); payload.resize(at + 8);
+      std::memcpy(payload.data() + at, &v, 8);
+    };
+    auto wf = [&](float v) { uint32_t b; std::memcpy(&b, &v, 4); w32(b); };
+    w64(s.pipe_key); w64(s.vs_hash); w64(s.ps_hash); w64(s.layout_key);
+    w32(s.alpha_key); w32(s.topology); w32(s.restart);
+    w32(s.attachment_count); w32(s.color_format); w32(s.depth_format);
+    w32(s.desc_dyn); w32(s.cull_mode); w32(s.front_face);
+    w32(s.depth_test); w32(s.depth_write); w32(s.depth_compare);
+    w32(s.stencil_test);
+    for (const VkStencilOpState* st : {&s.stencil_front, &s.stencil_back}) {
+      w32(uint32_t(st->failOp)); w32(uint32_t(st->passOp));
+      w32(uint32_t(st->depthFailOp)); w32(uint32_t(st->compareOp));
+      w32(st->compareMask); w32(st->writeMask); w32(st->reference);
+    }
+    for (const auto& b : s.blends) {
+      w32(b.enable); w32(b.src_color); w32(b.dst_color); w32(b.op_color);
+      w32(b.src_alpha); w32(b.dst_alpha); w32(b.op_alpha);
+      w32(b.write_mask);
+    }
+    for (float v : s.blend_const) wf(v);
+    w32(uint32_t(s.vtx_locations.size()));
+    for (uint32_t v : s.vtx_locations) w32(v);
+    w32(uint32_t(s.bindings.size()));
+    for (const auto& b : s.bindings) { w32(b.binding); w32(b.type); w32(b.stages); }
+    const uint32_t len = uint32_t(payload.size());
+    const uint32_t cks = r56_fnv(payload.data(), payload.size());
+    const size_t at = r56_spec_buf.size();
+    r56_spec_buf.resize(at + 16 + payload.size());
+    std::memcpy(r56_spec_buf.data() + at, &s.pipe_key, 8);
+    std::memcpy(r56_spec_buf.data() + at + 8, &len, 4);
+    std::memcpy(r56_spec_buf.data() + at + 12, &cks, 4);
+    std::memcpy(r56_spec_buf.data() + at + 16, payload.data(),
+                payload.size());
+    ++r56_specs_recorded;
+    if (++r56_spec_buf_n >= 16 || r56_spec_buf.size() >= (256u << 10))
+      r56_spec_flush();
+  }
+  void r56_specs_load() {
+    r56_specs_loaded = true;
+    const char* path = r56_spec_path();
+    if (!path) return;
+    const int64_t t0 = now_ns();
+    std::vector<uint8_t> data;
+    if (FILE* f = std::fopen(path, "rb")) {
+      std::fseek(f, 0, SEEK_END);
+      const long n = std::ftell(f);
+      std::fseek(f, 0, SEEK_SET);
+      if (n > 0 && n <= long(16ull << 20)) {
+        data.resize(size_t(n));
+        if (std::fread(data.data(), 1, data.size(), f) != data.size())
+          data.clear();
+      }
+      std::fclose(f);
+    }
+    size_t valid_end = 0;
+    const char* reject = nullptr;
+    bool invalidate = false;
+    if (data.size() >= 16) {
+      uint64_t magic; uint32_t ver, res;
+      std::memcpy(&magic, data.data(), 8);
+      std::memcpy(&ver, data.data() + 8, 4);
+      std::memcpy(&res, data.data() + 12, 4);
+      (void)res;  // versao do tradutor e informativa: spec e estado, o
+                  // SPIR-V vem do cache de traducao (invalidado la)
+      if (magic != 0x0000363550503146ull) reject = "header";
+      else if (ver != 1) { reject = "spec-version"; invalidate = true; }
+      else valid_end = 16;
+    } else if (!data.empty()) { reject = "short"; invalidate = true; }
+    size_t off = valid_end;
+    while (!reject && off + 16 <= data.size() && r56_specs.size() < 4096) {
+      uint64_t key; uint32_t len, cks;
+      std::memcpy(&key, data.data() + off, 8);
+      std::memcpy(&len, data.data() + off + 8, 4);
+      std::memcpy(&cks, data.data() + off + 12, 4);
+      if (len > (64u << 10) || off + 16 + len > data.size() ||
+          r56_fnv(data.data() + off + 16, len) != cks)
+        break;
+      const uint8_t* p = data.data() + off + 16;
+      const uint8_t* end = p + len;
+      auto rd32 = [&](uint32_t& v) {
+        if (end - p < 4) return false;
+        std::memcpy(&v, p, 4); p += 4; return true;
+      };
+      auto rd64 = [&](uint64_t& v) {
+        if (end - p < 8) return false;
+        std::memcpy(&v, p, 8); p += 8; return true;
+      };
+      R56PipeSpec s;
+      bool ok = rd64(s.pipe_key) && s.pipe_key == key && rd64(s.vs_hash) &&
+                rd64(s.ps_hash) && rd64(s.layout_key) &&
+                rd32(s.alpha_key) && rd32(s.topology) && rd32(s.restart) &&
+                rd32(s.attachment_count) && s.attachment_count >= 1 &&
+                s.attachment_count <= 4 && rd32(s.color_format) &&
+                rd32(s.depth_format) && rd32(s.desc_dyn) &&
+                rd32(s.cull_mode) && rd32(s.front_face) &&
+                rd32(s.depth_test) && rd32(s.depth_write) &&
+                rd32(s.depth_compare) && rd32(s.stencil_test);
+      for (VkStencilOpState* st : {&s.stencil_front, &s.stencil_back}) {
+        uint32_t v[7]{};
+        for (int i = 0; ok && i < 7; ++i) ok = rd32(v[i]);
+        if (!ok) break;
+        st->failOp = VkStencilOp(v[0]); st->passOp = VkStencilOp(v[1]);
+        st->depthFailOp = VkStencilOp(v[2]);
+        st->compareOp = VkCompareOp(v[3]);
+        st->compareMask = v[4]; st->writeMask = v[5]; st->reference = v[6];
+      }
+      for (auto& b : s.blends) {
+        ok = ok && rd32(b.enable) && rd32(b.src_color) && rd32(b.dst_color) &&
+             rd32(b.op_color) && rd32(b.src_alpha) && rd32(b.dst_alpha) &&
+             rd32(b.op_alpha) && rd32(b.write_mask);
+      }
+      for (float& v : s.blend_const) {
+        uint32_t bits = 0;
+        ok = ok && rd32(bits);
+        std::memcpy(&v, &bits, 4);
+      }
+      uint32_t cnt = 0;
+      ok = ok && rd32(cnt) && cnt <= 64;
+      for (uint32_t i = 0; ok && i < cnt; ++i) {
+        uint32_t v = 0; ok = rd32(v);
+        if (ok) s.vtx_locations.push_back(v);
+      }
+      ok = ok && rd32(cnt) && cnt <= 128;
+      for (uint32_t i = 0; ok && i < cnt; ++i) {
+        R56PipeSpec::Binding b{};
+        ok = rd32(b.binding) && rd32(b.type) && rd32(b.stages) &&
+             b.binding >= 1 && b.binding < 256;
+        if (ok) s.bindings.push_back(b);
+      }
+      if (!ok || p != end) break;
+      if (r56_known_pipes.insert(s.pipe_key).second)
+        r56_specs.push_back(std::move(s));
+      off += 16 + len;
+      valid_end = off;
+    }
+    if (invalidate) {
+      if (FILE* f = std::fopen(path, "wb")) std::fclose(f);
+      else r56_spec_broken = true;
+      valid_end = 0;
+    } else if (reject) {
+      r56_spec_broken = true;
+    } else if (valid_end < data.size()) {
+      if (FILE* f = std::fopen(path, "r+b")) {
+        if (::ftruncate(::fileno(f), long(valid_end)) != 0)
+          r56_spec_broken = true;
+        std::fclose(f);
+      } else r56_spec_broken = true;
+      reject = "tail-truncated";
+    }
+    std::fprintf(stderr,
+        "R56_PIPE_SPECS loaded=%zu bytes=%zu valid=%zu load_ms=%llu "
+        "reject=%s broken=%d\n",
+        r56_specs.size(), data.size(), valid_end,
+        (unsigned long long)((now_ns() - t0) / 1000000),
+        reject ? reject : "-", r56_spec_broken ? 1 : 0);
+  }
+  // Mesma chave de get_module no record (ucode_hash+stage+variante).
+  bool r56_get_module(const TranslatedShader& sh, uint64_t variant_key,
+                      const std::vector<uint32_t>* spirv_override,
+                      VkShaderModule& mod, std::string& error) {
+    const uint64_t key =
+        sh.ucode_hash ^ (uint64_t(sh.stage) << 63) ^
+        (variant_key * 1099511628211ull);
+    auto it = modules.find(key);
+    if (it != modules.end()) { mod = it->second; return true; }
+    const std::vector<uint32_t>& spirv =
+        spirv_override ? *spirv_override : *sh.spirv;
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = spirv.size() * 4;
+    info.pCode = spirv.data();
+    if (!vk_ok(vkCreateShaderModule(device, &info, nullptr, &mod),
+               "vkCreateShaderModule(warmup)", error))
+      return false;
+    modules[key] = mod;
+    ++r49_module_miss;
+    return true;
+  }
+  VkRenderPass r56_dummy_rp(uint32_t attachment_count, uint32_t color_format,
+                            uint32_t depth_format) {
+    const uint64_t key = uint64_t(color_format) |
+                         (uint64_t(depth_format) << 32) |
+                         (uint64_t(attachment_count) << 56);
+    auto it = r56_dummy_rps.find(key);
+    if (it != r56_dummy_rps.end()) return it->second;
+    // Pipeline compativel = mesmos formatos/amostras/contagem; load/
+    // store/layout do dummy nao afetam compatibilidade.
+    VkAttachmentDescription atts[5]{};
+    VkAttachmentReference color_refs[4]{};
+    for (uint32_t i = 0; i < attachment_count; ++i) {
+      atts[i].format = VkFormat(color_format);
+      atts[i].samples = VK_SAMPLE_COUNT_1_BIT;
+      atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      atts[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      atts[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      atts[i].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      atts[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      color_refs[i] = {i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    }
+    VkAttachmentReference depth_ref{};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = attachment_count;
+    sub.pColorAttachments = color_refs;
+    uint32_t total = attachment_count;
+    if (depth_format != uint32_t(VK_FORMAT_UNDEFINED)) {
+      VkAttachmentDescription& d = atts[attachment_count];
+      d.format = VkFormat(depth_format);
+      d.samples = VK_SAMPLE_COUNT_1_BIT;
+      d.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      d.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      d.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      d.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+      d.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      d.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      depth_ref = {attachment_count,
+                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+      sub.pDepthStencilAttachment = &depth_ref;
+      ++total;
+    }
+    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    info.attachmentCount = total;
+    info.pAttachments = atts;
+    info.subpassCount = 1;
+    info.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(device, &info, nullptr, &rp) != VK_SUCCESS)
+      return VK_NULL_HANDLE;
+    r56_dummy_rps[key] = rp;
+    return rp;
+  }
+  VulkanDrawRenderer::ShaderWarmupStats r56_warmup(
+      const VulkanDrawRenderer::WarmupProgress& progress) {
+    VulkanDrawRenderer::ShaderWarmupStats stats;
+    if (r56_warmup_done) return r56_last_stats;
+    if (!device) return stats;
+    r56_warmup_done = true;
+    const int64_t t0 = now_ns();
+    uint64_t max_ms = 10000;
+    if (const char* e = std::getenv("F1_R56_WARMUP_MAX_MS"))
+      max_ms = std::strtoull(e, nullptr, 10);
+    auto capped = [&] {
+      return max_ms > 0 &&
+             uint64_t(now_ns() - t0) / 1000000ull >= max_ms;
+    };
+    auto report = [&](const char* phase, uint64_t done, uint64_t total) {
+      std::fprintf(stderr, "R56_WARMUP phase=%s done=%llu total=%llu "
+                           "pct=%llu elapsed_ms=%llu\n",
+                   phase, (unsigned long long)done,
+                   (unsigned long long)total,
+                   (unsigned long long)(total ? done * 100 / total : 100),
+                   (unsigned long long)((now_ns() - t0) / 1000000));
+      std::fflush(stderr);
+      if (progress) progress(phase, done, total);
+    };
+    const std::vector<TranslatedShader> snapshot = warmup_shader_snapshot();
+    std::unordered_map<uint64_t, const TranslatedShader*> by_hash_stage;
+    for (const auto& sh : snapshot)
+      by_hash_stage[sh.ucode_hash ^ (uint64_t(sh.stage) << 63)] = &sh;
+    // Fase 1: modulos de todos os shaders conhecidos (dedup pela
+    // chave do record; variante de opcoes com mesmo ucode_hash reusa
+    // o 1o modulo, igual ao comportamento atual do record).
+    stats.modules_total = by_hash_stage.size();
+    report("modules", 0, stats.modules_total);
+    uint64_t done = 0;
+    for (const auto& [k, sh] : by_hash_stage) {
+      (void)k;
+      if (capped()) { stats.capped = true; break; }
+      VkShaderModule mod = VK_NULL_HANDLE;
+      std::string error;
+      const size_t before = modules.size();
+      if (sh->spirv && r56_get_module(*sh, 0, nullptr, mod, error) &&
+          modules.size() > before)
+        ++stats.modules_created;
+      if (++done % 32 == 0) report("modules", done, stats.modules_total);
+    }
+    report("modules", done, stats.modules_total);
+    r56_warmup_modules = stats.modules_created;
+    // Fase 2: replay das specs de pipeline de sessoes anteriores.
+    if (!r56_specs_loaded) r56_specs_load();
+    stats.pipelines_total = r56_specs.size();
+    report("pipelines", 0, stats.pipelines_total);
+    done = 0;
+    for (const R56PipeSpec& s : r56_specs) {
+      ++done;
+      if (done % 32 == 0) report("pipelines", done, stats.pipelines_total);
+      if (capped()) { stats.capped = true; break; }
+      if (pipelines.count(s.pipe_key)) continue;
+      auto vs_it = by_hash_stage.find(s.vs_hash);  // stage VS=0
+      auto ps_it = by_hash_stage.find(
+          s.ps_hash ^ (uint64_t(ShaderStage::kPixel) << 63));
+      if (vs_it == by_hash_stage.end() || ps_it == by_hash_stage.end() ||
+          !vs_it->second->spirv || !ps_it->second->spirv) {
+        ++stats.pipelines_skipped;
+        continue;
+      }
+      std::string error;
+      VkShaderModule vs_mod = VK_NULL_HANDLE, ps_mod = VK_NULL_HANDLE;
+      std::vector<uint32_t> ps_alpha;
+      const std::vector<uint32_t>* ps_override = nullptr;
+      if (s.alpha_key != 0) {
+        const uint64_t akey =
+            s.ps_hash ^ (uint64_t(ShaderStage::kPixel) << 63) ^
+            (uint64_t(s.alpha_key) * 1099511628211ull);
+        if (!modules.count(akey)) {
+          if (!apply_alpha_test_spirv(*ps_it->second->spirv, s.alpha_key,
+                                      ps_alpha, error)) {
+            ++stats.pipelines_skipped;
+            continue;
+          }
+          ps_override = &ps_alpha;
+        }
+      }
+      if (!r56_get_module(*vs_it->second, 0, nullptr, vs_mod, error) ||
+          !r56_get_module(*ps_it->second, s.alpha_key, ps_override, ps_mod,
+                          error)) {
+        ++stats.pipelines_skipped;
+        continue;
+      }
+      // Layouts nos mesmos mapas do record (reuso no 1o draw real).
+      const bool desc_dyn = s.desc_dyn != 0;
+      auto& set_layout_map = desc_dyn ? set_layouts_dyn : set_layouts;
+      VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+      auto slit = set_layout_map.find(s.layout_key);
+      if (slit != set_layout_map.end()) {
+        set_layout = slit->second;
+      } else {
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        bindings.push_back(
+            {0,
+             desc_dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                      : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+             1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+             nullptr});
+        for (const auto& b : s.bindings)
+          bindings.push_back({b.binding, VkDescriptorType(b.type), 1,
+                              VkShaderStageFlags(b.stages), nullptr});
+        VkDescriptorSetLayoutCreateInfo info{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        info.bindingCount = uint32_t(bindings.size());
+        info.pBindings = bindings.data();
+        if (vkCreateDescriptorSetLayout(device, &info, nullptr,
+                                        &set_layout) != VK_SUCCESS) {
+          ++stats.pipelines_skipped;
+          continue;
+        }
+        set_layout_map[s.layout_key] = set_layout;
+        ++r49_layout_miss;
+      }
+      auto& pipe_layout_map = desc_dyn ? layouts_dyn : layouts;
+      VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+      auto plit = pipe_layout_map.find(s.layout_key);
+      if (plit != pipe_layout_map.end()) {
+        pipe_layout = plit->second;
+      } else {
+        VkPushConstantRange pc_range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+        VkPipelineLayoutCreateInfo info{
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        info.setLayoutCount = 1;
+        info.pSetLayouts = &set_layout;
+        info.pushConstantRangeCount = 1;
+        info.pPushConstantRanges = &pc_range;
+        if (vkCreatePipelineLayout(device, &info, nullptr, &pipe_layout) !=
+            VK_SUCCESS) {
+          ++stats.pipelines_skipped;
+          continue;
+        }
+        pipe_layout_map[s.layout_key] = pipe_layout;
+      }
+      VkRenderPass rp =
+          r56_dummy_rp(s.attachment_count, s.color_format, s.depth_format);
+      if (!rp) { ++stats.pipelines_skipped; continue; }
+      VkPipelineShaderStageCreateInfo stages[2]{};
+      stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+      stages[0].module = vs_mod;
+      stages[0].pName = "main";
+      stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+      stages[1].module = ps_mod;
+      stages[1].pName = "main";
+      std::vector<VkVertexInputBindingDescription> vb;
+      std::vector<VkVertexInputAttributeDescription> va;
+      for (uint32_t loc : s.vtx_locations) {
+        vb.push_back({loc, 16, VK_VERTEX_INPUT_RATE_VERTEX});
+        va.push_back({loc, loc, VK_FORMAT_R32G32B32A32_SFLOAT, 0});
+      }
+      VkPipelineVertexInputStateCreateInfo vi{
+          VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+      vi.vertexBindingDescriptionCount = uint32_t(vb.size());
+      vi.pVertexBindingDescriptions = vb.data();
+      vi.vertexAttributeDescriptionCount = uint32_t(va.size());
+      vi.pVertexAttributeDescriptions = va.data();
+      VkPipelineInputAssemblyStateCreateInfo ia{
+          VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+      ia.topology = VkPrimitiveTopology(s.topology);
+      ia.primitiveRestartEnable = s.restart ? VK_TRUE : VK_FALSE;
+      VkPipelineViewportStateCreateInfo vp{
+          VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+      vp.viewportCount = 1;
+      vp.scissorCount = 1;
+      VkPipelineRasterizationStateCreateInfo rs{
+          VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+      rs.polygonMode = VK_POLYGON_MODE_FILL;
+      rs.cullMode = VkCullModeFlags(s.cull_mode);
+      rs.frontFace = VkFrontFace(s.front_face);
+      rs.lineWidth = 1.0f;
+      VkPipelineMultisampleStateCreateInfo ms{
+          VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+      ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+      VkPipelineDepthStencilStateCreateInfo ds{
+          VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+      ds.depthTestEnable = s.depth_test ? VK_TRUE : VK_FALSE;
+      ds.depthWriteEnable = s.depth_write ? VK_TRUE : VK_FALSE;
+      ds.depthCompareOp = VkCompareOp(s.depth_compare);
+      ds.stencilTestEnable = s.stencil_test ? VK_TRUE : VK_FALSE;
+      ds.front = s.stencil_front;
+      ds.back = s.stencil_back;
+      std::array<VkPipelineColorBlendAttachmentState, 4> blend_atts{};
+      for (uint32_t i = 0; i < s.attachment_count; ++i) {
+        const auto& b = s.blends[i];
+        VkPipelineColorBlendAttachmentState& att = blend_atts[i];
+        att.blendEnable = b.enable ? VK_TRUE : VK_FALSE;
+        att.srcColorBlendFactor = VkBlendFactor(b.src_color);
+        att.dstColorBlendFactor = VkBlendFactor(b.dst_color);
+        att.colorBlendOp = VkBlendOp(b.op_color);
+        att.srcAlphaBlendFactor = VkBlendFactor(b.src_alpha);
+        att.dstAlphaBlendFactor = VkBlendFactor(b.dst_alpha);
+        att.alphaBlendOp = VkBlendOp(b.op_alpha);
+        att.colorWriteMask = VkColorComponentFlags(b.write_mask);
+      }
+      VkPipelineColorBlendStateCreateInfo cb{
+          VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+      cb.attachmentCount = s.attachment_count;
+      cb.pAttachments = blend_atts.data();
+      std::memcpy(cb.blendConstants, s.blend_const, 16);
+      VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT,
+                               VK_DYNAMIC_STATE_SCISSOR};
+      VkPipelineDynamicStateCreateInfo dyn_info{
+          VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+      dyn_info.dynamicStateCount = 2;
+      dyn_info.pDynamicStates = dyn;
+      VkGraphicsPipelineCreateInfo info{
+          VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+      info.stageCount = 2;
+      info.pStages = stages;
+      info.pVertexInputState = &vi;
+      info.pInputAssemblyState = &ia;
+      info.pViewportState = &vp;
+      info.pRasterizationState = &rs;
+      info.pMultisampleState = &ms;
+      info.pDepthStencilState = &ds;
+      info.pColorBlendState = &cb;
+      info.pDynamicState = &dyn_info;
+      info.layout = pipe_layout;
+      info.renderPass = rp;
+      info.subpass = 0;
+      VkPipeline pipeline = VK_NULL_HANDLE;
+      if (vkCreateGraphicsPipelines(device, r50_pipe_cache, 1, &info,
+                                    nullptr, &pipeline) != VK_SUCCESS) {
+        ++stats.pipelines_skipped;
+        continue;
+      }
+      pipelines[s.pipe_key] = pipeline;
+      ++stats.pipelines_created;
+      r50_pipe_dirty = true;
+    }
+    report("pipelines", done, stats.pipelines_total);
+    r56_warmup_pipelines = stats.pipelines_created;
+    stats.ms = uint64_t(now_ns() - t0) / 1000000ull;
+    std::fprintf(stderr,
+        "R56_WARMUP phase=done modules=%llu/%llu pipelines=%llu/%llu "
+        "skipped=%llu capped=%d warmup_ms=%llu max_ms=%llu\n",
+        (unsigned long long)stats.modules_created,
+        (unsigned long long)stats.modules_total,
+        (unsigned long long)stats.pipelines_created,
+        (unsigned long long)stats.pipelines_total,
+        (unsigned long long)stats.pipelines_skipped,
+        stats.capped ? 1 : 0, (unsigned long long)stats.ms,
+        (unsigned long long)max_ms);
+    std::fflush(stderr);
+    r56_last_stats = stats;
+    return stats;
+  }
+
   static int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -917,7 +1493,20 @@ struct VulkanDrawRenderer::Impl {
       }
       if (lru == stash_images.end()) return false;
       if (!waited) { vkDeviceWaitIdle(device); waited = true; }
-      desc_cache_invalidate();  // r41: views do stash morrem abaixo
+      {  // r55: so sets com view/sampler desta entrada do stash
+        uint64_t dead[64];
+        size_t dn = 0;
+        for (auto& [vk, v] : lru->second.views) {
+          if (dn + 2 <= 64) {
+            dead[dn++] = uint64_t(v.view);
+            dead[dn++] = uint64_t(v.sampler);
+          }
+        }
+        if (dn < lru->second.views.size() * 2)
+          desc_cache_invalidate();
+        else
+          desc_cache_invalidate_handles(dead, dn, true);
+      }
       stash_image_bytes -= lru->second.bytes;
       destroy_stash_image(lru->second);
       stash_images.erase(lru);
@@ -960,7 +1549,9 @@ struct VulkanDrawRenderer::Impl {
         waited = true;
         ++r45_room_waits;
       }
-      desc_cache_invalidate();  // r41: view/sampler do cache morrem abaixo
+      desc_cache_invalidate_handles(
+          {uint64_t(lru->second.view), uint64_t(lru->second.sampler)},
+          true);  // r55 (era clear total r41)
       if (lru->second.sampler)
         vkDestroySampler(device, lru->second.sampler, nullptr);
       if (lru->second.view) vkDestroyImageView(device, lru->second.view, nullptr);
@@ -1035,7 +1626,8 @@ struct VulkanDrawRenderer::Impl {
       }
       if (lru == ssbo_cache.end()) return VK_NULL_HANDLE;
       vkDeviceWaitIdle(device);
-      desc_cache_invalidate();  // r41: buffer SSBO cacheado morre abaixo
+      desc_cache_invalidate_handles({uint64_t(lru->second.buffer)},
+                                    true);  // r55
       vkDestroyBuffer(device, lru->second.buffer, nullptr);
       vkFreeMemory(device, lru->second.memory, nullptr);
       ssbo_cache_bytes -= lru->second.bytes;
@@ -1151,6 +1743,23 @@ struct VulkanDrawRenderer::Impl {
     static const bool on = [] {
       const char* e = std::getenv("F1_R54_DESC_MEMO");
       return e && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+  }
+  // Rodada55 frente B (desc miss/inval): censo r55 @24k draws
+  // hit20716 miss3090 inval39 entries40 -- cada evict (tex17+ssbo24)
+  // limpava o cache inteiro e os sets alocados nunca voltavam ao pool
+  // (cap 1024; lavapipe mascara, Mali esgotaria -> bypass permanente).
+  // Seletivo: apaga so entradas cuja chave contem um handle que morre
+  // (todos os handles referenciados estao na chave por construcao;
+  // colisao com palavra de tamanho/binding so apaga a mais, nunca a
+  // menos) e recicla o set p/ miss do mesmo layout_key. Set apagado
+  // sem GPU drenada (retired) vai p/ quarentena e so recicla apos um
+  // inval drenado (waitIdle). Rollback F1_R55_DESC_SELECTIVE=0.
+  static bool r55_desc_selective() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R55_DESC_SELECTIVE");
+      return !e || std::strcmp(e, "0") != 0;
     }();
     return on;
   }
@@ -1307,7 +1916,8 @@ struct VulkanDrawRenderer::Impl {
       }
       if (lru == lazy_ssbo.end()) { ++r50_lazy_fallback; return nullptr; }
       vkDeviceWaitIdle(device);
-      desc_cache_invalidate();
+      desc_cache_invalidate_handles({uint64_t(lru->second.buffer)},
+                                    true);  // r55
       if (lru->second.mapped) vkUnmapMemory(device, lru->second.memory);
       vkDestroyBuffer(device, lru->second.buffer, nullptr);
       vkFreeMemory(device, lru->second.memory, nullptr);
@@ -1626,12 +2236,81 @@ struct VulkanDrawRenderer::Impl {
   uint64_t r54_memo_key[3 + 32 * 3 + 64 * 4] = {};
   size_t r54_memo_n = 0;
   VkDescriptorSet r54_memo_set = VK_NULL_HANDLE;
+  uint64_t r55_desc_sel_calls = 0, r55_desc_sel_erased = 0,
+           r55_desc_reused = 0;
+  struct R55FreeSet {
+    uint64_t layout_key;
+    VkDescriptorSet set;
+  };
+  std::vector<R55FreeSet> r55_desc_free, r55_desc_quarantine;
   void desc_cache_invalidate() {
     r54_memo_set = VK_NULL_HANDLE;
     r54_memo_n = 0;
     if (desc_cache.empty()) return;
+    if (r55_desc_selective()) {
+      for (auto& [k, set] : desc_cache) {
+        uint64_t lk = 0;
+        if (k.size() >= sizeof(lk)) std::memcpy(&lk, k.data(), sizeof(lk));
+        r55_desc_quarantine.push_back({lk, set});
+      }
+    }
     desc_cache.clear();
     ++desc_invalidations;
+  }
+  // r55: invalida so entradas que referenciam um dos handles mortos.
+  // drained=true: chamador ja fez vkDeviceWaitIdle (evict/recreate) --
+  // sets apagados reciclam ja e a quarentena e promovida. drained=
+  // false (retired): sets vao p/ quarentena (update de set possivel-
+  // mente em voo seria UB; mesma premissa do destroy do buffer).
+  void desc_cache_invalidate_handles(const uint64_t* handles, size_t n,
+                                     bool drained) {
+    if (!r55_desc_selective()) {
+      desc_cache_invalidate();
+      return;
+    }
+    ++r55_desc_sel_calls;
+    if (drained && !r55_desc_quarantine.empty()) {
+      r55_desc_free.insert(r55_desc_free.end(),
+                           r55_desc_quarantine.begin(),
+                           r55_desc_quarantine.end());
+      r55_desc_quarantine.clear();
+    }
+    r54_memo_set = VK_NULL_HANDLE;
+    r54_memo_n = 0;
+    if (desc_cache.empty() || n == 0) return;
+    size_t erased = 0;
+    for (auto it = desc_cache.begin(); it != desc_cache.end();) {
+      const size_t words = it->first.size() / sizeof(uint64_t);
+      // chave e string (SSO sem garantia de alinhamento 8): memcpy.
+      uint64_t kw[3 + 32 * 3 + 64 * 4];
+      const size_t wn = words < sizeof(kw) / sizeof(kw[0])
+                            ? words
+                            : sizeof(kw) / sizeof(kw[0]);
+      std::memcpy(kw, it->first.data(), wn * sizeof(uint64_t));
+      bool dead = false;
+      for (size_t i = 0; i < wn && !dead; ++i)
+        for (size_t h = 0; h < n; ++h)
+          if (handles[h] != 0 && kw[i] == handles[h]) {
+            dead = true;
+            break;
+          }
+      if (!dead) {
+        ++it;
+        continue;
+      }
+      const uint64_t lk = wn ? kw[0] : 0;
+      (drained ? r55_desc_free : r55_desc_quarantine)
+          .push_back({lk, it->second});
+      it = desc_cache.erase(it);
+      ++erased;
+    }
+    r55_desc_sel_erased += erased;
+    if (erased) ++desc_invalidations;
+  }
+  void desc_cache_invalidate_handles(
+      std::initializer_list<uint64_t> handles, bool drained) {
+    desc_cache_invalidate_handles(handles.begin(), handles.size(),
+                                  drained);
   }
   // So com GPU drenada (shutdown/~Impl apos waitIdle).
   void destroy_desc_cache() {
@@ -1639,6 +2318,8 @@ struct VulkanDrawRenderer::Impl {
       vkDestroyDescriptorPool(device, desc_cache_pool, nullptr);
     desc_cache_pool = VK_NULL_HANDLE;
     desc_cache.clear();
+    r55_desc_free.clear();
+    r55_desc_quarantine.clear();
     r54_memo_set = VK_NULL_HANDLE;
     r54_memo_n = 0;
     desc_cache_full = false;
@@ -2339,7 +3020,17 @@ struct VulkanDrawRenderer::Impl {
   uint64_t scratch_grows = 0, scratch_allocs = 0;
   void scratch_destroy_retired(ScratchSlot& sl) {
     // Rodada41: buffer retired pode ser o UBO de sets cacheados.
-    if (!sl.retired.empty()) desc_cache_invalidate();
+    // r55: seletivo por buffer, sem drain garantido -> quarentena.
+    if (!sl.retired.empty()) {
+      uint64_t dead[64];
+      size_t dn = 0;
+      for (auto& r : sl.retired)
+        if (dn < 64) dead[dn++] = uint64_t(r.buf);
+      if (dn < sl.retired.size())
+        desc_cache_invalidate();
+      else
+        desc_cache_invalidate_handles(dead, dn, false);
+    }
     for (auto& r : sl.retired) {
       if (r.mapped) vkUnmapMemory(device, r.mem);
       if (r.buf) vkDestroyBuffer(device, r.buf, nullptr);
@@ -2613,8 +3304,18 @@ bool VulkanDrawRenderer::attach(VkPhysicalDevice physical, VkDevice device,
   vkGetPhysicalDeviceMemoryProperties(physical, &impl_->mem_props);
   impl_->r50_props = props;
   impl_->r50_pipe_cache_init();
+  // Rodada56 warmup: pre-traduzido ja vem do cache de traducao (load
+  // eager no DrawBackend); aqui pre-compila modulos+pipelines antes
+  // do guest e antes da thread de record existir (sem race nos mapas).
+  if (shader_warmup_enabled()) impl_->r56_warmup({});
   impl_->pipe_create_pool();  // r43 frente B; no-op com flag OFF
   return true;
+}
+
+VulkanDrawRenderer::ShaderWarmupStats VulkanDrawRenderer::warmup_shaders(
+    const WarmupProgress& progress) {
+  if (!shader_warmup_enabled() || !impl_->device) return {};
+  return impl_->r56_warmup(progress);
 }
 
 void VulkanDrawRenderer::shutdown() {
@@ -2631,7 +3332,11 @@ void VulkanDrawRenderer::shutdown() {
   im.destroy_r51_buf_cache();  // r51b
   im.destroy_host_aliases();
   im.destroy_stash_images();
+  im.r56_spec_flush();  // r56: specs aprendidas nesta sessao
   im.r50_pipe_cache_destroy();
+  for (auto& [k, v] : im.r56_dummy_rps)
+    vkDestroyRenderPass(im.device, v, nullptr);
+  im.r56_dummy_rps.clear();
   for (auto& [k, v] : im.pipelines) vkDestroyPipeline(im.device, v, nullptr);
   for (auto& [k, v] : im.layouts) vkDestroyPipelineLayout(im.device, v, nullptr);
   for (auto& [k, v] : im.layouts_dyn) vkDestroyPipelineLayout(im.device, v, nullptr);
@@ -2692,7 +3397,21 @@ void VulkanDrawRenderer::Impl::apply_host_alias(uint32_t dest, VkImage src,
                  dest, a.width, a.height, int(a.format), width, height,
                  int(format));
     vkDeviceWaitIdle(im.device);
-    im.desc_cache_invalidate();  // r41: alias_views morrem abaixo
+    {  // r55: so sets com view/sampler das alias_views deste dest
+      uint64_t dead[64];
+      size_t dn = 0;
+      bool overflow = false;
+      for (auto& [k, v] : im.alias_views) {
+        if (uint32_t(k >> 32) != dest) continue;
+        if (dn + 2 > 64) { overflow = true; break; }
+        dead[dn++] = uint64_t(v.view);
+        dead[dn++] = uint64_t(v.sampler);
+      }
+      if (overflow)
+        im.desc_cache_invalidate();
+      else
+        im.desc_cache_invalidate_handles(dead, dn, true);
+    }
     for (auto it = im.alias_views.begin(); it != im.alias_views.end();) {
       if (uint32_t(it->first >> 32) == dest) {
         vkDestroySampler(im.device, it->second.sampler, nullptr);
@@ -3645,6 +4364,57 @@ bool VulkanDrawRenderer::record_draw_impl(
     im.pipelines[pipe_key] = pipeline; ++im.r49_pipe_miss;
     im.r50_pipe_dirty = true;
     if (im.r49_pipe_miss % 16 == 0) im.r50_pipe_save_pending = true;
+    // Rodada56: grava a spec p/ pre-compilar no proximo warmup.
+    // Estado final ja resolvido (diag flags/viewport sign incluidos
+    // nos valores Vk abaixo); pipe_key exato deste record.
+    if (Impl::r56_recording()) {
+      Impl::R56PipeSpec spec;
+      spec.pipe_key = pipe_key;
+      spec.vs_hash = draw.vertex_shader.ucode_hash;
+      spec.ps_hash = draw.pixel_shader.ucode_hash;
+      spec.layout_key = layout_key;
+      spec.alpha_key = uint32_t(alpha_key);
+      spec.topology = uint32_t(topology);
+      spec.restart = restart ? 1 : 0;
+      spec.attachment_count = attachment_count;
+      spec.color_format = uint32_t(rp_signature);
+      spec.depth_format = uint32_t(rp_signature >> 32);
+      spec.desc_dyn = desc_dyn ? 1 : 0;
+      spec.cull_mode = uint32_t(rs.cullMode);
+      spec.front_face = uint32_t(rs.frontFace);
+      spec.depth_test = ds.depthTestEnable ? 1 : 0;
+      spec.depth_write = ds.depthWriteEnable ? 1 : 0;
+      spec.depth_compare = uint32_t(ds.depthCompareOp);
+      spec.stencil_test = ds.stencilTestEnable ? 1 : 0;
+      spec.stencil_front = ds.front;
+      spec.stencil_back = ds.back;
+      for (uint32_t i = 0; i < attachment_count && i < 4; ++i) {
+        const VkPipelineColorBlendAttachmentState& att = blend_atts[i];
+        Impl::R56PipeSpec::Blend& b = spec.blends[i];
+        b.enable = att.blendEnable ? 1 : 0;
+        b.src_color = uint32_t(att.srcColorBlendFactor);
+        b.dst_color = uint32_t(att.dstColorBlendFactor);
+        b.op_color = uint32_t(att.colorBlendOp);
+        b.src_alpha = uint32_t(att.srcAlphaBlendFactor);
+        b.dst_alpha = uint32_t(att.dstAlphaBlendFactor);
+        b.op_alpha = uint32_t(att.alphaBlendOp);
+        b.write_mask = uint32_t(att.colorWriteMask);
+      }
+      std::memcpy(spec.blend_const, cb.blendConstants, 16);
+      for (const auto& use : draw.vertex_shader.vertex_fetches)
+        spec.vtx_locations.push_back(use.location);
+      for (const auto& t : draw.textures)
+        spec.bindings.push_back(
+            {t.binding,
+             uint32_t(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+             uint32_t(VK_SHADER_STAGE_VERTEX_BIT |
+                      VK_SHADER_STAGE_FRAGMENT_BIT)});
+      for (const auto& u : draw.vertex_shader.ssbo_fetches)
+        spec.bindings.push_back(
+            {u.binding, uint32_t(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+             uint32_t(VK_SHADER_STAGE_VERTEX_BIT)});
+      im.r56_spec_record(spec);
+    }
   }
 
   const int64_t rt2 = Impl::diag_timing() ? Impl::now_ns() : 0;
@@ -3654,6 +4424,7 @@ bool VulkanDrawRenderer::record_draw_impl(
   if (im.r50_pipe_save_pending) {
     im.r50_pipe_save_pending = false;
     im.r50_pipe_cache_save("periodic16");
+    im.r56_spec_flush();  // r56: junto do save periodico (kill nao perde)
   }
   // --- uploads
   // UBO: c[512] (VS+PS) sempre; +160 B de bool_loop[40] (offset 8192) quando
@@ -4256,7 +5027,20 @@ bool VulkanDrawRenderer::record_draw_impl(
                      tex.stash_key, sit->second.width, sit->second.height,
                      tex.constant.width, tex.constant.height);
         vkDeviceWaitIdle(im.device);
-        im.desc_cache_invalidate();  // r41: views do stash morrem abaixo
+        {  // r55: so sets com view/sampler desta entrada do stash
+          uint64_t dead[64];
+          size_t dn = 0;
+          for (auto& [vk, v] : sit->second.views) {
+            if (dn + 2 <= 64) {
+              dead[dn++] = uint64_t(v.view);
+              dead[dn++] = uint64_t(v.sampler);
+            }
+          }
+          if (dn < sit->second.views.size() * 2)
+            im.desc_cache_invalidate();
+          else
+            im.desc_cache_invalidate_handles(dead, dn, true);
+        }
         im.stash_image_bytes -= sit->second.bytes;
         im.destroy_stash_image(sit->second);
         im.stash_images.erase(sit);
@@ -4935,16 +5719,18 @@ bool VulkanDrawRenderer::record_draw_impl(
   };
   if (!set && desc_cacheable) {
     if (!im.desc_cache_pool) {
+      // r55: pool = 2x o cap de entradas (entradas vivas + free list
+      // de sets reciclaveis; sem isso free+entries estoura maxSets).
+      const uint32_t r55_pool_sets =
+          uint32_t(Impl::kDescCacheMaxEntries) *
+          (Impl::r55_desc_selective() ? 2u : 1u);
       VkDescriptorPoolSize sizes[3] = {
-          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-           uint32_t(Impl::kDescCacheMaxEntries)},
-          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-           uint32_t(Impl::kDescCacheMaxEntries) * 16u},
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-           uint32_t(Impl::kDescCacheMaxEntries) * 8u}};
+          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r55_pool_sets},
+          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r55_pool_sets * 16u},
+          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, r55_pool_sets * 8u}};
       VkDescriptorPoolCreateInfo pi{
           VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-      pi.maxSets = uint32_t(Impl::kDescCacheMaxEntries);
+      pi.maxSets = r55_pool_sets;
       pi.poolSizeCount = 3;
       pi.pPoolSizes = sizes;
       if (vkCreateDescriptorPool(im.device, &pi, nullptr,
@@ -4953,7 +5739,30 @@ bool VulkanDrawRenderer::record_draw_impl(
         im.desc_cache_full = true;
       }
     }
-    if (im.desc_cache_pool) {
+    // r55: recicla set apagado do mesmo layout (write_set reescreve
+    // todos os bindings do layout; pool nao vaza mais por inval).
+    if (Impl::r55_desc_selective()) {
+      for (size_t i = 0; i < im.r55_desc_free.size(); ++i) {
+        if (im.r55_desc_free[i].layout_key != layout_key) continue;
+        set = im.r55_desc_free[i].set;
+        im.r55_desc_free[i] = im.r55_desc_free.back();
+        im.r55_desc_free.pop_back();
+        ++im.r55_desc_reused;
+        break;
+      }
+      if (set) {
+        write_set(set);
+        im.desc_cache.emplace(std::string(desc_key_view), set);
+        ++im.desc_miss;
+        if (Impl::r54_desc_memo() && desc_key_n) {
+          std::memcpy(im.r54_memo_key, desc_key_stack,
+                      desc_key_n * sizeof(uint64_t));
+          im.r54_memo_n = desc_key_n;
+          im.r54_memo_set = set;
+        }
+      }
+    }
+    if (!set && im.desc_cache_pool) {
       VkDescriptorSetAllocateInfo alloc_info{
           VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
       alloc_info.descriptorPool = im.desc_cache_pool;
@@ -5283,7 +6092,9 @@ bool VulkanDrawRenderer::record_draw_impl(
           "R52_RECORD draws=%llu scratch[cap_MB=%llu retired_MB=%llu "
           "cursor_max_MB=%llu peak_MB=%llu grows=%llu fine=%llu "
           "overflow=%llu/%lluMB] ubo_range[avg_B=%llu full=%llu/%llu] "
-          "desc[hit=%llu miss=%llu inval=%llu entries=%zu]\n",
+          "desc[hit=%llu miss=%llu inval=%llu entries=%zu "
+          "r55[sel_calls=%llu sel_erased=%llu reused=%llu free=%zu "
+          "quar=%zu]]\n",
           (unsigned long long)im.draw_counter,
           (unsigned long long)(scratch_cap >> 20),
           (unsigned long long)(retired_cap >> 20),
@@ -5301,7 +6112,11 @@ bool VulkanDrawRenderer::record_draw_impl(
           (unsigned long long)im.desc_hit,
           (unsigned long long)im.desc_miss,
           (unsigned long long)im.desc_invalidations,
-          im.desc_cache.size());
+          im.desc_cache.size(),
+          (unsigned long long)im.r55_desc_sel_calls,
+          (unsigned long long)im.r55_desc_sel_erased,
+          (unsigned long long)im.r55_desc_reused,
+          im.r55_desc_free.size(), im.r55_desc_quarantine.size());
       }
   }
   return true;

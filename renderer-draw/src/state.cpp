@@ -49,6 +49,15 @@ bool r51_tex_fast() {
   static const bool on = r51_env_on("F1_R51_TEX_FAST");
   return on;
 }
+// Rodada55 frente B (tex_post one-off ~915ms flat = decode inicial):
+// caminho rapido byte-identico p/ BC 4x4 / 8_8_8_8 / 8-bit com storage
+// bulk (offset tiled com pitch/log2 hoisted, endian SWAR em registrador,
+// decode direto nas linhas de saida sem block_rgba+scatter, storage TLS
+// sem re-zero a cada resize). Rollback F1_R55_TEX_DECODE_FAST=0.
+bool r55_tex_decode_fast() {
+  static const bool on = r51_env_on("F1_R55_TEX_DECODE_FAST");
+  return on;
+}
 
 }  // namespace
 
@@ -1328,6 +1337,18 @@ struct LevelReader {
   Endian endian;
   uint32_t bytes_per_block;
   std::vector<std::byte> storage;
+  // r55: view sobre o storage TLS (sem move; extent exato, nunca le
+  // alem do que foi lido do guest nesta face).
+  std::span<const std::byte> storage_span{};
+  bool has_storage() const {
+    return !storage.empty() || !storage_span.empty();
+  }
+  const std::byte* storage_data() const {
+    return storage.empty() ? storage_span.data() : storage.data();
+  }
+  size_t storage_size() const {
+    return storage.empty() ? storage_span.size() : storage.size();
+  }
 
   bool read_element(uint32_t offset, uint8_t* out) const {
     const uint32_t group = endian_group_bytes(endian);
@@ -1350,9 +1371,9 @@ struct LevelReader {
     return true;
   }
   bool read_raw(uint32_t offset, uint8_t* out, uint32_t size) const {
-    if (!storage.empty()) {
-      if (uint64_t(offset) + size > storage.size()) return false;
-      std::memcpy(out, storage.data() + offset, size);
+    if (has_storage()) {
+      if (uint64_t(offset) + size > storage_size()) return false;
+      std::memcpy(out, storage_data() + offset, size);
       return true;
     }
     return read_guest((base_address + offset) & kPhysicalMask,
@@ -1421,6 +1442,169 @@ uint32_t xenos_tiled_offset_2d(uint32_t x_blocks, uint32_t y_blocks,
                          (offset & 0x3F);
   return static_cast<uint32_t>(result);
 }
+
+
+namespace {
+// r55: endian em registrador (mesma permutacao de grupos do
+// endian_transform_group, aplicada a 4/8 bytes de uma vez).
+inline uint32_t r55_endian32(uint32_t v, Endian e) noexcept {
+  switch (e) {
+    case Endian::k8in16:
+      return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+    case Endian::k8in32:
+      return __builtin_bswap32(v);
+    case Endian::k16in32:
+      return (v << 16) | (v >> 16);
+    default:
+      return v;
+  }
+}
+inline uint64_t r55_endian64(uint64_t v, Endian e) noexcept {
+  switch (e) {
+    case Endian::k8in16:
+      return ((v & 0x00FF00FF00FF00FFull) << 8) |
+             ((v >> 8) & 0x00FF00FF00FF00FFull);
+    case Endian::k8in32:
+      return (uint64_t(__builtin_bswap32(uint32_t(v))) |
+              (uint64_t(__builtin_bswap32(uint32_t(v >> 32))) << 32));
+    case Endian::k16in32:
+      return ((v & 0x0000FFFF0000FFFFull) << 16) |
+             ((v >> 16) & 0x0000FFFF0000FFFFull);
+    default:
+      return v;
+  }
+}
+// r55: offset tiled com pitch alinhado e bpb_log2 hoisted (aritmetica
+// identica a xenos_tiled_offset_2d; teste detile ancora as duas).
+inline uint32_t r55_tiled_offset(uint32_t x, uint32_t y, int64_t pitch32,
+                                 uint32_t bpb_log2) noexcept {
+  const int64_t macro =
+      ((int64_t(x) >> 5) + (int64_t(y) >> 5) * (pitch32 >> 5))
+      << (bpb_log2 + 7);
+  const int64_t micro = ((x & 7) + ((y & 0xE) << 2)) << bpb_log2;
+  const int64_t offset =
+      macro + ((micro & ~int64_t(0xF)) << 1) + (micro & 0xF) + ((y & 1) << 4);
+  return uint32_t(((offset & ~int64_t(0x1FF)) << 3) + ((y & 16) << 7) +
+                  ((offset & 0x1C0) << 2) +
+                  (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) +
+                  (offset & 0x3F));
+}
+// r55: endpoints BC identicos a bc_color_endpoints (saida uint32 LE
+// = bytes R,G,B,A em memoria, como o memcpy do caminho legado).
+inline void r55_bc_colors(uint16_t c0, uint16_t c1, bool four,
+                          uint32_t colors[4]) noexcept {
+  auto expand = [](uint16_t c) -> uint32_t {
+    const uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+    return ((r << 3) | (r >> 2)) | (((g << 2) | (g >> 4)) << 8) |
+           (((b << 3) | (b >> 2)) << 16) | (255u << 24);
+  };
+  colors[0] = expand(c0);
+  colors[1] = expand(c1);
+  auto ch = [](uint32_t v, int i) { return (v >> (8 * i)) & 0xFF; };
+  if (four) {
+    uint32_t c2 = 255u << 24, c3 = 255u << 24;
+    for (int i = 0; i < 3; ++i) {
+      c2 |= ((2 * ch(colors[0], i) + ch(colors[1], i) + 1) / 3) << (8 * i);
+      c3 |= ((ch(colors[0], i) + 2 * ch(colors[1], i) + 1) / 3) << (8 * i);
+    }
+    colors[2] = c2;
+    colors[3] = c3;
+  } else {
+    uint32_t c2 = 255u << 24;
+    for (int i = 0; i < 3; ++i)
+      c2 |= ((ch(colors[0], i) + ch(colors[1], i) + 1) / 2) << (8 * i);
+    colors[2] = c2;
+    colors[3] = 0;
+  }
+}
+inline void r55_bc4_table(const uint8_t* block, uint8_t table[8]) noexcept {
+  const uint32_t a0 = block[0], a1 = block[1];
+  table[0] = uint8_t(a0);
+  table[1] = uint8_t(a1);
+  if (a0 > a1) {
+    for (int i = 1; i <= 6; ++i)
+      table[1 + i] = uint8_t(((7 - i) * a0 + i * a1 + 3) / 7);
+  } else {
+    for (int i = 1; i <= 4; ++i)
+      table[1 + i] = uint8_t(((5 - i) * a0 + i * a1 + 2) / 5);
+    table[6] = 0;
+    table[7] = 255;
+  }
+}
+// r55: bloco 4x4 (BC/DXN/DXT3A/DXT5A) direto nas linhas de saida.
+// dst = primeiro pixel do bloco; stride_px = largura da imagem;
+// cols/rows = pixels validos do bloco (borda parcial). Semantica =
+// decode_texture_element + replicacao components==1 do legado.
+inline void r55_decode_block4x4(uint32_t base_format, const uint8_t* el,
+                                uint32_t* dst, uint32_t stride_px,
+                                uint32_t cols, uint32_t rows) noexcept {
+  if (base_format == 58) {  // DXT3A, components==1 -> replica
+    for (uint32_t y = 0; y < rows; ++y)
+      for (uint32_t x = 0; x < cols; ++x) {
+        const uint32_t i = y * 4 + x;
+        const uint32_t nib = (el[i / 2] >> ((i & 1) * 4)) & 0xF;
+        const uint32_t v = (nib << 4) | nib;
+        dst[y * stride_px + x] = v * 0x01010101u;
+      }
+    return;
+  }
+  if (base_format == 59 || base_format == 49) {  // BC4 / DXN(2xBC4)
+    uint8_t tx[8], ty[8];
+    r55_bc4_table(el, tx);
+    if (base_format == 49) r55_bc4_table(el + 8, ty);
+    uint64_t bx = 0, by = 0;
+    std::memcpy(&bx, el + 2, 6);
+    if (base_format == 49) std::memcpy(&by, el + 10, 6);
+    for (uint32_t y = 0; y < rows; ++y)
+      for (uint32_t x = 0; x < cols; ++x) {
+        const uint32_t i = y * 4 + x;
+        const uint32_t vx = tx[(bx >> (3 * i)) & 7];
+        dst[y * stride_px + x] =
+            base_format == 59
+                ? vx * 0x01010101u
+                : (vx | (uint32_t(ty[(by >> (3 * i)) & 7]) << 8) |
+                   (255u << 24));
+      }
+    return;
+  }
+  // BC1/2/3 (18/19/20)
+  const uint8_t* cb = el + (base_format == 18 ? 0 : 8);
+  uint16_t c0, c1;
+  std::memcpy(&c0, cb, 2);
+  std::memcpy(&c1, cb + 2, 2);
+  uint32_t indices;
+  std::memcpy(&indices, cb + 4, 4);
+  uint32_t colors[4];
+  r55_bc_colors(c0, c1, base_format != 18 || c0 > c1, colors);
+  uint8_t alphas[16];
+  if (base_format == 19) {
+    for (int i = 0; i < 16; ++i) {
+      const uint32_t nib = (el[i / 2] >> ((i & 1) * 4)) & 0xF;
+      alphas[i] = uint8_t((nib << 4) | nib);
+    }
+  } else if (base_format == 20) {
+    uint8_t table[8];
+    r55_bc4_table(el, table);
+    uint64_t abits = 0;
+    std::memcpy(&abits, el + 2, 6);
+    for (int i = 0; i < 16; ++i) alphas[i] = table[(abits >> (3 * i)) & 7];
+  }
+  for (uint32_t y = 0; y < rows; ++y) {
+    uint32_t* row = dst + y * stride_px;
+    const uint32_t base_i = y * 4;
+    if (base_format == 18) {
+      for (uint32_t x = 0; x < cols; ++x)
+        row[x] = colors[(indices >> (2 * (base_i + x))) & 3];
+    } else {
+      for (uint32_t x = 0; x < cols; ++x) {
+        const uint32_t i = base_i + x;
+        row[x] = (colors[(indices >> (2 * i)) & 3] & 0x00FFFFFFu) |
+                 (uint32_t(alphas[i]) << 24);
+      }
+    }
+  }
+}
+}  // namespace
 
 bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
                                const TextureFetchConstant& c,
@@ -1641,7 +1825,15 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
     if (extent > 0 && extent <= (128ull << 20)) {
       // r51: storage reusado entre decodes (alloc+zero do extent
       // inteiro por textura/mip/face; tex_post one-off 915ms).
-      if (r51_tex_fast()) {
+      if (r55_tex_decode_fast() && r51_tex_fast()) {
+        // r55: TLS so cresce (resize p/ baixo+para cima re-zeroava o
+        // extent inteiro a cada textura/mip); span com extent exato.
+        if (storage_tls.size() < extent)
+          storage_tls.resize(static_cast<size_t>(extent));
+        std::span<std::byte> view(storage_tls.data(),
+                                  static_cast<size_t>(extent));
+        if (read_guest(face_address, view)) reader.storage_span = view;
+      } else if (r51_tex_fast()) {
         storage_tls.resize(static_cast<size_t>(extent));
         if (read_guest(face_address, storage_tls))
           reader.storage = std::move(storage_tls);
@@ -1658,20 +1850,20 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
     // por linha (era read_element+decode+memcpy 4B por texel).
     if (r51_tex_fast() && !c.tiled && c.endian == Endian::kNone &&
         (info.base_format == 6 || info.base_format == 14) &&
-        info.components == 4 && !reader.storage.empty() &&
+        info.components == 4 && reader.has_storage() &&
         layout.offset_x_blocks == 0) {
       bool row_ok = true;
       for (uint32_t y = 0; y < layout.height; ++y) {
         const uint64_t off =
             uint64_t(y + layout.offset_y_blocks) * layout.pitch_blocks * 4;
-        if (off + uint64_t(layout.width) * 4 > reader.storage.size()) {
+        if (off + uint64_t(layout.width) * 4 > reader.storage_size()) {
           row_ok = false;
           break;
         }
         std::memcpy(&decoded.rgba[(size_t(y + face * layout.height) *
                                        layout.width) *
                                   4],
-                    reader.storage.data() + off, size_t(layout.width) * 4);
+                    reader.storage_data() + off, size_t(layout.width) * 4);
       }
       if (row_ok) {
         if (!reader.storage.empty())
@@ -1679,6 +1871,80 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
         continue;
       }
       // fora do storage: cai no caminho por elemento (erro nomeado).
+    }
+    // r55: decode rapido com storage bulk (BC 4x4, 8_8_8_8, 8-bit
+    // endian-none). Fora dessas condicoes cai no loop legado abaixo,
+    // identico. Offset fora do storage = mesmo erro nomeado do legado
+    // (read_element falharia no mesmo bloco, em ordem).
+    const bool r55_fast =
+        r55_tex_decode_fast() && reader.has_storage() &&
+        ((info.block_width == 4 && info.block_height == 4 &&
+          (info.base_format == 18 || info.base_format == 19 ||
+           info.base_format == 20 || info.base_format == 49 ||
+           info.base_format == 58 || info.base_format == 59)) ||
+         ((info.base_format == 6 || info.base_format == 14) &&
+          info.components == 4) ||
+         ((info.base_format == 2 || info.base_format == 8 ||
+           info.base_format == 9) &&
+          c.endian == Endian::kNone));
+    if (r55_fast) {
+      const uint8_t* src =
+          reinterpret_cast<const uint8_t*>(reader.storage_data());
+      const size_t src_size = reader.storage_size();
+      const int64_t pitch32 = align_up(layout.pitch_blocks, 32);
+      const uint32_t bpb_log2 = log2_floor_u32(bpb);
+      uint32_t* dst_base = reinterpret_cast<uint32_t*>(decoded.rgba.data()) +
+                           size_t(face) * layout.height * layout.width;
+      bool r55_ok = true;
+      for (uint32_t by = 0; by < blocks_y && r55_ok; ++by) {
+        for (uint32_t bx = 0; bx < blocks_x; ++bx) {
+          const uint32_t ex = bx + layout.offset_x_blocks;
+          const uint32_t ey = by + layout.offset_y_blocks;
+          const uint32_t offset =
+              c.tiled ? r55_tiled_offset(ex, ey, pitch32, bpb_log2)
+                      : (ey * layout.pitch_blocks + ex) * bpb;
+          if (uint64_t(offset) + bpb > src_size) {
+            error = "tfetch: leitura guest fora de range (nivel " +
+                    std::to_string(layout.level) + ", formato " +
+                    std::to_string(c.format) +
+                    (c.tiled ? ", tiled)" : ", linear)");
+            return false;
+          }
+          const uint8_t* el = src + offset;
+          if (info.block_width == 4) {
+            uint8_t buf[16] = {};
+            // endian por grupo de 2/4B dentro do bloco (bpb 8/16).
+            uint64_t w0, w1;
+            std::memcpy(&w0, el, 8);
+            w0 = r55_endian64(w0, c.endian);
+            std::memcpy(buf, &w0, 8);
+            if (bpb == 16) {
+              std::memcpy(&w1, el + 8, 8);
+              w1 = r55_endian64(w1, c.endian);
+              std::memcpy(buf + 8, &w1, 8);
+            }
+            const uint32_t cols =
+                std::min(4u, layout.width - bx * 4);
+            const uint32_t rows =
+                std::min(4u, layout.height - by * 4);
+            r55_decode_block4x4(info.base_format, buf,
+                                dst_base + size_t(by * 4) * layout.width +
+                                    bx * 4,
+                                layout.width, cols, rows);
+          } else if (bpb == 4) {  // 8_8_8_8
+            uint32_t v;
+            std::memcpy(&v, el, 4);
+            dst_base[size_t(by) * layout.width + bx] =
+                r55_endian32(v, c.endian);
+          } else {  // 8-bit, endian none, components==1 replica
+            dst_base[size_t(by) * layout.width + bx] =
+                uint32_t(el[0]) * 0x01010101u;
+          }
+        }
+      }
+      if (!reader.storage.empty())
+        storage_tls = std::move(reader.storage);
+      continue;  // proxima face
     }
     for (uint32_t by = 0; by < blocks_y; ++by) {
       for (uint32_t bx = 0; bx < blocks_x; ++bx) {

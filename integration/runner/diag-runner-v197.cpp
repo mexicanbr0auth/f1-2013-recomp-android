@@ -1275,6 +1275,7 @@ struct F1SegSnapSlot {
     uint32_t snap_fence_max = 0;
     uint64_t gen_seq = 0;  // r53c: seq do snapshot guardado (so diag)
     int r54c_early = 0;  // r54c: origem (early snap NAO promovido; sempre 0)
+    int r55c_origin = 0;  // r55c: 0=enqueue 1=watch 2=concl (watch/concl NAO promovidos; sempre 0)
 };
 static std::mutex f1_seg_snap_mutex;
 // r53c contadores (ring de geracoes NAO promovido: mecanismo
@@ -1289,6 +1290,14 @@ static std::atomic<uint64_t> r53c_prepare_n{0}, r53c_keep_n{0},
 static std::atomic<uint64_t> r54c_partial_hdr0_n{0},
     r54c_ret_early_n{0}, r54c_ret_device_n{0}, r54c_ret_cap_n{0},
     r54c_ret_noslot_n{0};
+// r55c: snapshot no sinal de conclusao TU230 + watcher NAO promovidos
+// (captura provada nas 2 vias, mas veto nao reproduziu nem no off;
+// concl dobra prepares, watcher custa thread+walk). So contadores de
+// vigilancia + r55c_origin no veto/restore: sem hook TU230, sem thread,
+// sem env concl/watch. Veto r50c intacto.
+static std::atomic<uint64_t> r55c_watch_store_n{0},
+    r55c_concl_call_n{0}, r55c_concl_store_n{0},
+    r55c_partial_skip_n{0}, r55c_incomplete_skip_n{0};
 static std::array<F1SegSnapSlot, 512> f1_seg_snap_slots{};
 extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                                            uint32_t cpu,
@@ -1336,6 +1345,21 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                 (unsigned long long)r54c_ret_cap_n.load(
                     std::memory_order_relaxed),
                 (unsigned long long)r54c_ret_noslot_n.load(
+                    std::memory_order_relaxed));
+        if (pn % 200 == 0)
+            std::fprintf(stderr,
+                "R55C_STATS watch_store=%llu concl_call=%llu "
+                "concl_store=%llu partial_skip=%llu "
+                "incomplete_skip=%llu\n",
+                (unsigned long long)r55c_watch_store_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r55c_concl_call_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r55c_concl_store_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r55c_partial_skip_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r55c_incomplete_skip_n.load(
                     std::memory_order_relaxed));
     }
     const uint32_t queue = device + 11576u + 108u * cpu;
@@ -1842,11 +1866,11 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                 std::fprintf(stderr,
                     "R50C_STALE_VETO seg=0x%08x pkt=0x%08x snap_fence_max=%u "
                     "cur_fence=%u ib_chunks=%u r53c_seq=%llu "
-                    "r54c_early=%d\n",
+                    "r54c_early=%d r55c_origin=%d\n",
                     seg, pkt, slot.snap_fence_max, cur_fence,
                     slot.ib_chunks,
                     (unsigned long long)slot.gen_seq,
-                    slot.r54c_early);
+                    slot.r54c_early, slot.r55c_origin);
                 return fail("snapshot-stale-fence");
             }
         }
@@ -1987,13 +2011,13 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                          "SEG_RESTORE n=%llu seg=0x%08x pkt=0x%08x "
                          "off=%u bytes=%zu hdr=0x%08x restores=%u "
                          "ib_chunks=%u ib_bytes=%u ib_incomplete=%d "
-                         "r53c_seq=%llu r54c_early=%d\n",
+                         "r53c_seq=%llu r54c_early=%d r55c_origin=%d\n",
                          static_cast<unsigned long long>(n), seg, pkt,
                          off, slot.bytes.size(), snap_hdr,
                          slot.restores, slot.ib_chunks, slot.ib_bytes,
                          slot.ib_incomplete,
                          (unsigned long long)slot.gen_seq,
-                         slot.r54c_early);
+                         slot.r54c_early, slot.r55c_origin);
         return 1;
     }
     return fail("sem-slot");
@@ -3278,7 +3302,54 @@ public:
 };
 static std::mutex guest_critical_sections_mutex;
 static std::unordered_map<uint32_t, std::shared_ptr<GuestCriticalSection>> guest_critical_sections;
+// r55 (device v235: RtlEnter+Leave = 7,7M chamadas/5440 swaps =
+// 1415/swap, todas pelo mutex global + unordered_map + shared_ptr
+// atomico, com 48 threads guest vivas): cache TLS de 4 entradas
+// addr->secao, validado por epoch. O epoch sobe em todo
+// RtlInitializeCriticalSection* (unico caminho que substitui uma
+// secao no mapa; nada apaga entradas), entao hit com epoch atual e
+// a mesma secao que o mapa devolveria. Rollback F1_R55_CS_FAST=0 =
+// legado exato (mutex+mapa+validacao a cada chamada).
+static std::atomic<uint64_t> guest_cs_epoch{1};
+static bool r55_cs_fast_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R55_CS_FAST");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+static void bump_cs_epoch() {
+    guest_cs_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
 static std::shared_ptr<GuestCriticalSection> find_critical_section(uint32_t address) {
+    if (r55_cs_fast_on()) {
+        struct Slot {
+            uint32_t address = 0;
+            uint64_t epoch = 0;
+            std::shared_ptr<GuestCriticalSection> section;
+        };
+        static thread_local Slot slots[4];
+        static thread_local uint32_t cursor = 0;
+        const uint64_t epoch =
+            guest_cs_epoch.load(std::memory_order_acquire);
+        for (auto& slot : slots)
+            if (slot.address == address && slot.epoch == epoch &&
+                slot.section)
+                return slot.section;
+        std::shared_ptr<GuestCriticalSection> found;
+        {
+            std::lock_guard lock(guest_critical_sections_mutex);
+            auto it = guest_critical_sections.find(address);
+            if (it != guest_critical_sections.end()) found = it->second;
+        }
+        if (found) {
+            Slot& slot = slots[cursor++ & 3];
+            slot.address = address;
+            slot.epoch = epoch;
+            slot.section = found;
+        }
+        return found;
+    }
     std::lock_guard lock(guest_critical_sections_mutex);
     auto it = guest_critical_sections.find(address);
     return it == guest_critical_sections.end() ? nullptr : it->second;
@@ -3356,24 +3427,40 @@ static void thread_checkpoint() {
                 flush_pending_fence_mirrors();
         }
     }
-    diag_hle_calls.fetch_add(1, std::memory_order_relaxed);
-    const uintptr_t diag_caller = reinterpret_cast<uintptr_t>(
-        __builtin_return_address(0));
-    diag_hle_record(diag_caller);
-    const int64_t now = diag_now_ms();
-    {
-        const uint32_t tid =
-            f1_thread_runtime::GuestThread::current_thread_id();
-        r24a_record_hle(tid, diag_caller);
-        if (tid < diag_thread_hle.size()) {
-            auto& slot = diag_thread_hle[tid];
-            slot.count.fetch_add(1, std::memory_order_relaxed);
-            slot.last_ms.store(now, std::memory_order_relaxed);
-            slot.caller.store(diag_caller, std::memory_order_relaxed);
+    const uint64_t hle_n =
+        diag_hle_calls.fetch_add(1, std::memory_order_relaxed);
+    // r55: o registro diag (hash probe atomico + clock + r24a +
+    // slot por thread) rodava em TODA chamada HLE (device v235:
+    // 2365 HLE/swap). Amostra 1/64: STALL_HLE_TOP vira estimativa
+    // (count amostrado, ranking preservado), diag_last_hle_ms
+    // atualiza a cada ~64 chamadas (stall age tem resolucao de
+    // segundos). Semantica intocada: fence flush acima e
+    // thread->checkpoint() abaixo seguem por chamada.
+    // Rollback F1_R55_HLE_DIAG_SAMPLE=0 = registro por chamada.
+    static const bool r55_sample = [] {
+        const char* e = std::getenv("F1_R55_HLE_DIAG_SAMPLE");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    if (!r55_sample || (hle_n & 63) == 0) {
+        const uintptr_t diag_caller = reinterpret_cast<uintptr_t>(
+            __builtin_return_address(0));
+        diag_hle_record(diag_caller);
+        const int64_t now = diag_now_ms();
+        {
+            const uint32_t tid =
+                f1_thread_runtime::GuestThread::current_thread_id();
+            r24a_record_hle(tid, diag_caller);
+            if (tid < diag_thread_hle.size()) {
+                auto& slot = diag_thread_hle[tid];
+                slot.count.fetch_add(1, std::memory_order_relaxed);
+                slot.last_ms.store(now, std::memory_order_relaxed);
+                slot.caller.store(diag_caller,
+                                  std::memory_order_relaxed);
+            }
         }
+        if (now - diag_last_hle_ms.load(std::memory_order_relaxed) > 50)
+            diag_last_hle_ms.store(now, std::memory_order_relaxed);
     }
-    if (now - diag_last_hle_ms.load(std::memory_order_relaxed) > 50)
-        diag_last_hle_ms.store(now, std::memory_order_relaxed);
     if (auto* thread = f1_thread_runtime::GuestThread::current()) thread->checkpoint();
 }
 static uint32_t dispatch_guest_entry(uint32_t address, PPCContext& ctx, uint8_t* base) {
@@ -4356,16 +4443,150 @@ static bool initialize_graphics_backend(xenos_vk::VulkanDeviceOwner& owner,
                     *static_cast<xenos_vk::XenosGraphicsDevice*>(ctx);
                 dev.read_registers_bulk_from_pm4_handler(indices, out);
             }};
+        // r55 frente A: cache TLS de intervalos de alocacao fisica no
+        // read_guest. Legado por chamada: mutex + scan linear de
+        // allocations_ + is_accessible (mutex + scan de paginas) 2x
+        // (dentro de guest_address_from_physical e de novo aqui) --
+        // ~15-20us medidos r54a, pagos por fingerprint/attr/tex/ssbo/
+        // index/shader. Agora: hit TLS (16 intervalos MRU) validado
+        // por XboxPhysicalMemory::generation() (sobe em allocate/
+        // release, unico caminho que muda alocacoes/protecao de
+        // alias fisico) copia direto, sem lock nem scan. Miss resolve
+        // pelo caminho legado via resolve_interval (intervalo inteiro
+        // + generation sob o mesmo lock) e preenche o cache; a 2a
+        // checagem is_accessible do legado sai no miss porque
+        // resolve_interval ja validou o mesmo range/alias sob lock
+        // (redundante). Generation re-checada apos o memcpy do hit:
+        // mudou durante a copia (free/realloc concorrente, corrida
+        // que o legado tambem tem entre resolve e memcpy) => refaz
+        // pelo caminho lento 1x. Rollback F1_R55_READ_GUEST_CACHE=0 =
+        // legado exato (inclusive a 2a is_accessible). Verify opt-in
+        // F1_R55_READ_GUEST_VERIFY=1: hit tambem resolve pelo lento e
+        // compara endereco+bytes; mismatch usa o lento e invalida.
+        // write_guest (resolve) intocado: frequencia baixa e PROT_WRITE
+        // nao pode sair de intervalo validado so p/ leitura.
         draw_config.read_guest = [](uint32_t guest_address,
                                     std::span<std::byte> output) {
             static std::atomic<uint64_t> unmapped_logs{0};
+            static const bool cache_on = [] {
+                const char* e = std::getenv("F1_R55_READ_GUEST_CACHE");
+                return !e || std::strcmp(e, "0") != 0;
+            }();
+            static const bool verify_on =
+                std::getenv("F1_R55_READ_GUEST_VERIFY") != nullptr;
+            static const bool stats_on =
+                std::getenv("F1_DIAG_TIMING") != nullptr;
+            struct RgEntry {
+                uint32_t phys_begin = 0;
+                uint64_t phys_end = 0;
+                uint32_t guest_begin = 0;
+                uint64_t generation = 0;
+            };
+            struct RgStats {
+                uint64_t calls = 0, hits = 0, misses = 0, gen_stale = 0;
+                uint64_t unmapped = 0, vok = 0, vmis = 0, vgen = 0, bytes_hit = 0;
+            };
+            static thread_local RgEntry rg_cache[16];
+            static thread_local const void* rg_owner = nullptr;
+            static thread_local RgStats rg_stats;
             if (!guest_arena || !physical_memory || output.empty())
                 return false;
             const uint32_t physical = guest_address & 0x1FFFFFFFu;
+            const uint64_t bytes = output.size();
+            ++rg_stats.calls;
+            if (stats_on && (rg_stats.calls & 0x3FFFu) == 0)
+                std::fprintf(stderr,
+                    "R55A_RG calls=%llu hits=%llu misses=%llu gen_stale=%llu "
+                    "unmapped=%llu vok=%llu vmis=%llu vgen=%llu bytes_hit=%llu "
+                    "cache_on=%d verify=%d\n",
+                    (unsigned long long)rg_stats.calls,
+                    (unsigned long long)rg_stats.hits,
+                    (unsigned long long)rg_stats.misses,
+                    (unsigned long long)rg_stats.gen_stale,
+                    (unsigned long long)rg_stats.unmapped,
+                    (unsigned long long)rg_stats.vok,
+                    (unsigned long long)rg_stats.vmis,
+                    (unsigned long long)rg_stats.vgen,
+                    (unsigned long long)rg_stats.bytes_hit,
+                    cache_on ? 1 : 0, verify_on ? 1 : 0);
+            if (cache_on) {
+                if (rg_owner != physical_memory.get()) {
+                    rg_owner = physical_memory.get();
+                    for (auto& entry : rg_cache) entry = RgEntry{};
+                }
+                const uint64_t generation = physical_memory->generation();
+                for (int i = 0; i < 16; ++i) {
+                    RgEntry& entry = rg_cache[i];
+                    if (physical < entry.phys_begin ||
+                        uint64_t(physical) + bytes > entry.phys_end)
+                        continue;
+                    if (entry.generation != generation) {
+                        ++rg_stats.gen_stale;
+                        break;
+                    }
+                    const uint32_t guest = entry.guest_begin +
+                        (physical - entry.phys_begin);
+                    std::memcpy(output.data(),
+                                guest_arena->base() + guest, bytes);
+                    if (physical_memory->generation() != generation) {
+                        ++rg_stats.gen_stale;
+                        break;  // refaz pelo lento abaixo
+                    }
+                    if (i != 0) std::swap(rg_cache[0], entry);
+                    if (verify_on) {
+                        uint32_t ip = 0, ig = 0;
+                        uint64_t isz = 0, igen = 0;
+                        const auto slow =
+                            physical_memory->resolve_interval(
+                                physical, bytes, false, ip, isz, ig, igen);
+                        if (igen != generation) ++rg_stats.vgen;
+                        if (slow && *slow == guest) {
+                            ++rg_stats.vok;
+                        } else {
+                            ++rg_stats.vmis;
+                            rg_cache[0].generation = 0;
+                            if (!slow) return false;
+                            std::memcpy(output.data(),
+                                        guest_arena->base() + *slow, bytes);
+                        }
+                    }
+                    ++rg_stats.hits;
+                    rg_stats.bytes_hit += bytes;
+                    return true;
+                }
+            }
+            ++rg_stats.misses;
+            if (!cache_on) {
+                // Rollback: legado exato.
+                std::optional<uint32_t> guest =
+                    physical_memory->guest_address_from_physical(physical,
+                                                                 bytes);
+                if (!guest) {
+                    ++rg_stats.unmapped;
+                    const uint64_t count =
+                        unmapped_logs.fetch_add(1, std::memory_order_relaxed);
+                    if (count == 0 || count % 600 == 0)
+                        std::fprintf(stderr,
+                            "PM4_DRAW_GUEST_READ_UNMAPPED physical=0x%08x bytes=%zu "
+                            "[ocorrencias=%llu] (fora das alocacoes fisicas rastreadas)\n",
+                            physical, output.size(),
+                            static_cast<unsigned long long>(count + 1));
+                    return false;
+                }
+                if (!guest_arena->is_accessible(*guest, bytes, PROT_READ))
+                    return false;
+                std::memcpy(output.data(), guest_arena->base() + *guest,
+                            bytes);
+                return true;
+            }
+            uint32_t interval_physical = 0, interval_guest = 0;
+            uint64_t interval_size = 0, interval_generation = 0;
             std::optional<uint32_t> guest =
-                physical_memory->guest_address_from_physical(physical,
-                                                             output.size());
+                physical_memory->resolve_interval(
+                    physical, bytes, false, interval_physical,
+                    interval_size, interval_guest, interval_generation);
             if (!guest) {
+                ++rg_stats.unmapped;
                 const uint64_t count =
                     unmapped_logs.fetch_add(1, std::memory_order_relaxed);
                 if (count == 0 || count % 600 == 0)
@@ -4376,10 +4597,17 @@ static bool initialize_graphics_backend(xenos_vk::VulkanDeviceOwner& owner,
                         static_cast<unsigned long long>(count + 1));
                 return false;
             }
-            if (!guest_arena->is_accessible(*guest, output.size(), PROT_READ))
-                return false;
-            std::memcpy(output.data(), guest_arena->base() + *guest,
-                        output.size());
+            // Insere na frente (MRU); intervalo repetido so atualiza.
+            RgEntry fresh{interval_physical,
+                          uint64_t(interval_physical) + interval_size,
+                          interval_guest, interval_generation};
+            int slot = 15;
+            for (int i = 0; i < 16; ++i)
+                if (rg_cache[i].phys_begin == fresh.phys_begin &&
+                    rg_cache[i].phys_end == fresh.phys_end) { slot = i; break; }
+            for (int i = slot; i > 0; --i) rg_cache[i] = rg_cache[i - 1];
+            rg_cache[0] = fresh;
+            std::memcpy(output.data(), guest_arena->base() + *guest, bytes);
             return true;
         };
         // v194: write_guest do resolve EDRAM (antes nao injetado ->
@@ -5772,6 +6000,7 @@ void __imp__RtlInitializeCriticalSection(PPCContext& ctx, uint8_t*) {
         std::lock_guard lock(guest_critical_sections_mutex);
         guest_critical_sections[address] = std::make_shared<GuestCriticalSection>();
     }
+    bump_cs_epoch(); // r55: invalida cache TLS de CS
 }
 
 void __imp__RtlInitializeCriticalSectionAndSpinCount(PPCContext& ctx, uint8_t*) {
@@ -5799,6 +6028,7 @@ void __imp__RtlInitializeCriticalSectionAndSpinCount(PPCContext& ctx, uint8_t*) 
         std::lock_guard lock(guest_critical_sections_mutex);
         guest_critical_sections[address] = std::make_shared<GuestCriticalSection>();
     }
+    bump_cs_epoch(); // r55: invalida cache TLS de CS
     ctx.r3.u64 = 0; // STATUS_SUCCESS
 }
 
@@ -5822,7 +6052,11 @@ void __imp__RtlEnterCriticalSection(PPCContext& ctx, uint8_t*) {
     thread_checkpoint();
     const uint32_t address = ctx.r3.u32;
     auto section = find_critical_section(address);
-    if (!valid_critical_section(address) || !section) {
+    // r55: secao no mapa => endereco ja validado no init; revalidar
+    // (is_accessible) a cada enter/leave e custo puro. Rollback
+    // F1_R55_CS_FAST=0 mantem a validacao legada.
+    if (!section ||
+        (!r55_cs_fast_on() && !valid_critical_section(address))) {
         ctx.r3.u64 = 0xC000000D;
         return;
     }
@@ -5875,7 +6109,11 @@ void __imp__RtlLeaveCriticalSection(PPCContext& ctx, uint8_t*) {
     thread_checkpoint();
     const uint32_t address = ctx.r3.u32;
     auto section = find_critical_section(address);
-    if (!valid_critical_section(address) || !section) {
+    // r55: secao no mapa => endereco ja validado no init; revalidar
+    // (is_accessible) a cada enter/leave e custo puro. Rollback
+    // F1_R55_CS_FAST=0 mantem a validacao legada.
+    if (!section ||
+        (!r55_cs_fast_on() && !valid_critical_section(address))) {
         ctx.r3.u64 = 0xC000000D;
         return;
     }
@@ -11100,6 +11338,7 @@ static PPC_FUNC(enter_main_module) {
         std::lock_guard lock(guest_critical_sections_mutex);
         guest_critical_sections[hsio_lock] = std::make_shared<GuestCriticalSection>();
     }
+    bump_cs_epoch(); // r55
     (void)map_kernel_data(0x820008EC, 0x58010100, "XboxKrnlVersion", kernel_version);
     (void)map_kernel_data(0x820008FC, 0x59000100, "KeDebugMonitorData", null_word);
     ex_thread_object_type_address = map_kernel_data(

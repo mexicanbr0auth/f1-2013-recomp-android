@@ -1,6 +1,7 @@
 #pragma once
 #include "guest-arena.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -43,6 +44,11 @@ class XboxPhysicalMemory {
     mutable std::mutex mutex_;
     std::map<uint32_t, Allocation> allocations_; // keyed by guest alias address
     uint64_t next_allocation_id_ = 1;
+    // r55 frente A: sobe em todo allocate/release bem-sucedido (unico
+    // caminho que muda o conjunto de alocacoes fisicas e a protecao dos
+    // aliases A/C/E; grep: arena_.protect em alias fisico so aqui).
+    // Cache de intervalo do read_guest valida contra isto sem lock.
+    mutable std::atomic<uint64_t> generation_{1};
 
     static bool round_up(uint64_t value, uint64_t alignment, uint64_t& output) {
         if (!alignment || value > UINT64_MAX - (alignment - 1)) return false;
@@ -177,6 +183,7 @@ public:
         }
         allocations_.emplace(uint32_t(guest_address),
                              Allocation{next_allocation_id_++, candidate, size, false});
+        generation_.fetch_add(1, std::memory_order_acq_rel);
         return uint32_t(guest_address);
     }
 
@@ -204,9 +211,20 @@ public:
         return uint32_t(offset);
     }
 
-    std::optional<uint32_t> guest_address_from_physical(uint32_t physical,
-                                                         uint64_t length,
-                                                         bool write = false) const {
+    uint64_t generation() const {
+        return generation_.load(std::memory_order_acquire);
+    }
+
+    // r55 frente A: mesma resolucao legada (scan sob mutex, primeira
+    // alocacao que contem o range, is_accessible no alias dela), mas
+    // devolve tambem o intervalo inteiro da alocacao + generation
+    // snapshot tirado sob o mesmo lock, p/ o cache TLS do read_guest
+    // servir leituras seguintes dentro do intervalo sem lock/scan
+    // enquanto generation() nao mudar.
+    std::optional<uint32_t> resolve_interval(
+            uint32_t physical, uint64_t length, bool write,
+            uint32_t& interval_physical, uint64_t& interval_size,
+            uint32_t& interval_guest, uint64_t& interval_generation) const {
         if (!length || physical >= physical_size_ ||
             length > physical_size_ - physical) return std::nullopt;
         std::lock_guard lock(mutex_);
@@ -219,9 +237,24 @@ public:
                 !arena_.is_accessible(uint32_t(address), length,
                                       write ? PROT_WRITE : PROT_READ))
                 return std::nullopt;
+            interval_physical = uint32_t(allocation.physical);
+            interval_size = allocation.size;
+            interval_guest = guest;
+            interval_generation =
+                generation_.load(std::memory_order_relaxed);
             return uint32_t(address);
         }
         return std::nullopt;
+    }
+
+    std::optional<uint32_t> guest_address_from_physical(uint32_t physical,
+                                                         uint64_t length,
+                                                         bool write = false) const {
+        uint32_t interval_physical = 0, interval_guest = 0;
+        uint64_t interval_size = 0, interval_generation = 0;
+        return resolve_interval(physical, length, write, interval_physical,
+                                interval_size, interval_guest,
+                                interval_generation);
     }
 
     bool release(uint32_t address) {
@@ -234,6 +267,7 @@ public:
         // underlying physical alias mappings.
         if (!arena_.protect(address, size, PROT_READ | PROT_WRITE)) return false;
         allocations_.erase(it);
+        generation_.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
 };
