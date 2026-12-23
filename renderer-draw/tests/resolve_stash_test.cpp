@@ -266,6 +266,8 @@ int main() {
     pr.adopt_owner = buf;
     pr.adopt_data = buf->data();
     pr.adopt_size = buf->size();
+    pr.adopt_vk_buffer = 0x1234000ull;  // r53a handle ficticio
+    pr.adopt_vk_offset = 64;
     CHECK(stash.put_rect(pr), "adopt put");
     const bool zc_off = [] {
       const char* e = std::getenv("F1_R52_PUT_ZC");
@@ -289,6 +291,9 @@ int main() {
     }
     if (!zc_off) CHECK(al.rgba.empty() && al.ext_data == buf->data(),
                        "adopt sem copia (ext)");
+    if (!zc_off) CHECK(al.ext_vk_buffer == 0x1234000ull &&
+                           al.ext_vk_offset == 64,
+                       "r53a adopt_vk propagado p/ nivel");
     CHECK(stash.sync_dest(DEST), "adopt sync");
     CHECK(guest == pack_guest(DEST, W, pixels, W, H, false,
                               Endian::k8in32),
@@ -302,6 +307,8 @@ int main() {
                        "materialize census");
     CHECK(stash.lookup(fetch(DEST, W, H), hit, reason), "hit pos-banda");
     auto& bl = hit.decoded->levels[0];
+    if (!zc_off) CHECK(bl.ext_vk_buffer == 0 && bl.ext_data == nullptr,
+                       "r53a materialize limpa ext_vk");
     if (!zc_off)
       CHECK(std::memcmp(bl.data(), band.data(), band.size()) == 0 &&
                 std::memcmp(bl.data() + band.size(),

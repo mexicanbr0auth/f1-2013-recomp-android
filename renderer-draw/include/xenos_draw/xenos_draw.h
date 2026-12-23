@@ -115,6 +115,19 @@ using ReadGuestBytes =
     std::function<bool(uint32_t guest_address, std::span<std::byte> output)>;
 using ReadRegister = std::function<uint32_t(uint32_t index)>;
 
+// Rodada53 frente B (state bulk reader ABI): leitura em lote de
+// registradores do CP, fn-ptr+ctx sem type-erasure por registrador.
+// O backend resolve overlay-first (flat r51) e manda so os misses do
+// CP numa chamada; sem bulk injetado cai no loop read_reg legado.
+// Contrato identico ao read_reg: chamado na worker thread dentro do
+// handler PM4, sem lock novo, indices fora do register file = 0.
+struct RegisterBulkReader {
+  void* ctx = nullptr;
+  void (*read)(void* ctx, std::span<const uint32_t> indices,
+               std::span<uint32_t> out) = nullptr;
+  explicit operator bool() const noexcept { return read != nullptr; }
+};
+
 // ---------------------------------------------------------------- estado de draw
 struct Viewport {
   float x = 0, y = 0, width = 0, height = 0;  // height pode ser negativo (flip Y D3D)
@@ -252,6 +265,17 @@ ResolveState decode_resolve_state(const ReadRegister& read_reg);
 // RB_BLENDCONTROL1..3/RB_COLOR_MASK podem vir só pelo overlay.
 BlendState decode_blend_state(const ReadRegister& read_reg, uint32_t target,
                               const BlendState& rt0);
+// Rodada53 frente B: snapshot unico state+resolve+blend MRT+color_info
+// (42 registradores) p/ 1 leitura bulk/draw em vez de ~52 read_reg
+// std::function. indices()[i] casa com values[i] de
+// decode_draw_state_snapshot; unknown_reads>0 = decode pediu reg fora
+// da tabela (bug da tabela, valor 0 — censo no backend).
+std::span<const uint32_t> draw_state_snapshot_indices();
+// Decodifica direto nos campos de saida; retorna unknown_reads.
+uint32_t decode_draw_state_snapshot(
+    std::span<const uint32_t> values, DrawState& state,
+    ResolveState& resolve, std::array<BlendState, 4>& blends,
+    std::array<uint32_t, 4>& color_info_raw);
 // Parse do payload DRAW_INDX (viz token primeiro) / DRAW_INDX_2 (sem token).
 bool parse_draw_packet(uint8_t opcode, std::span<const uint32_t> payload,
                        DrawPacket& out, std::string& error);
@@ -291,6 +315,12 @@ VertexFetchConstant decode_vertex_fetch_constant(const ReadRegister& read_reg,
 // tf index 0..31 (6 dwords)
 TextureFetchConstant decode_texture_fetch_constant(const ReadRegister& read_reg,
                                                    uint32_t tf_index);
+// Rodada53 frente B: mesmos decodes a partir dos dwords crus ja lidos
+// em bulk (vertex 2 dwords, texture 6). Legacy acima delega p/ ca.
+VertexFetchConstant decode_vertex_fetch_constant_dwords(uint32_t d0,
+                                                        uint32_t d1);
+TextureFetchConstant decode_texture_fetch_constant_dwords(
+    std::span<const uint32_t, 6> dw);
 
 // ---------------------------------------------------------------- buffers guest
 // Índices decodificados (host, 32-bit), com endian aplicado e range-check
@@ -344,6 +374,13 @@ struct TextureLevelRgba8 {
   const uint8_t* ext_data = nullptr;
   size_t ext_size = 0;
   std::shared_ptr<void> ext_owner;
+  // r53a GPU copy direto: VkBuffer (handle como inteiro p/ nao
+  // incluir Vulkan aqui) + offset do mesmo buffer adotado, quando
+  // criado com TRANSFER_SRC. 0 = sem copy direto (staging CPU).
+  // Consumidor Vulkan retem ext_owner ate a fence do batch que
+  // gravou o vkCmdCopyBufferToImage (DrawResources::keep_alive).
+  uint64_t ext_vk_buffer = 0;
+  uint64_t ext_vk_offset = 0;
   const uint8_t* data() const { return ext_data ? ext_data : rgba.data(); }
   size_t size() const { return ext_data ? ext_size : rgba.size(); }
   bool empty() const { return size() == 0; }
@@ -411,6 +448,9 @@ class ResolveStash {
     std::shared_ptr<void> adopt_owner;
     const uint8_t* adopt_data = nullptr;
     size_t adopt_size = 0;
+    // r53a: VkBuffer/offset do buffer adotado (0 = staging legado).
+    uint64_t adopt_vk_buffer = 0;
+    uint64_t adopt_vk_offset = 0;
   };
   struct Stats {
     uint64_t put = 0, put_reject = 0, hit = 0, miss_no_entry = 0,
@@ -588,6 +628,8 @@ class ResolveStash {
                     std::min(level0.ext_size, need_bytes));
       level0.ext_data = nullptr;
       level0.ext_size = 0;
+      level0.ext_vk_buffer = 0;  // r53a
+      level0.ext_vk_offset = 0;
       level0.ext_owner.reset();
       ++stats_.adopt_materialize;
     }
@@ -650,6 +692,8 @@ class ResolveStash {
       level0.ext_data = p.adopt_data;
       level0.ext_size = size_t(p.pitch) * p.height * 4;
       level0.ext_owner = p.adopt_owner;
+      level0.ext_vk_buffer = p.adopt_vk_buffer;  // r53a
+      level0.ext_vk_offset = p.adopt_vk_offset;
       ++stats_.adopt_put;
       stats_.adopt_px += uint64_t(p.w) * p.h;
     }
@@ -1293,6 +1337,15 @@ struct PreparedDraw {
   uint32_t vertex_count = 0;      // vértices decodificados por atributo
   // Atributos interleaved por location: vertex_data[loc][v] = float4.
   std::vector<std::vector<std::array<float, 4>>> vertex_data;
+  // Rodada53 frente B (attr copy): paralelo a vertex_data; quando
+  // vertex_shared[loc] != nullptr ele e a fonte autoritativa e
+  // vertex_data[loc] fica VAZIO (hit de cache/memo do backend nao
+  // copia mais float4[vc] p/ a ABI; record le do shared, upload so
+  // no miss do VkBuffer persistente r51b). Consumidor deve usar
+  // vertex_attribute_data() abaixo, nao vertex_data direto.
+  // Rollback F1_R53_ATTR_SHARED=0 volta a copia (shared sempre null).
+  std::vector<std::shared_ptr<const std::vector<std::array<float, 4>>>>
+      vertex_shared;
   // Buffers crus dos ssbo_fetches do VS (paralelo a
   // vertex_shader.ssbo_fetches): dwords host com endian aplicado,
   // tamanho = size_words da fetch constant. Upload como SSBO readonly.
@@ -1347,6 +1400,14 @@ struct PreparedDraw {
   std::vector<PreparedTexture> textures;
   uint64_t sequence = 0;
 };
+// Fonte efetiva do atributo loc (shared r53b ou vertex_data legado).
+inline std::span<const std::array<float, 4>> vertex_attribute_data(
+    const PreparedDraw& draw, size_t loc) noexcept {
+  if (loc < draw.vertex_shared.size() && draw.vertex_shared[loc])
+    return *draw.vertex_shared[loc];
+  if (loc < draw.vertex_data.size()) return draw.vertex_data[loc];
+  return {};
+}
 
 // ---------------------------------------------------------------- backend PM4
 // Dono do estado de shader/constantes do lado do draw. Plugável no
@@ -1370,6 +1431,9 @@ class DrawBackend {
                     std::string& error);
 
   void set_sink(DrawSink sink);
+  // Rodada53 frente B: bulk reader do CP (opcional; sem ele o bulk
+  // interno loopa read_reg). Rollback F1_R53_STATE_BULK=0.
+  void set_bulk_register_reader(RegisterBulkReader reader);
   // Rodada33 frente B: stash compartilhado com a integracao (que faz
   // put_rect no sink_resolve). Sem stash, prepare segue legado.
   void set_resolve_stash(std::shared_ptr<ResolveStash> stash);

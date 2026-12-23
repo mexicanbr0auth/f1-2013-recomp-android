@@ -482,6 +482,16 @@ uint32_t XenosGraphicsDevice::read_register_from_pm4_handler(
     return worker ? worker->read_register_from_handler(register_index) : 0;
 }
 
+void XenosGraphicsDevice::read_registers_bulk_from_pm4_handler(
+    std::span<const uint32_t> indices, std::span<uint32_t> out) const noexcept {
+    GpuCommandWorker* worker = worker_ptr_.load(std::memory_order_acquire);
+    if (worker) {
+        worker->read_registers_bulk_from_handler(indices, out);
+    } else {
+        for (uint32_t& v : out) v = 0;
+    }
+}
+
 void XenosGraphicsDevice::set_system_command_buffer_page(
     uint32_t physical) noexcept {
     if (auto* worker = worker_ptr_.load(std::memory_order_acquire))

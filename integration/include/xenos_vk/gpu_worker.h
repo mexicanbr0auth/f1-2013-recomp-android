@@ -81,6 +81,12 @@ public:
     uint32_t read_register_from_handler(uint32_t index) const noexcept {
         return processor_.read_register(index);
     }
+    // Rodada53 frente B: bulk do handler (ver pm4.h).
+    void read_registers_bulk_from_handler(
+        std::span<const uint32_t> indices,
+        std::span<uint32_t> out) const noexcept {
+        processor_.read_registers_bulk(indices, out);
+    }
     void shutdown();
 
 private:

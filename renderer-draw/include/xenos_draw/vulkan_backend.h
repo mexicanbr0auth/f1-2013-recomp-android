@@ -94,6 +94,10 @@ struct HostMultiRenderTarget {
 
 // Recursos de um draw gravado; destruir só depois da fence do submit.
 struct DrawResources {
+  // r53a: owners externos retidos ate destroy() pos-fence (buffer
+  // adotado fonte de vkCmdCopyBufferToImage direto; soltar antes da
+  // fence devolveria o buffer ao pool p/ reuso com copy em voo).
+  std::vector<std::shared_ptr<void>> keep_alive;
   std::vector<VkBuffer> buffers;
   std::vector<VkDeviceMemory> memories;
   std::vector<VkImage> images;

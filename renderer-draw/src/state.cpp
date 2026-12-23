@@ -22,7 +22,8 @@ int32_t sign_extend(uint32_t v, uint32_t count) noexcept {
   // (-512 em 15 bits virava -16896; scissor de banda zerava).
   return static_cast<int32_t>(v << (32 - count)) >> (32 - count);
 }
-float reg_float(const ReadRegister& r, uint32_t i) noexcept {
+template <typename R>
+float reg_float(const R& r, uint32_t i) noexcept {
   const uint32_t v = r(i);
   float f;
   std::memcpy(&f, &v, 4);
@@ -70,7 +71,8 @@ uint16_t gpu_swap16(uint16_t value, Endian endian) noexcept {
   return value;
 }
 
-DrawState decode_draw_state(const ReadRegister& r) {
+template <typename R>
+DrawState decode_draw_state_impl(const R& r) {
   DrawState s;
   // Viewport: screen = ndc*scale + offset (X) ; Vulkan: fb = vp + (ndc+1)/2*size.
   const float xs = reg_float(r, reg::kPaClVportXScale + 0);
@@ -228,7 +230,8 @@ DrawState decode_draw_state(const ReadRegister& r) {
   return s;
 }
 
-ResolveState decode_resolve_state(const ReadRegister& r) {
+template <typename R>
+ResolveState decode_resolve_state_impl(const R& r) {
   ResolveState s;
   // r51: getenv era por draw (todo prepare); static no fast.
   static const bool no_r26 = std::getenv("F1_NO_R26_RESOLVE") != nullptr;
@@ -257,8 +260,9 @@ ResolveState decode_resolve_state(const ReadRegister& r) {
   return s;
 }
 
-BlendState decode_blend_state(const ReadRegister& r, uint32_t target,
-                              const BlendState& rt0) {
+template <typename R>
+BlendState decode_blend_state_impl(const R& r, uint32_t target,
+                                   const BlendState& rt0) {
   if (target == 0) return rt0;
   BlendState blend;
   const uint32_t bc = r(reg::kRbBlendControl1 + (target - 1));
@@ -274,6 +278,17 @@ BlendState decode_blend_state(const ReadRegister& r, uint32_t target,
   blend.write_mask = bits(r(reg::kRbColorMask), 4 * target, 4);
   blend.constant = rt0.constant;
   return blend;
+}
+
+DrawState decode_draw_state(const ReadRegister& r) {
+  return decode_draw_state_impl(r);
+}
+ResolveState decode_resolve_state(const ReadRegister& r) {
+  return decode_resolve_state_impl(r);
+}
+BlendState decode_blend_state(const ReadRegister& r, uint32_t target,
+                              const BlendState& rt0) {
+  return decode_blend_state_impl(r, target, rt0);
 }
 
 bool parse_draw_packet(uint8_t opcode, std::span<const uint32_t> payload,
@@ -309,12 +324,9 @@ bool parse_draw_packet(uint8_t opcode, std::span<const uint32_t> payload,
   return true;
 }
 
-VertexFetchConstant decode_vertex_fetch_constant(const ReadRegister& r,
-                                                 uint32_t vf_index) {
+VertexFetchConstant decode_vertex_fetch_constant_dwords(uint32_t d0,
+                                                        uint32_t d1) {
   VertexFetchConstant c;
-  if (vf_index >= 96) return c;
-  const uint32_t base = reg::kFetchConstantBase + (vf_index / 3) * 6 + (vf_index % 3) * 2;
-  const uint32_t d0 = r(base), d1 = r(base + 1);
   c.type = bits(d0, 0, 2);
   c.valid = c.type == 3;
   c.address_bytes = (bits(d0, 2, 30) << 2) & kPhysicalMask;
@@ -322,14 +334,19 @@ VertexFetchConstant decode_vertex_fetch_constant(const ReadRegister& r,
   c.size_words = bits(d1, 2, 24);
   return c;
 }
+VertexFetchConstant decode_vertex_fetch_constant(const ReadRegister& r,
+                                                 uint32_t vf_index) {
+  VertexFetchConstant c;
+  if (vf_index >= 96) return c;
+  const uint32_t base = reg::kFetchConstantBase + (vf_index / 3) * 6 + (vf_index % 3) * 2;
+  return decode_vertex_fetch_constant_dwords(r(base), r(base + 1));
+}
 
-TextureFetchConstant decode_texture_fetch_constant(const ReadRegister& r,
-                                                   uint32_t tf_index) {
+TextureFetchConstant decode_texture_fetch_constant_dwords(
+    std::span<const uint32_t, 6> dw) {
   TextureFetchConstant c;
-  if (tf_index >= 32) return c;
-  const uint32_t base = reg::kFetchConstantBase + tf_index * 6;
-  const uint32_t d0 = r(base), d1 = r(base + 1), d2 = r(base + 2);
-  const uint32_t d3 = r(base + 3), d4 = r(base + 4), d5 = r(base + 5);
+  const uint32_t d0 = dw[0], d1 = dw[1], d2 = dw[2];
+  const uint32_t d3 = dw[3], d4 = dw[4], d5 = dw[5];
   c.type = bits(d0, 0, 2);
   c.valid = c.type == 2;
   for (uint32_t i = 0; i < 4; ++i) c.sign[i] = bits(d0, 2 + 2 * i, 2);
@@ -365,6 +382,127 @@ TextureFetchConstant decode_texture_fetch_constant(const ReadRegister& r,
   c.mip_address = (bits(d5, 12, 20) << 12) & kPhysicalMask;
   return c;
 }
+TextureFetchConstant decode_texture_fetch_constant(const ReadRegister& r,
+                                                   uint32_t tf_index) {
+  TextureFetchConstant c;
+  if (tf_index >= 32) return c;
+  const uint32_t base = reg::kFetchConstantBase + tf_index * 6;
+  const uint32_t dw[6] = {r(base),     r(base + 1), r(base + 2),
+                          r(base + 3), r(base + 4), r(base + 5)};
+  return decode_texture_fetch_constant_dwords(dw);
+}
+// Rodada53 frente B: snapshot bulk do estado (ver header). Tabela e
+// switch gerados da mesma lista (instrument.py); slot duplicado
+// 0x2002 = kRbColorInfo+1 e kRbDepthInfo sao o MESMO registrador no
+// legado (header), bulk le nos dois slots e o switch serve um deles.
+std::span<const uint32_t> draw_state_snapshot_indices() {
+  static constexpr uint32_t kIndices[] = {
+      reg::kPaClVportXScale + 0,
+      reg::kPaClVportXScale + 1,
+      reg::kPaClVportXScale + 2,
+      reg::kPaClVportXScale + 3,
+      reg::kPaClVportXScale + 4,
+      reg::kPaClVportXScale + 5,
+      reg::kPaClVteCntl,
+      reg::kPaScWindowScissorTl,
+      reg::kPaScWindowScissorBr,
+      reg::kPaScScreenScissorTl,
+      reg::kPaScScreenScissorBr,
+      reg::kPaScWindowOffset,
+      reg::kRbBlendControl0,
+      reg::kRbColorMask,
+      reg::kRbBlendRed + 0,
+      reg::kRbBlendRed + 1,
+      reg::kRbBlendRed + 2,
+      reg::kRbBlendRed + 3,
+      reg::kRbDepthControl,
+      reg::kRbStencilRefMask,
+      reg::kRbStencilRefMaskBf,
+      reg::kPaSuScModeCntl,
+      reg::kRbColorControl,
+      reg::kRbAlphaRef,
+      reg::kRbSurfaceInfo,
+      reg::kRbColorInfo + 0,
+      reg::kRbColorInfo + 1,
+      reg::kRbColorInfo + 2,
+      reg::kRbColorInfo + 3,
+      reg::kRbDepthInfo,
+      reg::kRbModeControl,
+      reg::kSqProgramCntl,
+      reg::kSqInterpolatorCntl,
+      reg::kVgtIndxOffset,
+      reg::kVgtMultiPrimIbResetIndx,
+      reg::kRbCopyDestBase,
+      reg::kRbCopyDestPitch,
+      reg::kRbCopyDestInfo,
+      reg::kRbCopyControl,
+      reg::kRbBlendControl1 + 0,
+      reg::kRbBlendControl1 + 1,
+      reg::kRbBlendControl1 + 2};
+  static_assert(sizeof(kIndices) / sizeof(kIndices[0]) == 42);
+  return kIndices;
+}
+uint32_t decode_draw_state_snapshot(
+    std::span<const uint32_t> values, DrawState& state,
+    ResolveState& resolve, std::array<BlendState, 4>& blends,
+    std::array<uint32_t, 4>& color_info_raw) {
+  uint32_t unknown_reads = 0;
+  if (values.size() < 42) return 42;
+  const auto reader = [&unknown_reads, values](uint32_t index) -> uint32_t {
+    switch (index) {
+      case 0x210Fu: return values[0];  // reg::kPaClVportXScale + 0
+      case 0x2110u: return values[1];  // reg::kPaClVportXScale + 1
+      case 0x2111u: return values[2];  // reg::kPaClVportXScale + 2
+      case 0x2112u: return values[3];  // reg::kPaClVportXScale + 3
+      case 0x2113u: return values[4];  // reg::kPaClVportXScale + 4
+      case 0x2114u: return values[5];  // reg::kPaClVportXScale + 5
+      case 0x2206u: return values[6];  // reg::kPaClVteCntl
+      case 0x2081u: return values[7];  // reg::kPaScWindowScissorTl
+      case 0x2082u: return values[8];  // reg::kPaScWindowScissorBr
+      case 0x200Eu: return values[9];  // reg::kPaScScreenScissorTl
+      case 0x200Fu: return values[10];  // reg::kPaScScreenScissorBr
+      case 0x2080u: return values[11];  // reg::kPaScWindowOffset
+      case 0x2201u: return values[12];  // reg::kRbBlendControl0
+      case 0x2104u: return values[13];  // reg::kRbColorMask
+      case 0x2105u: return values[14];  // reg::kRbBlendRed + 0
+      case 0x2106u: return values[15];  // reg::kRbBlendRed + 1
+      case 0x2107u: return values[16];  // reg::kRbBlendRed + 2
+      case 0x2108u: return values[17];  // reg::kRbBlendRed + 3
+      case 0x2200u: return values[18];  // reg::kRbDepthControl
+      case 0x210Du: return values[19];  // reg::kRbStencilRefMask
+      case 0x210Cu: return values[20];  // reg::kRbStencilRefMaskBf
+      case 0x2205u: return values[21];  // reg::kPaSuScModeCntl
+      case 0x2202u: return values[22];  // reg::kRbColorControl
+      case 0x210Eu: return values[23];  // reg::kRbAlphaRef
+      case 0x2000u: return values[24];  // reg::kRbSurfaceInfo
+      case 0x2001u: return values[25];  // reg::kRbColorInfo + 0
+      case 0x2002u: return values[26];  // reg::kRbColorInfo + 1
+      case 0x2003u: return values[27];  // reg::kRbColorInfo + 2
+      case 0x2004u: return values[28];  // reg::kRbColorInfo + 3
+      case 0x2208u: return values[30];  // reg::kRbModeControl
+      case 0x2180u: return values[31];  // reg::kSqProgramCntl
+      case 0x2182u: return values[32];  // reg::kSqInterpolatorCntl
+      case 0x2102u: return values[33];  // reg::kVgtIndxOffset
+      case 0x2103u: return values[34];  // reg::kVgtMultiPrimIbResetIndx
+      case 0x2319u: return values[35];  // reg::kRbCopyDestBase
+      case 0x231Au: return values[36];  // reg::kRbCopyDestPitch
+      case 0x231Bu: return values[37];  // reg::kRbCopyDestInfo
+      case 0x2318u: return values[38];  // reg::kRbCopyControl
+      case 0x2209u: return values[39];  // reg::kRbBlendControl1 + 0
+      case 0x220Au: return values[40];  // reg::kRbBlendControl1 + 1
+      case 0x220Bu: return values[41];  // reg::kRbBlendControl1 + 2
+      default: ++unknown_reads; return 0;
+    }
+  };
+  state = decode_draw_state_impl(reader);
+  resolve = decode_resolve_state_impl(reader);
+  for (uint32_t i = 0; i < 4; ++i) {
+    blends[i] = decode_blend_state_impl(reader, i, state.blend);
+    color_info_raw[i] = values[25 + i];
+  }
+  return unknown_reads;
+}
+
 
 bool decode_index_buffer(const ReadGuestBytes& read_guest, const DrawPacket& p,
                          std::vector<uint32_t>& out, std::string& error) {

@@ -280,6 +280,157 @@ bool constant_base(uint32_t type, uint32_t& base) {
 
 struct DrawBackend::Impl {
   ReadRegister read_reg;
+  // Rodada53 frente B (state bulk reader ABI + attr copy/fp).
+  // Medido r52int on1: state 176ms/157k draws, reg_legacy 8,07M
+  // (51,7/draw, cada um std::function backend->runner->device->CP);
+  // attr_copy 112ms + attr_fp 109ms, memo_hit 46k (copia float4[vc]
+  // p/ a ABI mesmo com VkBuffer persistente r51b acertando no record).
+  // Cortes: (1) snapshot state/resolve/blend/color_info 42 regs +
+  // fetch constants (2/6 dw) + fill const/bool-loop faltante em
+  // leituras bulk overlay-first (flat r51 resolve hit, miss do CP
+  // vai numa chamada RegisterBulkReader; sem bulk injetado loopa
+  // read_reg); (2) hit attr entrega shared_ptr (vertex_shared),
+  // admissao move o decode fresco p/ o cache sem copia; (3) fp de
+  // 1 regiao sem alloc de vector<GuestRegion> (hash identico).
+  // Rollbacks: F1_R53_STATE_BULK=0 / F1_R53_ATTR_SHARED=0 /
+  // F1_R53_ATTR_FP=0 (legado byte a byte em cada um).
+  // F1_R53_VERIFY=1 confere valores bulk vs reg_read por draw.
+  RegisterBulkReader bulk_reader;
+  uint64_t r53_bulk_calls = 0, r53_bulk_regs = 0, r53_bulk_cp = 0,
+           r53_shared_hit = 0, r53_shared_bytes = 0, r53_fp_calls = 0,
+           r53_verify_mismatch = 0, r53_unknown = 0;
+  std::vector<uint32_t> r53_scratch_idx, r53_scratch_pos, r53_scratch_val;
+  std::vector<uint32_t> r53_fill_idx, r53_fill_pos, r53_fill_val;
+  static bool r53_env_on(const char* name) {
+    const char* e = std::getenv(name);
+    return !e || std::strcmp(e, "0") != 0;
+  }
+  static bool r53_state_bulk() {
+    static const bool on = r53_env_on("F1_R53_STATE_BULK");
+    return on;
+  }
+  static bool r53_const_bulk() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R53_CONST_BULK");
+      return e && std::strcmp(e, "0") != 0;  // opt-in (v5)
+    }();
+    return on;
+  }
+  static bool r53_attr_shared() {
+    static const bool on = r53_env_on("F1_R53_ATTR_SHARED");
+    return on;
+  }
+  static bool r53_attr_fp() {
+    static const bool on = r53_env_on("F1_R53_ATTR_FP");
+    return on;
+  }
+  static bool r53_verify() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R53_VERIFY");
+      return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // Bulk overlay-first: hit no flat r51 = valor do overlay; miss =
+  // CP via bulk_reader (1 chamada) ou loop read_reg. Sem flat
+  // (F1_R51_STATE_FAST=0) cai no reg_read legado por registrador
+  // (map/scan exatos). CP nunca cacheado (r44c).
+  void reg_read_bulk(std::span<const uint32_t> indices,
+                     std::span<uint32_t> values) {
+    ++r53_bulk_calls;
+    r53_bulk_regs += indices.size();
+    if (!r51_state_fast()) {
+      for (size_t i = 0; i < indices.size(); ++i)
+        values[i] = reg_read(indices[i]);
+      return;
+    }
+    // v2: caminho quente (state 42/fetch 2-6/bool<=40) usa pilha,
+    // sem push_back em vector membro; const fill grande usa membro.
+    uint32_t stack_idx[64], stack_pos[64], stack_val[64];
+    const bool small = indices.size() <= 64;
+    uint32_t* miss_idx = small ? stack_idx : nullptr;
+    uint32_t* miss_pos = small ? stack_pos : nullptr;
+    if (!small) {
+      r53_scratch_idx.clear();
+      r53_scratch_pos.clear();
+    }
+    size_t miss_n = 0;
+    for (size_t i = 0; i < indices.size(); ++i) {
+      const uint32_t index = indices[i];
+      if (index < 65536 &&
+          ((overlay_flat_valid[index >> 6] >> (index & 63)) & 1ull)) {
+        ++r51_reg_flat_hit;
+        values[i] = overlay_flat[index];
+      } else if (small) {
+        miss_idx[miss_n] = index;
+        miss_pos[miss_n++] = uint32_t(i);
+      } else {
+        r53_scratch_idx.push_back(index);
+        r53_scratch_pos.push_back(uint32_t(i));
+        ++miss_n;
+      }
+    }
+    if (miss_n == 0) return;
+    r53_bulk_cp += miss_n;
+    r51_reg_legacy += miss_n;
+    std::span<const uint32_t> miss_span =
+        small ? std::span<const uint32_t>(miss_idx, miss_n)
+              : std::span<const uint32_t>(r53_scratch_idx);
+    std::span<uint32_t> val_span;
+    if (small) {
+      val_span = std::span<uint32_t>(stack_val, miss_n);
+    } else {
+      r53_scratch_val.resize(miss_n);
+      val_span = r53_scratch_val;
+    }
+    if (bulk_reader) {
+      bulk_reader.read(bulk_reader.ctx, miss_span, val_span);
+    } else {
+      for (size_t i = 0; i < miss_n; ++i)
+        val_span[i] = read_reg ? read_reg(miss_span[i]) : 0;
+    }
+    if (small) {
+      for (size_t i = 0; i < miss_n; ++i) values[miss_pos[i]] = val_span[i];
+    } else {
+      for (size_t i = 0; i < miss_n; ++i)
+        values[r53_scratch_pos[i]] = val_span[i];
+    }
+  }
+  // Bulk direto no CP p/ faixas com mirror proprio (ALU/bool/loop):
+  // quem chama ja resolveu overlay pelo mirror; flat scan seria
+  // redundante. Sem bulk injetado loopa read_reg (legado).
+  void reg_read_bulk_cp(std::span<const uint32_t> indices,
+                        std::span<uint32_t> values) {
+    ++r53_bulk_calls;
+    r53_bulk_regs += indices.size();
+    r53_bulk_cp += indices.size();
+    r51_reg_legacy += indices.size();
+    if (bulk_reader) {
+      bulk_reader.read(bulk_reader.ctx, indices, values);
+    } else {
+      for (size_t i = 0; i < indices.size(); ++i)
+        values[i] = read_reg ? read_reg(indices[i]) : 0;
+    }
+  }
+  VertexFetchConstant vertex_fetch_bulk(uint32_t vf_index) {
+    if (!r53_state_bulk() || vf_index >= 96)
+      return decode_vertex_fetch_constant(reader(), vf_index);
+    const uint32_t base =
+        reg::kFetchConstantBase + (vf_index / 3) * 6 + (vf_index % 3) * 2;
+    const uint32_t idx[2] = {base, base + 1};
+    uint32_t dw[2] = {};
+    reg_read_bulk(idx, dw);
+    return decode_vertex_fetch_constant_dwords(dw[0], dw[1]);
+  }
+  TextureFetchConstant texture_fetch_bulk(uint32_t tf_index) {
+    if (!r53_state_bulk() || tf_index >= 32)
+      return decode_texture_fetch_constant(reader(), tf_index);
+    const uint32_t base = reg::kFetchConstantBase + tf_index * 6;
+    uint32_t idx[6], dw[6] = {};
+    for (uint32_t i = 0; i < 6; ++i) idx[i] = base + i;
+    reg_read_bulk(idx, dw);
+    return decode_texture_fetch_constant_dwords(dw);
+  }
   ReadGuestBytes read_guest;
   DrawSink sink;
   // Escrita de registrador p/ SET_CONSTANT etc.: o CP é dono do register
@@ -963,6 +1114,46 @@ struct DrawBackend::Impl {
     out_fp = hash.finish();
     return true;
   }
+  // Rodada53 frente B: fingerprint de 1 regiao (attr) sem alloc de
+  // vector<GuestRegion> por lookup. Sequencia de hash IDENTICA a
+  // fingerprint_regions({{begin,size}}) (mesmas amostras/offsets/
+  // lanes), entao fingerprint/chave nao mudam. Rollback
+  // F1_R53_ATTR_FP=0 volta ao caminho com vector.
+  bool fingerprint_region(uint32_t begin, uint64_t size,
+                          uint64_t& out_fp) {
+    ++r53_fp_calls;
+    if (!r53_attr_fp()) {
+      const std::vector<GuestRegion> region = {{begin, size}};
+      return fingerprint_regions(region, out_fp);
+    }
+    static const uint64_t fp_sample = [] {
+      const char* e = std::getenv("F1_R38_FP_SAMPLE");
+      long v = e ? std::atol(e) : 512;
+      if (v < 64) v = 64;
+      if (v > 65536) v = 65536;
+      return uint64_t(v);
+    }();
+    static const int fp_samples = [] {
+      const char* e = std::getenv("F1_R39_FP_SAMPLES");
+      return e ? std::atoi(e) : 2;
+    }();
+    if (hash_scratch.size() < fp_sample) hash_scratch.resize(fp_sample);
+    FastHash hash;
+    hash.add_word(size, 1);
+    const uint64_t sample = std::min<uint64_t>(size, fp_sample);
+    const uint64_t offsets[3] = {0, (size - sample) / 2, size - sample};
+    for (int i = 0; i < 3; ++i) {
+      if (fp_samples == 2 && i == 1) continue;
+      if (i > 0 && offsets[i] == offsets[i - 1]) continue;
+      hash.add_word(offsets[i], 3);
+      std::span<std::byte> span(hash_scratch.data(), size_t(sample));
+      if (!read_guest(begin + uint32_t(offsets[i]), span)) return false;
+      hash.add(reinterpret_cast<const uint8_t*>(hash_scratch.data()),
+               size_t(sample));
+    }
+    out_fp = hash.finish();
+    return true;
+  }
   void attr_cache_maybe_log() {
     if (++attr_lookups % 6000 != 0) return;
     std::fprintf(stderr,
@@ -985,9 +1176,27 @@ struct DrawBackend::Impl {
   bool decode_attr_maybe_cached(
       const VertexFetchConstant& constant,
       const VertexAttributeFetch& fetch, uint32_t vertex_count,
-      std::vector<std::array<float, 4>>& out, std::string& error,
-      uint64_t& out_key) {
+      std::vector<std::array<float, 4>>& out,
+      std::shared_ptr<const std::vector<std::array<float, 4>>>& out_shared,
+      std::string& error, uint64_t& out_key) {
     out_key = 0;  // r51b: so hit/memo/admissao emitem chave
+    out_shared.reset();  // r53b: so hit/memo/admissao shared preenchem
+    // r53b: entrega hit sem copiar float4[vc] (shared) ou copia
+    // legada (rollback). out vazio + shared = fonte autoritativa.
+    auto serve_shared = [&](
+        const std::shared_ptr<const std::vector<std::array<float, 4>>>&
+            data) {
+      if (r53_attr_shared()) {
+        out.clear();
+        out_shared = data;
+        ++r53_shared_hit;
+        r53_shared_bytes += uint64_t(data->size()) * 16;
+      } else {
+        const int64_t tcp0 = diag_timing() ? now_ns() : 0;
+        out = *data;
+        if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
+      }
+    };
     // Rodada45: sub-timer do decode legado (miss/bypass/reval).
     auto legacy_decode = [&](const VertexFetchConstant& c,
                              const VertexAttributeFetch& f, uint32_t vc,
@@ -1063,9 +1272,9 @@ struct DrawBackend::Impl {
         bool serve = true;
         if (r45_memo_verify()) {
           uint64_t fresh_fp = 0;
-          const std::vector<GuestRegion> region = {{guest_begin, footprint}};
           const int64_t tf0 = diag_timing() ? now_ns() : 0;
-          const bool fp_ok = fingerprint_regions(region, fresh_fp);
+          const bool fp_ok =
+              fingerprint_region(guest_begin, footprint, fresh_fp);
           if (tf0) t_attr_fp_ns += uint64_t(now_ns() - tf0);
           if (fp_ok && fresh_fp == mit->second.fingerprint) {
             ++attr_memo_verify_ok;
@@ -1081,9 +1290,7 @@ struct DrawBackend::Impl {
           ++attr_memo_hit;
           ++attr_hit;
           attr_hit_vcount += vertex_count;
-          const int64_t tcp0 = diag_timing() ? now_ns() : 0;
-          out = *mit->second.data;
-          if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
+          serve_shared(mit->second.data);  // r53b
           out_key = hash_mix64(hash_mix64(shape, mit->second.fingerprint),
                                vertex_count) | 1ull;  // r51b
           return true;
@@ -1091,9 +1298,9 @@ struct DrawBackend::Impl {
       }
     }
     uint64_t fingerprint = 0;
-    const std::vector<GuestRegion> region = {{guest_begin, footprint}};
     const int64_t tfp0 = diag_timing() ? now_ns() : 0;
-    const bool attr_fp_ok = fingerprint_regions(region, fingerprint);
+    const bool attr_fp_ok =
+        fingerprint_region(guest_begin, footprint, fingerprint);
     if (tfp0) t_attr_fp_ns += uint64_t(now_ns() - tfp0);
     if (!attr_fp_ok) {
       // Amostra ilegivel: legado (bulk ou por-vertice) decide.
@@ -1157,9 +1364,7 @@ struct DrawBackend::Impl {
         entry.guest_begin = guest_begin;
         entry.guest_size = footprint;
         refresh_memo(entry.data, fingerprint);
-        const int64_t tcp0 = diag_timing() ? now_ns() : 0;
-        out = *entry.data;  // alloc (pool reusa)+memcpy float4[vc]
-        if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
+        serve_shared(entry.data);  // r53b (legado: alloc+memcpy)
         out_key = hash_mix64(hash_mix64(shape, fingerprint),
                              vertex_count) | 1ull;  // r51b
         return true;
@@ -1184,8 +1389,19 @@ struct DrawBackend::Impl {
         continue;
       if (!entry.data &&
           attr_cache_bytes + decoded_bytes <= (32ull << 20)) {
-        entry.data =
-            std::make_shared<const std::vector<std::array<float, 4>>>(out);
+        if (r53_attr_shared()) {
+          // r53b: move do decode fresco (sem copia p/ cache nem ABI)
+          entry.data = std::make_shared<
+              const std::vector<std::array<float, 4>>>(std::move(out));
+          out.clear();
+          out_shared = entry.data;
+          ++r53_shared_hit;
+          r53_shared_bytes += decoded_bytes;
+        } else {
+          entry.data =
+              std::make_shared<const std::vector<std::array<float, 4>>>(
+                  out);
+        }
         entry.guest_begin = guest_begin;
         entry.guest_size = footprint;
         attr_cache_bytes += decoded_bytes;
@@ -2223,15 +2439,30 @@ struct DrawBackend::Impl {
       pool_vertex.clear();
     }
     out.packet = packet;
-    out.state = decode_draw_state(reader());
-    // Rodada13: snapshot overlay-first do resolve e do MRT. O sink lia
-    // RB_COPY_*/RB_BLENDCONTROL1..3 direto do CP, mas escrita via
-    // SET_CONSTANT tipo 4 (base 0x2000) só existe neste overlay: CP=0,
-    // resolve dest=0 sempre, sem writeback p/ a textura guest.
-    out.resolve = decode_resolve_state(reader());
-    for (uint32_t i = 0; i < 4; ++i) {
-      out.blends[i] = decode_blend_state(reader(), i, out.state.blend);
-      out.color_info_raw[i] = reg_read(reg::kRbColorInfo + i);
+    if (r53_state_bulk()) {
+      // r53b: 42 regs overlay-first numa leitura bulk + decode do
+      // snapshot (mesmos decodes legados sobre os valores).
+      const auto indices = draw_state_snapshot_indices();
+      uint32_t values[42] = {};
+      reg_read_bulk(indices, values);
+      if (r53_verify()) {
+        for (size_t i = 0; i < indices.size(); ++i)
+          if (values[i] != reg_read(indices[i])) ++r53_verify_mismatch;
+      }
+      r53_unknown += decode_draw_state_snapshot(
+          values, out.state, out.resolve, out.blends,
+          out.color_info_raw);
+    } else {
+      out.state = decode_draw_state(reader());
+      // Rodada13: snapshot overlay-first do resolve e do MRT. O sink
+      // lia RB_COPY_*/RB_BLENDCONTROL1..3 direto do CP, mas escrita
+      // via SET_CONSTANT tipo 4 (base 0x2000) só existe neste
+      // overlay: CP=0, resolve dest=0 sempre, sem writeback.
+      out.resolve = decode_resolve_state(reader());
+      for (uint32_t i = 0; i < 4; ++i) {
+        out.blends[i] = decode_blend_state(reader(), i, out.state.blend);
+        out.color_info_raw[i] = reg_read(reg::kRbColorInfo + i);
+      }
     }
     out.mrt_state_valid = true;
     const int64_t t1 = diag_timing() ? now_ns() : 0;
@@ -2557,14 +2788,14 @@ struct DrawBackend::Impl {
       out.vertex_data.resize(out.vertex_shader.vertex_fetches.size());
     }
     out.vertex_keys.assign(out.vertex_data.size(), 0);  // r51b
+    out.vertex_shared.assign(out.vertex_data.size(), nullptr);  // r53b
     for (const auto& use : out.vertex_shader.vertex_fetches) {
-      const auto constant =
-          decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
+      const auto constant = vertex_fetch_bulk(use.fetch.vf_index);
       uint64_t r51_key = 0;
-      if (!decode_attr_maybe_cached(constant, use.fetch,
-                                    out.vertex_count,
-                                    out.vertex_data[use.location], error,
-                                    r51_key))
+      if (!decode_attr_maybe_cached(
+              constant, use.fetch, out.vertex_count,
+              out.vertex_data[use.location],
+              out.vertex_shared[use.location], error, r51_key))
         return false;
       if (use.location < out.vertex_keys.size())
         out.vertex_keys[use.location] = r51_key;
@@ -2622,8 +2853,7 @@ struct DrawBackend::Impl {
     };
     for (size_t i = 0; i < out.vertex_shader.ssbo_fetches.size(); ++i) {
       const auto& use = out.vertex_shader.ssbo_fetches[i];
-      const auto constant =
-          decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
+      const auto constant = vertex_fetch_bulk(use.fetch.vf_index);
       const uint64_t ssbo_key =
           (uint64_t(constant.address_bytes) << 32) |
           (uint64_t(constant.size_words) << 2) |
@@ -2946,6 +3176,11 @@ struct DrawBackend::Impl {
                           ? ~0ull
                           : out.pixel_shader.alu_const_used[w];
       }
+      // r53b: faltantes do mirror coletados e lidos em bulk (1
+      // chamada); rollback = read_reg por dword como legado.
+      // v2: buffers membros reusados (v1 alocava 3 vectors/draw).
+      r53_fill_idx.clear();
+      r53_fill_pos.clear();
       for (uint32_t w = 0; w < 8; ++w) {
         uint64_t bits = used[w];
         while (bits) {
@@ -2954,16 +3189,28 @@ struct DrawBackend::Impl {
           ++r44c_const_used_vec4;
           for (uint32_t c = 0; c < 4; ++c) {
             const uint32_t i = slot * 4 + c;
-            uint32_t v;
             if (alu_mirror_valid[i / 64] & (1ull << (i % 64))) {
-              v = alu_mirror[i];
-            } else {
-              v = read_reg ? read_reg(reg::kAluConstantBase + i) : 0;
+              const uint32_t v = alu_mirror[i];
+              std::memcpy(&out.alu_constants[slot][c], &v, 4);
+            } else if (r53_const_bulk()) {
+              r53_fill_idx.push_back(reg::kAluConstantBase + i);
+              r53_fill_pos.push_back(i);
               ++r44c_const_fill_dw;
+            } else {
+              const uint32_t v =
+                  read_reg ? read_reg(reg::kAluConstantBase + i) : 0;
+              ++r44c_const_fill_dw;
+              std::memcpy(&out.alu_constants[slot][c], &v, 4);
             }
-            std::memcpy(&out.alu_constants[slot][c], &v, 4);
           }
         }
+      }
+      if (!r53_fill_idx.empty()) {
+        r53_fill_val.resize(r53_fill_idx.size());
+        reg_read_bulk_cp(r53_fill_idx, r53_fill_val);  // v4
+        float* flat = &out.alu_constants[0][0];
+        for (size_t k = 0; k < r53_fill_idx.size(); ++k)
+          std::memcpy(&flat[r53_fill_pos[k]], &r53_fill_val[k], 4);
       }
     } else if (const_mirror_on()) {
       std::memcpy(out.alu_constants, alu_mirror, sizeof(alu_mirror));
@@ -2996,12 +3243,30 @@ struct DrawBackend::Impl {
       std::memcpy(out.bool_loop_constants.data(), bool_loop_mirror,
                   sizeof(bool_loop_mirror));
       uint64_t missing = ~bool_loop_valid & ((1ull << 40) - 1);
-      while (missing) {
-        const uint32_t i = uint32_t(__builtin_ctzll(missing));
-        missing &= missing - 1;
-        out.bool_loop_constants[i] = reg_read(
-            i < 8 ? reg::kBoolConstantBase + i
-                  : reg::kLoopConstantBase + (i - 8));
+      if (r53_const_bulk()) {
+        uint32_t idx[40], pos[40], val[40] = {};
+        size_t n = 0;
+        while (missing) {
+          const uint32_t i = uint32_t(__builtin_ctzll(missing));
+          missing &= missing - 1;
+          idx[n] = i < 8 ? reg::kBoolConstantBase + i
+                         : reg::kLoopConstantBase + (i - 8);
+          pos[n++] = i;
+        }
+        if (n) {
+          reg_read_bulk_cp(std::span<const uint32_t>(idx, n),
+                           std::span<uint32_t>(val, n));  // v4
+          for (size_t k = 0; k < n; ++k)
+            out.bool_loop_constants[pos[k]] = val[k];
+        }
+      } else {
+        while (missing) {
+          const uint32_t i = uint32_t(__builtin_ctzll(missing));
+          missing &= missing - 1;
+          out.bool_loop_constants[i] = reg_read(
+              i < 8 ? reg::kBoolConstantBase + i
+                    : reg::kLoopConstantBase + (i - 8));
+        }
       }
     } else {
       for (uint32_t i = 0; i < 8; ++i)
@@ -3058,7 +3323,7 @@ struct DrawBackend::Impl {
         ++r52_tf_populate;
       };
       PreparedTexture tex;
-      tex.constant = decode_texture_fetch_constant(reader(), tf);
+      tex.constant = texture_fetch_bulk(tf);  // r53b
       tex.binding = 1 + tf;
       // Rodada31 frente A: fetch do destino de resolve. Geometria
       // estrita (dims == pitch/height do resolve, fmt 6/14/50,
@@ -3534,6 +3799,9 @@ DrawBackend::DrawBackend(ReadRegister read_reg, ReadGuestBytes read_guest,
 }
 DrawBackend::~DrawBackend() = default;
 void DrawBackend::set_sink(DrawSink sink) { impl_->sink = std::move(sink); }
+void DrawBackend::set_bulk_register_reader(RegisterBulkReader reader) {
+  impl_->bulk_reader = reader;
+}
 void DrawBackend::set_resolve_stash(std::shared_ptr<ResolveStash> stash) {
   impl_->stash = std::move(stash);
 }
@@ -3824,7 +4092,9 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
         std::fprintf(stderr,
           "R49_PREP_SUB draws=%llu gate_ms=%llu vs_ms=%llu ps_ms=%llu re_ms=%llu "
           "ssbo_read_ms=%llu ssbo_read_n=%llu ssbo_read_MB=%llu tex_n=%llu "
-          "tex_stash_ms=%llu stash_hit=%llu tex_key_ms=%llu tex_hit=%llu tex_post_ms=%llu r52[tf_hit=%llu tf_expire=%llu tf_populate=%llu] r50tr[loaded=%llu disk_hit=%llu appended=%llu load_ms=%llu save_ms=%llu entries=%zu cap=%zu] r51[reg_flat=%llu reg_legacy=%llu]\n",
+          "tex_stash_ms=%llu stash_hit=%llu tex_key_ms=%llu tex_hit=%llu tex_post_ms=%llu r52[tf_hit=%llu tf_expire=%llu tf_populate=%llu] r50tr[loaded=%llu disk_hit=%llu appended=%llu load_ms=%llu save_ms=%llu entries=%zu cap=%zu] r51[reg_flat=%llu reg_legacy=%llu] "
+          "r53[bulk_calls=%llu bulk_regs=%llu bulk_cp=%llu shared=%llu "
+          "shared_MB=%llu fp=%llu vmis=%llu unk=%llu]\n",
           (unsigned long long)im.draws_prepared,
           (unsigned long long)(im.r49_gate_ns/1000000),
           (unsigned long long)(im.r49_vs_ns/1000000),
@@ -3849,7 +4119,15 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
           (unsigned long long)(im.r50_tr_save_ns/1000000),
           im.shader_cache.size(), Impl::r50_shader_cap(),
           (unsigned long long)im.r51_reg_flat_hit,
-          (unsigned long long)im.r51_reg_legacy);
+          (unsigned long long)im.r51_reg_legacy,
+          (unsigned long long)im.r53_bulk_calls,
+          (unsigned long long)im.r53_bulk_regs,
+          (unsigned long long)im.r53_bulk_cp,
+          (unsigned long long)im.r53_shared_hit,
+          (unsigned long long)(im.r53_shared_bytes >> 20),
+          (unsigned long long)im.r53_fp_calls,
+          (unsigned long long)im.r53_verify_mismatch,
+          (unsigned long long)im.r53_unknown);
       const bool sink_ok = im.sink ? im.sink(prepared, error) : true;
       im.reclaim_pool(prepared);
       return sink_ok;

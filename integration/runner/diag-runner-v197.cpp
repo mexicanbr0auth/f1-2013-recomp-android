@@ -1273,8 +1273,13 @@ struct F1SegSnapSlot {
     uint32_t ib_bytes = 0;
     int ib_incomplete = 0;
     uint32_t snap_fence_max = 0;
+    uint64_t gen_seq = 0;  // r53c: seq do snapshot guardado (so diag)
 };
 static std::mutex f1_seg_snap_mutex;
+// r53c contadores (ring de geracoes NAO promovido: mecanismo
+// GEN_KEEP refutado em campo, keep=0; so vigilancia barata).
+static std::atomic<uint64_t> r53c_prepare_n{0}, r53c_keep_n{0},
+    r53c_store_n{0}, r53c_partial_keep_n{0};
 static std::array<F1SegSnapSlot, 512> f1_seg_snap_slots{};
 extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                                            uint32_t cpu,
@@ -1290,6 +1295,21 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     const uint32_t device =
         graphics_user_data.load(std::memory_order_relaxed);
     if (!device) return 0;
+    {
+        const uint64_t pn =
+            r53c_prepare_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (pn % 200 == 0)
+            std::fprintf(stderr,
+                "R53C_STATS prepare=%llu keep=%llu store=%llu "
+                "partial_keep=%llu\n",
+                (unsigned long long)pn,
+                (unsigned long long)r53c_keep_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r53c_store_n.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)r53c_partial_keep_n.load(
+                    std::memory_order_relaxed));
+    }
     const uint32_t queue = device + 11576u + 108u * cpu;
     *out_queue = queue;
     auto rd32 = [&](uint32_t ea) {
@@ -1631,6 +1651,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     }
     const auto& stored = slots[slot].bytes;
     if (!walk_complete && total <= stored.size()) {
+        r53c_partial_keep_n.fetch_add(1, std::memory_order_relaxed);
         // Parcial curto (segmento ja limpo no enqueue) nao substitui
         // snapshot bom maior: era o SEG_RESTORE_FAIL snapshot-zero.
         slots[slot].last_use = ++use_counter;
@@ -1643,6 +1664,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
           std::memcmp(stored.data(), fresh.data(),
                       stored.size() - 4) == 0));
     if (!append_only && seg_pending(seg)) {
+        r53c_keep_n.fetch_add(1, std::memory_order_relaxed);
         // Geracao nova com copia velha ainda na fila: mantem o
         // snapshot velho p/ restore; nao substitui.
         const uint64_t n =
@@ -1687,6 +1709,8 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         if (init < 64u && (addr & 3u) == 2u && (addr & ~3u) && val < 1000000u)
             snap_fence_max = std::max(snap_fence_max, val);
     }
+    ++slots[slot].gen_seq;
+    r53c_store_n.fetch_add(1, std::memory_order_relaxed);
     slots[slot].snap_fence_max = snap_fence_max;
     slots[slot].closure_incomplete = closure_incomplete;
     slots[slot].closure_chunks = closure_chunks;
@@ -1781,9 +1805,10 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                 cur_fence > slot.snap_fence_max + 512u) {
                 std::fprintf(stderr,
                     "R50C_STALE_VETO seg=0x%08x pkt=0x%08x snap_fence_max=%u "
-                    "cur_fence=%u ib_chunks=%u\n",
+                    "cur_fence=%u ib_chunks=%u r53c_seq=%llu\n",
                     seg, pkt, slot.snap_fence_max, cur_fence,
-                    slot.ib_chunks);
+                    slot.ib_chunks,
+                    (unsigned long long)slot.gen_seq);
                 return fail("snapshot-stale-fence");
             }
         }
@@ -1923,11 +1948,13 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
             std::fprintf(stderr,
                          "SEG_RESTORE n=%llu seg=0x%08x pkt=0x%08x "
                          "off=%u bytes=%zu hdr=0x%08x restores=%u "
-                         "ib_chunks=%u ib_bytes=%u ib_incomplete=%d\n",
+                         "ib_chunks=%u ib_bytes=%u ib_incomplete=%d "
+                         "r53c_seq=%llu\n",
                          static_cast<unsigned long long>(n), seg, pkt,
                          off, slot.bytes.size(), snap_hdr,
                          slot.restores, slot.ib_chunks, slot.ib_bytes,
-                         slot.ib_incomplete);
+                         slot.ib_incomplete,
+                         (unsigned long long)slot.gen_seq);
         return 1;
     }
     return fail("sem-slot");
@@ -4280,6 +4307,16 @@ static bool initialize_graphics_backend(xenos_vk::VulkanDeviceOwner& owner,
         draw_config.read_reg = [&device](uint32_t index) {
             return device.read_register_from_pm4_handler(index);
         };
+        // Rodada53 frente B: bulk reader (fn-ptr+ctx, sem
+        // std::function por registrador; mesmo caminho unlocked).
+        draw_config.read_reg_bulk = {
+            &device,
+            [](void* ctx, std::span<const uint32_t> indices,
+               std::span<uint32_t> out) {
+                auto& dev =
+                    *static_cast<xenos_vk::XenosGraphicsDevice*>(ctx);
+                dev.read_registers_bulk_from_pm4_handler(indices, out);
+            }};
         draw_config.read_guest = [](uint32_t guest_address,
                                     std::span<std::byte> output) {
             static std::atomic<uint64_t> unmapped_logs{0};

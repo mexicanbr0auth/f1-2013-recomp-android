@@ -171,7 +171,13 @@ bool expand_rectangle_list(
     const PreparedDraw& draw,
     std::vector<std::vector<std::array<float, 4>>>& out_vertex_data,
     std::vector<uint32_t>& out_indices, std::string& error) {
-  out_vertex_data = draw.vertex_data;
+  // r53b: materializa da fonte efetiva (shared ou legado); rect
+  // list e o unico caminho que precisa da copia expandida.
+  out_vertex_data.resize(draw.vertex_data.size());
+  for (size_t loc = 0; loc < draw.vertex_data.size(); ++loc) {
+    const auto span = vertex_attribute_data(draw, loc);
+    out_vertex_data[loc].assign(span.begin(), span.end());
+  }
   out_indices.clear();
   std::vector<uint32_t> src = draw.indices;
   if (draw.packet.source_select == 2) {  // auto-index
@@ -500,6 +506,20 @@ struct VulkanDrawRenderer::Impl {
     static const bool on = std::getenv("F1_DIAG_TIMING") != nullptr;
     return on;
   }
+  // r53a frente A: GPU copy direto do buffer adotado (stash r52) p/
+  // a imagem persistente, sem memcpy ext->staging. Default ON;
+  // F1_R53_TEX_GPU_COPY=0 = staging legado (A/B mesmo binario; a
+  // integracao tambem le o env: sem TRANSFER_SRC no anel e sem
+  // adopt_vk_buffer, entao o rollback nao grava copy invalida).
+  static bool r53_gpu_copy_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R53_TEX_GPU_COPY");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  uint64_t r53_gpu_copy_n = 0, r53_gpu_copy_B = 0,
+           r53_staging_n = 0, r53_staging_B = 0;
   // Rodada40: flags diag R28 cacheadas (getenv por draw removido).
   static uint32_t diag_flags() {
     static const uint32_t f = [] {
@@ -3046,8 +3066,11 @@ bool VulkanDrawRenderer::record_draw_mrt(
     const bool lazy_snap = lazy && Impl::pipe_nobarrier() &&
                            im.ssbo_reader && lazy_bytes <= lazy_snap_cap;
     uint64_t deep_bytes = 0, vert_bytes = draw.indices.size() * 4ull;
-    for (const auto& loc : draw.vertex_data)
-      vert_bytes += loc.size() * sizeof(std::array<float, 4>);
+    // r53b: conta a fonte efetiva (shared conta igual p/ o teto do
+    // pipe; a copia do snapshot em si vira shared_ptr).
+    for (size_t loc = 0; loc < draw.vertex_data.size(); ++loc)
+      vert_bytes += vertex_attribute_data(draw, loc).size() *
+                    sizeof(std::array<float, 4>);
     for (const auto& tex : draw.textures) {
       deep_bytes += tex.rgba.size();
       for (const auto& lvl : tex.mip_levels) deep_bytes += lvl.rgba.size();
@@ -3194,8 +3217,12 @@ bool VulkanDrawRenderer::record_draw_impl(
   // Rectangle list gera vértice sintético: vertex_data efetivo é cópia
   // expandida; demais primitivas usam o vertex_data do draw direto.
   std::vector<std::vector<std::array<float, 4>>> rect_vertex_data;
-  const std::vector<std::vector<std::array<float, 4>>>* vertex_data =
-      &draw.vertex_data;
+  // r53b: spans da fonte efetiva por loc (shared sem copia; rect
+  // list aponta p/ a copia expandida).
+  std::vector<std::span<const std::array<float, 4>>> vertex_spans;
+  vertex_spans.reserve(draw.vertex_data.size());
+  for (size_t loc = 0; loc < draw.vertex_data.size(); ++loc)
+    vertex_spans.push_back(vertex_attribute_data(draw, loc));
   if (draw.packet.prim_type == 8 &&
       !draw.vertex_shader.ssbo_fetches.empty()) {
     // Vertice sintetico do rectangle list nao tem indice guest:
@@ -3207,7 +3234,8 @@ bool VulkanDrawRenderer::record_draw_impl(
     topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     if (!expand_rectangle_list(draw, rect_vertex_data, indices, error))
       return false;
-    vertex_data = &rect_vertex_data;
+    vertex_spans.clear();
+    for (const auto& loc : rect_vertex_data) vertex_spans.emplace_back(loc);
   } else if (!expand_primitives(draw.packet, st, draw.indices, indices,
                                 topology, restart, error)) {
     return false;
@@ -3658,9 +3686,9 @@ bool VulkanDrawRenderer::record_draw_impl(
   const int64_t r49_tu1 = Impl::diag_timing() ? Impl::now_ns() : 0;
   if (rt0) { im.r49_ubo_ns += uint64_t(r49_tu1 - rt2); im.r49_ubo_B += ubo_size; }
   std::vector<Impl::SubAlloc> vertex_buffers;
-  for (size_t loc = 0; loc < vertex_data->size(); ++loc) {
+  for (size_t loc = 0; loc < vertex_spans.size(); ++loc) {
     Impl::SubAlloc buf;
-    const auto& data = (*vertex_data)[loc];
+    const auto data = vertex_spans[loc];  // r53b span efetivo
     // r51b: buffer persistente por vertex_key (fora de rect list,
     // que expande vertex_data e invalida a chave).
     const uint64_t r51_key =
@@ -3683,7 +3711,7 @@ bool VulkanDrawRenderer::record_draw_impl(
   }
   const int64_t r49_tu2 = Impl::diag_timing() ? Impl::now_ns() : 0;
   if (rt0) { im.r49_vtxup_ns += uint64_t(r49_tu2 - r49_tu1);
-    for (const auto& d : *vertex_data) im.r49_vtx_B += d.size()*16; }
+    for (const auto& d : vertex_spans) im.r49_vtx_B += d.size()*16; }
   std::vector<Impl::SubAlloc> ssbo_buffers;
   std::vector<uint8_t> ssbo_persistent;  // r41, paralelo a ssbo_buffers
   std::vector<VkDeviceSize> ssbo_sizes;
@@ -4136,11 +4164,29 @@ bool VulkanDrawRenderer::record_draw_impl(
           r45_path = Impl::kTexStashUp;
           r45_bytes = levels[0].size();  // r52a ext/rgba
           im.end_open_rp(cmd);  // transfer fora de render pass
+          // r53a: nivel adotado com VkBuffer TRANSFER_SRC copia
+          // direto (sem suballoc/memcpy ext->staging). O owner fica
+          // retido nos DrawResources ate a fence do batch: o stash
+          // pode trocar o nivel (put novo) antes do submit/fence e
+          // o deleter devolveria o buffer ao pool p/ reuso com a
+          // copy ainda em voo. Sem handle/env=0: staging legado.
+          const bool r53_direct =
+              Impl::r53_gpu_copy_on() && levels[0].ext_vk_buffer != 0 &&
+              levels[0].ext_owner != nullptr;
           Impl::SubAlloc staging;
-          if (!im.suballoc(levels[0].size(),
+          if (!r53_direct &&
+              !im.suballoc(levels[0].size(),
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                            levels[0].data(), res, staging, error))
             return false;
+          if (r53_direct) {
+            res.keep_alive.push_back(levels[0].ext_owner);
+            ++im.r53_gpu_copy_n;
+            im.r53_gpu_copy_B += levels[0].size();
+          } else if (levels[0].ext_data) {
+            ++im.r53_staging_n;
+            im.r53_staging_B += levels[0].size();
+          }
           VkImageMemoryBarrier barrier{
               VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
           barrier.oldLayout = e.ever_uploaded
@@ -4162,12 +4208,18 @@ bool VulkanDrawRenderer::record_draw_impl(
               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
               &barrier);
           VkBufferImageCopy copy{};
-          copy.bufferOffset = staging.off;
+          copy.bufferOffset =
+              r53_direct ? VkDeviceSize(levels[0].ext_vk_offset)
+                         : staging.off;
           copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
           copy.imageExtent = {e.width, e.height, 1};
-          vkCmdCopyBufferToImage(cmd, staging.buf, e.image,
-                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                                 &copy);
+          vkCmdCopyBufferToImage(
+              cmd,
+              r53_direct
+                  ? reinterpret_cast<VkBuffer>(
+                        uintptr_t(levels[0].ext_vk_buffer))
+                  : staging.buf,
+              e.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
           barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
           barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
           barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -4351,6 +4403,9 @@ bool VulkanDrawRenderer::record_draw_impl(
       const uint8_t* data = nullptr;
       size_t size = 0;
       std::vector<uint8_t> owned;
+      // r53a: nivel adotado (stash sem imagem persistente/LRU cheio)
+      uint64_t vk_buffer = 0, vk_offset = 0;
+      std::shared_ptr<void> owner;
     };
     std::vector<LevelUpload> uploads;
     if (!levels_src.empty()) {
@@ -4370,10 +4425,15 @@ bool VulkanDrawRenderer::record_draw_impl(
         up.width = w;
         up.height = h;
         if (found && found->width == w && found->height == h &&
-            found->rgba.size() == size_t(w) * h * 4) {
-          up.data = found->rgba.data();
-          up.size = found->rgba.size();
-        } else if (nearest && !nearest->rgba.empty()) {
+            found->size() == size_t(w) * h * 4) {
+          // r53a: data()/size() (ext adotado tem rgba vazio; o
+          // caminho legado caia em "sem pixels" p/ nivel adotado).
+          up.data = found->data();
+          up.size = found->size();
+          up.vk_buffer = found->ext_vk_buffer;
+          up.vk_offset = found->ext_vk_offset;
+          up.owner = found->ext_owner;
+        } else if (nearest && !nearest->empty()) {
           up.owned.resize(size_t(w) * h * 4);
           for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
@@ -4382,7 +4442,8 @@ bool VulkanDrawRenderer::record_draw_impl(
               const uint32_t sy = std::min(y * nearest->height / h,
                                            nearest->height - 1);
               std::memcpy(&up.owned[(size_t(y) * w + x) * 4],
-                          &nearest->rgba[(size_t(sy) * nearest->width + sx) * 4],
+                          nearest->data() +
+                              (size_t(sy) * nearest->width + sx) * 4,
                           4);
             }
           up.data = up.owned.data();
@@ -4472,7 +4533,22 @@ bool VulkanDrawRenderer::record_draw_impl(
       staging_offset += up.size;
     }
     Impl::SubAlloc staging;
-    if (record_direct && Impl::scratch_on()) {
+    // r53a: upload legado de 1 nivel adotado copia direto do buffer
+    // (mesmo retire por DrawResources::keep_alive do caminho stash).
+    const bool r53_direct =
+        Impl::r53_gpu_copy_on() && uploads.size() == 1 &&
+        uploads[0].vk_buffer != 0 && uploads[0].owner != nullptr;
+    if (r53_direct) {
+      res.keep_alive.push_back(uploads[0].owner);
+      ++im.r53_gpu_copy_n;
+      im.r53_gpu_copy_B += uploads[0].size;
+    } else if (uploads.size() == 1 && uploads[0].owner) {
+      ++im.r53_staging_n;
+      im.r53_staging_B += uploads[0].size;
+    }
+    if (r53_direct) {
+      // sem staging
+    } else if (record_direct && Impl::scratch_on()) {
       if (!im.suballoc(staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                        nullptr, res, staging, error))
         return false;
@@ -4506,9 +4582,17 @@ bool VulkanDrawRenderer::record_draw_impl(
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
                          nullptr, 1, &barrier);
-    vkCmdCopyBufferToImage(cmd, staging.buf, image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           uint32_t(copies.size()), copies.data());
+    if (r53_direct) {
+      copies[0].bufferOffset = VkDeviceSize(uploads[0].vk_offset);
+      vkCmdCopyBufferToImage(
+          cmd,
+          reinterpret_cast<VkBuffer>(uintptr_t(uploads[0].vk_buffer)),
+          image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, copies.data());
+    } else {
+      vkCmdCopyBufferToImage(cmd, staging.buf, image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             uint32_t(copies.size()), copies.data());
+    }
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -4917,6 +5001,7 @@ bool VulkanDrawRenderer::record_draw_impl(
         "ubo_ms=%llu/%lluMB vtxup_ms=%llu/%lluMB ssboup_ms=%llu/%lluMB/%llu idxup_ms=%llu/%lluMB "
         "tex_n=%llu tex_stash_ms=%llu/%llu tex_cache_ms=%llu/%llu tex_upload_ms=%llu/%llu/%lluMB "
         "ssbo_cache_ms=%llu/%llu ssbo_lazy_ms=%llu/%llu/%lluMB ssbo_copy_ms=%llu/%llu/%lluMB slots=%llu desc_key_ms=%llu desc_write_ms=%llu vkssbo[hit=%llu admit=%llu evict=%llu entries=%zu MB=%llu] distinct_key=%zu copy_repeat=%llu distinct_lazy=%zu lazy_repeat=%llu "
+          "r53[gpu_copy=%llu/%lluMB staging_ext=%llu/%lluMB] "
           "r50_lazy[persist=%llu/%lluMB epoch_repeat=%llu first_skip=%llu fallback=%llu admit=%llu evict=%llu entries=%zu MB=%llu swap_fast=%llu/%lluMB] r50pipe[state=%d saves=%llu save_ms=%llu loaded_KB=%llu saved_KB=%llu]\n",
         (unsigned long long)im.draw_counter,
         (unsigned long long)(im.r49_module_ns/1000000),(unsigned long long)im.r49_module_miss,
@@ -4946,6 +5031,10 @@ bool VulkanDrawRenderer::record_draw_impl(
         (unsigned long long)(im.ssbo_cache_bytes/1048576),
         im.r49_ssbo_keys_seen.size(), (unsigned long long)im.r49_copy_repeat,
         im.r49_lazy_seen.size(), (unsigned long long)im.r49_lazy_repeat,
+          (unsigned long long)im.r53_gpu_copy_n,
+          (unsigned long long)(im.r53_gpu_copy_B/1048576),
+          (unsigned long long)im.r53_staging_n,
+          (unsigned long long)(im.r53_staging_B/1048576),
           (unsigned long long)im.r50_lazy_persist_n,
           (unsigned long long)(im.r50_lazy_persist_B/1048576),
           (unsigned long long)im.r50_lazy_epoch_repeat,

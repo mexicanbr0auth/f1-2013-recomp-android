@@ -91,6 +91,18 @@ public:
         system_page_physical_.store(physical, std::memory_order_relaxed);
     }
     uint32_t read_register(uint32_t index) const noexcept;
+    // Rodada53 frente B: bulk direto no register file (sem call por
+    // registrador). Mesmo contrato do read_register (handler thread).
+    void read_registers_bulk(std::span<const uint32_t> indices,
+                             std::span<uint32_t> out) const noexcept {
+        if (!registers_) {
+            for (uint32_t& v : out) v = 0;
+            return;
+        }
+        for (size_t i = 0; i < indices.size(); ++i)
+            out[i] = indices[i] < kRegisterCount ? registers_[indices[i]]
+                                                  : 0;
+    }
     bool write_register(uint32_t index, uint32_t value) noexcept;
     void reset() noexcept;
     uint64_t packets_processed() const noexcept { return packets_processed_; }

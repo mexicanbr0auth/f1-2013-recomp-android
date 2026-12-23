@@ -74,6 +74,10 @@ public:
     // pegar aqui fecharia um ciclo de deadlock. worker_ptr_ atômico cobre
     // o shutdown concorrente (só é limpo depois do join do worker).
     uint32_t read_register_from_pm4_handler(uint32_t register_index) const noexcept;
+    // Rodada53 frente B: bulk do handler (worker_ptr_ lido 1x).
+    void read_registers_bulk_from_pm4_handler(
+        std::span<const uint32_t> indices,
+        std::span<uint32_t> out) const noexcept;
     WorkerCompletion wait_ticket(uint64_t ticket,
                                  std::chrono::milliseconds timeout);
     void set_system_command_buffer_page(uint32_t physical) noexcept;

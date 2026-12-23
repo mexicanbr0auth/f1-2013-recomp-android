@@ -51,6 +51,9 @@ struct DrawIntegrationConfig {
     // Estado compartilhado com o host; nullptr = estado local (headless).
     F1SharedFrameState* shared_frame{};
     xenos_draw::ReadRegister read_reg;
+    // Rodada53 frente B: bulk reader opcional (state/fetch/const em
+    // 1 chamada por grupo em vez de ~52 read_reg/draw).
+    xenos_draw::RegisterBulkReader read_reg_bulk;
     xenos_draw::ReadGuestBytes read_guest;
     // Escrita em memória guest física (resolve EDRAM -> textura guest).
     // Opcional: sem ela o resolve copia p/ host image e loga gate nomeado.

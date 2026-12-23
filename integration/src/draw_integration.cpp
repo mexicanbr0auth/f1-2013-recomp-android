@@ -26,6 +26,20 @@ bool diag_timing() {
     static const bool on = std::getenv("F1_DIAG_TIMING") != nullptr;
     return on;
 }
+// r53a frente A: GPU copy direto do buffer adotado no upload de
+// textura (default ON; F1_R53_TEX_GPU_COPY=0 = staging legado, A/B
+// mesmo binario). ON: buffers do anel de resolve nascem
+// TRANSFER_DST|TRANSFER_SRC e a adocao expoe o VkBuffer p/ o
+// renderer copiar sem memcpy ext->staging. OFF: anel so DST e
+// adopt_vk_buffer=0 (renderer cai no staging; nenhuma copy de
+// buffer sem TRANSFER_SRC e gravada).
+bool r53_gpu_copy_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R53_TEX_GPU_COPY");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
 bool r25_on() {
     static const bool on = std::getenv("F1_R25") != nullptr;
     return on;
@@ -489,6 +503,7 @@ bool DrawIntegration::attach(DrawIntegrationConfig config, std::string& error) {
         [this](const xenos_draw::PreparedDraw& draw, std::string& sink_error) {
             return sink(draw, sink_error);
         });
+    backend_->set_bulk_register_reader(config_.read_reg_bulk);  // r53b
     // Rodada33 frente B: stash compartilhado (lookup no prepare do
     // backend, put_rect no sink_resolve). Writer = write_guest p/ sync
     // preguicoso do modo 2 (mismatch/evict/overlap).
@@ -1715,9 +1730,10 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
         if (draws_rendered_ >= tr_from && draws_rendered_ < tr_from + 6000) {
             std::string texs;
             if (is_front && !draw.vertex_data.empty() &&
-                !draw.vertex_data[0].empty()) {
+                !xenos_draw::vertex_attribute_data(draw, 0).empty()) {
                 float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
-                for (const auto& v : draw.vertex_data[0]) {
+                for (const auto& v :
+                     xenos_draw::vertex_attribute_data(draw, 0)) {
                     mnx = std::min(mnx, v[0]); mxx = std::max(mxx, v[0]);
                     mny = std::min(mny, v[1]); mxy = std::max(mxy, v[1]);
                 }
@@ -1801,7 +1817,8 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
             }
             std::string bbox;
             for (size_t loc = 0; loc < draw.vertex_data.size(); ++loc) {
-                const auto& vd = draw.vertex_data[loc];
+                const auto vd =
+                    xenos_draw::vertex_attribute_data(draw, loc);
                 if (vd.empty()) continue;
                 float mn[4] = {1e30f,1e30f,1e30f,1e30f};
                 float mx[4] = {-1e30f,-1e30f,-1e30f,-1e30f};
@@ -1820,10 +1837,12 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                     mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3]);
                 bbox += bb;
             }
-            if (!draw.vertex_data.empty() && !draw.vertex_data[0].empty()) {
+            if (!draw.vertex_data.empty() &&
+                !xenos_draw::vertex_attribute_data(draw, 0).empty()) {
                 float mn[4] = {1e30f,1e30f,1e30f,1e30f};
                 float mx[4] = {-1e30f,-1e30f,-1e30f,-1e30f};
-                for (const auto& v : draw.vertex_data[0])
+                for (const auto& v :
+                     xenos_draw::vertex_attribute_data(draw, 0))
                     for (int k = 0; k < 4; ++k) {
                         mn[k] = std::min(mn[k], v[k]);
                         mx[k] = std::max(mx[k], v[k]);
@@ -1832,7 +1851,7 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                 std::snprintf(bb, sizeof(bb),
                     " a0bbox=(%.2f,%.2f,%.3f,%.3f)-(%.2f,%.2f,%.3f,%.3f) nv=%zu",
                     mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3],
-                    draw.vertex_data[0].size());
+                    xenos_draw::vertex_attribute_data(draw, 0).size());
                 bbox += bb;
             }
             std::snprintf(buf, sizeof(buf),
@@ -2467,8 +2486,12 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
             [&]{ uint32_t u=config_.read_reg(0x2111); float f; std::memcpy(&f,&u,4); return f; }(),
             [&]{ uint32_t u=config_.read_reg(0x2112); float f; std::memcpy(&f,&u,4); return f; }());
         for (size_t a = 0; a < draw.vertex_data.size() && a < 2; ++a)
-            for (size_t v = 0; v < draw.vertex_data[a].size() && v < 3; ++v) {
-                const auto& f = draw.vertex_data[a][v];
+            for (size_t v = 0;
+                 v < xenos_draw::vertex_attribute_data(draw, a).size() &&
+                 v < 3;
+                 ++v) {
+                const auto& f =
+                    xenos_draw::vertex_attribute_data(draw, a)[v];
                 n += std::snprintf(buf + n, sizeof(buf) - n,
                     " a%zu[%zu]=(%.3f,%.3f,%.3f,%.3f)", a, v, f[0], f[1], f[2], f[3]);
             }
@@ -3382,7 +3405,10 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                 VkBufferCreateInfo bci{};
                 bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
                 bci.size = need;
-                bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                            (r53_gpu_copy_on()
+                                 ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                                 : 0);  // r53a
                 entry_ok = entry.buffer != VK_NULL_HANDLE ||
                     vkCreateBuffer(config_.device, &bci, nullptr,
                                    &entry.buffer) == VK_SUCCESS;
@@ -3549,7 +3575,10 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
             VkBufferCreateInfo bci{};
             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
             bci.size = readback_bytes;
-            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                        (r53_gpu_copy_on()
+                             ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                             : 0);  // r53a
             if (!entry.buffer &&
                 vkCreateBuffer(config_.device, &bci, nullptr,
                                &entry.buffer) != VK_SUCCESS)
@@ -4010,6 +4039,14 @@ bool DrawIntegration::complete_one_pending_resolve(
                         put.adopt_owner = r52_owner_keep;
                         put.adopt_data = pixels;
                         put.adopt_size = size_t(src_w) * src_h * 4;
+                        // r53a: handle p/ GPU copy direto no upload
+                        // (buffer do anel com TRANSFER_SRC; offset 0,
+                        // readback comeca no inicio do buffer).
+                        if (r53_gpu_copy_on()) {
+                            put.adopt_vk_buffer =
+                                uint64_t(uintptr_t(buf));
+                            put.adopt_vk_offset = 0;
+                        }
                         ring.buffer = VK_NULL_HANDLE;
                         ring.memory = VK_NULL_HANDLE;
                         ring.size = 0;
