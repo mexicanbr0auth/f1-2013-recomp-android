@@ -15,7 +15,7 @@ public final class HubConfigTest {
               "defaults presenter r54e ON");
         check(!d.descMemo && !d.pipeCache && !d.translateCache && !d.diagTiming,
               "opt-ins OFF por default");
-        check(d.texGpuCopy && d.attrSmall && d.fpOne && d.lazyFused,
+        check(d.texGpuCopy && d.attrSmall && !d.fpOne && d.lazyFused,
               "fast paths ON por default");
         check("native".equals(d.presentRes) && d.volume == 100, "res/volume default");
 
@@ -63,6 +63,12 @@ public final class HubConfigTest {
         a.volume = 0;
         check("volume=0.000\n".equals(a.audioCfg()), "audio.cfg mute");
 
+        HubConfig mig = HubConfig.parse("preset=equilibrado\nfp_one=1\n");
+        check(!mig.fpOne, "migracao fp_one v235 sem cfg_version -> OFF");
+        HubConfig keep = HubConfig.parse("cfg_version=2\nfp_one=1\n");
+        check(keep.fpOne, "cfg_version=2 respeita toggle manual fp_one=1");
+        HubConfig mx = new HubConfig(); mx.applyPreset("maximo");
+        check(!mx.fpOne, "preset maximo fpOne OFF (opt-in)");
         System.out.println("HubConfigTest PASS " + checks + " checks");
     }
 }

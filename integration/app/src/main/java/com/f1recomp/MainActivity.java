@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.database.Cursor;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -45,15 +46,17 @@ import java.util.function.Supplier;
 import java.util.concurrent.Executors;
 
 /**
- * F1 Recomp — fluxo v196 (sem mapped_guest.bin manual):
+ * F1 Recomp — v236: launcher portrait (amostra C Racing Minimal) fora do
+ * viewer; configurar/importar antes, viewer landscape só ao tocar JOGAR.
+ * Fluxo de importação (v196, sem mapped_guest.bin manual):
  *  1) "Selecionar pasta do jogo": copia os arquivos do título p/ filesDir/game/
  *     (se houver default.xex na raiz, ele já vira o XEX selecionado);
  *  2) ou "Selecionar XEX": escolhe só o default.xex;
  *  3) o app gera o mapped_guest.bin sozinho a partir do XEX (cache por hash);
- *  4) "Executar" habilita quando XEX + imagem gerada estão prontos.
+ *  4) "JOGAR" habilita quando XEX + imagem gerada estão prontos.
  *
- * Rodada 6 — UI de depuração (Ultra Minimal, sem gradiente/blur):
- * barra superior sempre visível [Setup][HUD][Log][Exportar]; HUD tempo real
+ * Viewer: barra [Launcher][HUD][Log][Controles][Exportar] (sem hub/setup
+ * dentro do viewer); HUD tempo real
  * (FPS real do jogo medido dos PM4_DRAW_PRESENTED no runner.log, ver
  * HudMetrics), visualizador de log com copiar/compartilhar e watchdog de
  * stall ("SEM PROGRESSO há Xs") pra print diagnosticar travamento.
@@ -74,24 +77,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private FrameLayout rootLayout;
+    private FrameLayout viewerRoot;
+    private LinearLayout launcherRoot;
+    private LinearLayout launcherConfig;
+    private Button playButton;
+    private TextView telemetryPresent;
+    private TextView telemetryRes;
+    private TextView launcherStatus;
+    private boolean viewerVisible;
+    private boolean pendingPlay;
+    private int pendingPlayAttempts;
     private SurfaceView surfaceView;
     // Rodada 9: ciclo estrutural da surface (fila nova por transição,
     // morte do :runner aguardada) — ver SurfaceCycle.
     private final SurfaceCycle surfaceCycle = new SurfaceCycle();
-    private LinearLayout setupPanel;
     private TextView diagnostics;
     private TextView banner;
     private Button folderButton;
     private Button xexButton;
-    private Button startButton;
-    private Button setupChip;
+    private Button launcherChip;
     private Button hudChip;
     private Button logChip;
     private Button controlsChip;
-    private Button hubChip;
-    private LinearLayout hubPanel;
-    private LinearLayout hubContent;
-    private boolean hubVisible;
     private HubConfig hub = new HubConfig();
     private InputStateWriter inputWriter;
     private TouchControlsView touchControls;
@@ -116,7 +123,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean metricsActive;        // contando linhas da execução atual
     private boolean hudVisible = true;    // persiste durante a sessão
     private boolean logVisible;
-    private boolean setupVisible = true;
     private boolean logFollow = true;
     private boolean suppressScrollListener;
     private volatile String statusLine = "Selecione a pasta do jogo ou o default.xex";
@@ -164,15 +170,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
 
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         FrameLayout root = new FrameLayout(this);
         rootLayout = root;
-        surfaceView = new SurfaceView(this);
-        surfaceView.getHolder().addCallback(this);
-        root.addView(surfaceView, new FrameLayout.LayoutParams(-1, -1));
+        root.setBackgroundColor(0xFF0B0B0D);
 
-        // Controles touch (rodada 6): overlay sobre o jogo, abaixo de
-        // log/HUD/barra. Writer criado já no onCreate publica estado
-        // neutro em filesDir/input.state antes do runner iniciar.
+        // Viewer (landscape): só existe na tela depois do JOGAR. Nenhuma
+        // SurfaceView é criada no launcher — a fila nasce no startRunner.
+        viewerRoot = new FrameLayout(this);
+        viewerRoot.setVisibility(View.GONE);
+        root.addView(viewerRoot, new FrameLayout.LayoutParams(-1, -1));
+
+        // Controles touch: overlay sobre o jogo, abaixo de log/HUD/barra.
+        // Writer criado já no onCreate publica estado neutro em
+        // filesDir/input.state antes do runner iniciar.
         inputWriter = new InputStateWriter(getFilesDir());
         touchControls = new TouchControlsView(this, inputWriter);
         touchControls.setControlsVisible(false);
@@ -181,41 +192,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             touchControls.setControlsVisible(false);
             updateOverlay();
         });
-        root.addView(touchControls, new FrameLayout.LayoutParams(-1, -1));
+        viewerRoot.addView(touchControls, new FrameLayout.LayoutParams(-1, -1));
 
-        logPanel = buildLogPanel();
-        FrameLayout.LayoutParams logParams = new FrameLayout.LayoutParams(
-            -1, (int) (getResources().getDisplayMetrics().heightPixels * 0.45f),
-            Gravity.BOTTOM);
-        logPanel.setVisibility(View.GONE);
-        root.addView(logPanel, logParams);
-
-        hubPanel = buildHubPanel();
-        hubPanel.setVisibility(View.GONE);
-        FrameLayout.LayoutParams hubParams = new FrameLayout.LayoutParams(
-            Math.min(dp(640),
-                (int) (getResources().getDisplayMetrics().widthPixels * 0.92f)),
-            (int) (getResources().getDisplayMetrics().heightPixels * 0.86f),
-            Gravity.CENTER);
-        root.addView(hubPanel, hubParams);
-
-        // Coluna superior: barra de chips (sempre visível) + setup + HUD.
+        // Coluna superior do viewer: barra de chips + HUD. Sem setup/hub aqui.
         LinearLayout topColumn = new LinearLayout(this);
         topColumn.setOrientation(LinearLayout.VERTICAL);
-        root.addView(topColumn, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        viewerRoot.addView(topColumn,
+            new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
         LinearLayout toolbar = new LinearLayout(this);
         toolbar.setOrientation(LinearLayout.HORIZONTAL);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.setPadding(dp(10), dp(6), dp(10), dp(6));
-        toolbar.setBackgroundColor(0xB310151D);
+        toolbar.setBackgroundColor(0xB30B0B0D);
         TextView title = new TextView(this);
         title.setText("F1 2013 RECOMP");
         title.setTextColor(0xFFFFFFFF);
         title.setTextSize(13);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         toolbar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        setupChip = chipButton("Setup", v -> { setupVisible = !setupVisible; updateOverlay(); });
+        launcherChip = chipButton("Launcher", v -> {
+            if (!runnerActive) returnToLauncher();
+        });
         hudChip = chipButton("HUD", v -> { hudVisible = !hudVisible; updateOverlay(); });
         logChip = chipButton("Log", v -> setLogVisible(!logVisible));
         controlsChip = chipButton("Controles", v -> {
@@ -224,54 +222,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (!controlsVisible) touchControls.releaseAll();
             updateOverlay();
         });
-        hubChip = chipButton("Hub", v -> {
-            hubVisible = !hubVisible;
-            if (hubVisible) refreshHubPanel();
-            updateOverlay();
-        });
         Button exportChip = chipButton("Exportar", v -> shareLog());
-        toolbar.addView(setupChip);
+        toolbar.addView(launcherChip);
         toolbar.addView(hudChip);
         toolbar.addView(logChip);
         toolbar.addView(controlsChip);
-        toolbar.addView(hubChip);
         toolbar.addView(exportChip);
         topColumn.addView(toolbar);
-
-        setupPanel = new LinearLayout(this);
-        setupPanel.setOrientation(LinearLayout.VERTICAL);
-        setupPanel.setPadding(dp(14), dp(8), dp(14), dp(10));
-        setupPanel.setBackgroundColor(0xCC10151D);
-        topColumn.addView(setupPanel);
-
-        banner = new TextView(this);
-        banner.setTextColor(0xFFFFFFFF);
-        banner.setTextSize(17);
-        banner.setText("Selecione a pasta do jogo e execute");
-        setupPanel.addView(banner);
-
-        diagnostics = new TextView(this);
-        diagnostics.setTextColor(0xFFE4EBF5);
-        diagnostics.setTextSize(13);
-        diagnostics.setPadding(0, dp(4), 0, dp(6));
-        setupPanel.addView(diagnostics);
-
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        setupPanel.addView(buttons);
-        folderButton = new Button(this);
-        folderButton.setText("1. Selecionar pasta do jogo");
-        folderButton.setOnClickListener(v -> chooseTree());
-        buttons.addView(folderButton, new LinearLayout.LayoutParams(0, -2, 1));
-        xexButton = new Button(this);
-        xexButton.setText("2. Selecionar XEX (default.xex)");
-        xexButton.setOnClickListener(v -> chooseXex());
-        buttons.addView(xexButton, new LinearLayout.LayoutParams(0, -2, 1));
-        startButton = new Button(this);
-        startButton.setText("3. Executar");
-        startButton.setEnabled(false);
-        startButton.setOnClickListener(v -> startRunner());
-        buttons.addView(startButton, new LinearLayout.LayoutParams(0, -2, 1));
 
         hudPanel = buildHudPanel();
         int hudWidth = Math.min(dp(400),
@@ -280,6 +237,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             new LinearLayout.LayoutParams(hudWidth, -2);
         hudParams.setMargins(dp(8), dp(8), 0, 0);
         topColumn.addView(hudPanel, hudParams);
+
+        // Launcher portrait (C Racing Minimal) por cima, fora do viewer.
+        launcherRoot = buildLauncher();
+        root.addView(launcherRoot, new FrameLayout.LayoutParams(-1, -1));
+
+        // Log no root: acessível do launcher e do viewer.
+        logPanel = buildLogPanel();
+        FrameLayout.LayoutParams logParams = new FrameLayout.LayoutParams(
+            -1, (int) (Math.min(getResources().getDisplayMetrics().widthPixels,
+                getResources().getDisplayMetrics().heightPixels) * 0.55f),
+            Gravity.BOTTOM);
+        logPanel.setVisibility(View.GONE);
+        root.addView(logPanel, logParams);
 
         setContentView(root);
         updateOverlay();
@@ -290,7 +260,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         // Arquivos de instalação anterior: se já há XEX, garante a imagem.
         io.execute(this::prepareExistingFiles);
         if (getIntent().getBooleanExtra(EXTRA_AUTO_START, false))
-            ui.postDelayed(this::startRunner, 1500);
+            ui.postDelayed(() -> autoStart(0), 1500);
     }
 
     /** Refresh de UI a ~4 Hz: setup, HUD (com amostra p/ gráfico) e log. */
@@ -300,7 +270,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             long now = System.currentTimeMillis();
             if (metricsActive) metrics.sampleHistory(now);
             updateOverlay();
-            refreshHud(now);
+            if (viewerVisible) refreshHud(now);
             if (logVisible) refreshLogView();
             ui.postDelayed(this, 250);
         }
@@ -437,9 +407,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
 
-    // ---------- Hub de configurações (v235) ----------
-    // Painel sólido (sem blur/backdrop: custo no G57), tema seguindo o
-    // sistema (claro/escuro), linhas profissionais label+descrição+valor.
+    // ---------- Launcher + configuração (v236, C Racing Minimal) ----------
+    // Tela inicial portrait fora do viewer, sólido preto/vermelho (sem
+    // blur/backdrop/gradiente: custo no G57), lista label+descrição+valor.
     // Toda mudança persiste na hora em hub.cfg (+audio.cfg); valores
     // nativos aplicam na próxima execução (host lê antes da surface e do
     // runner, log HUB_CONFIG), HUD/controles aplicam imediatamente.
@@ -465,105 +435,268 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    private boolean hubNight() {
-        int mask = getResources().getConfiguration().uiMode
-            & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return mask == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-    }
+    // C Racing Minimal: preto/vermelho sólido, sem blur/gradiente/emoji.
+    private static final int LAUNCHER_BG = 0xFF0B0B0D;
+    private static final int LAUNCHER_CARD = 0xFF1A1A1E;
+    private static final int LAUNCHER_RED = 0xFFE10600;
+    private static final int LAUNCHER_TEXT = 0xFFFFFFFF;
+    private static final int LAUNCHER_MUTED = 0xFF9AA0A6;
+    private static final int LAUNCHER_DIVIDER = 0xFF26262B;
 
-    private LinearLayout buildHubPanel() {
-        boolean night = hubNight();
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(16), dp(12), dp(16), dp(12));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(night ? 0xF210151D : 0xF2F4F6F9);
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(1, night ? 0x33FFFFFF : 0x22000000);
-        panel.setBackground(bg);
-
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = new TextView(this);
-        title.setText("Hub — Configurações");
-        title.setTextSize(17);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setTextColor(night ? 0xFFFFFFFF : 0xFF10151D);
-        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(chipButton("Fechar", v -> {
-            hubVisible = false; updateOverlay();
-        }));
-        panel.addView(header);
-
-        TextView note = new TextView(this);
-        note.setText("Valores salvos na hora. Vídeo/performance/textura/áudio "
-            + "aplicam na próxima execução (log HUB_CONFIG); HUD e controles, "
-            + "imediatamente. Render interno do guest: 1280x720.");
-        note.setTextSize(12);
-        note.setTextColor(night ? 0xFFB9C4D4 : 0xFF46536A);
-        note.setPadding(0, dp(4), 0, dp(8));
-        panel.addView(note);
-
-        ScrollView scroll = new ScrollView(this);
-        hubContent = new LinearLayout(this);
-        hubContent.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(hubContent, new ScrollView.LayoutParams(-1, -2));
-        panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        refreshHubPanel();
-        return panel;
-    }
-
-    private TextView hubSection(String text) {
-        boolean night = hubNight();
+    private TextView launcherText(String text, float size, int color,
+                                  boolean bold) {
         TextView t = new TextView(this);
         t.setText(text);
-        t.setTextSize(12);
-        t.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        t.setTextColor(night ? 0xFF8FB4E8 : 0xFF2456A6);
-        t.setPadding(0, dp(14), 0, dp(4));
+        t.setTextSize(size);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         return t;
     }
 
-    /** Linha do hub: label + descrição à esquerda, valor ativo (botão) à direita. */
+    private GradientDrawable solidCard(int color, float radiusDp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(radiusDp));
+        return bg;
+    }
+
+    private LinearLayout telemetryCard(String label, String value) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(10), dp(14), dp(12));
+        card.setBackground(solidCard(LAUNCHER_CARD, 12));
+        TextView l = launcherText(label, 10, LAUNCHER_MUTED, true);
+        l.setLetterSpacing(0.12f);
+        card.addView(l);
+        TextView v = launcherText(value, 19, LAUNCHER_TEXT, true);
+        v.setPadding(0, dp(4), 0, 0);
+        card.addView(v);
+        card.setTag(v);
+        return card;
+    }
+
+    private Button launcherButton(String text, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(13);
+        b.setAllCaps(false);
+        b.setTextColor(LAUNCHER_TEXT);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        b.setBackground(solidCard(LAUNCHER_CARD, 10));
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    /** Tela inicial portrait: importar/configurar antes; JOGAR abre o viewer. */
+    private LinearLayout buildLauncher() {
+        LinearLayout launcher = new LinearLayout(this);
+        launcher.setOrientation(LinearLayout.VERTICAL);
+        launcher.setBackgroundColor(LAUNCHER_BG);
+
+        View redBar = new View(this);
+        redBar.setBackgroundColor(LAUNCHER_RED);
+        launcher.addView(redBar, new LinearLayout.LayoutParams(-1, dp(6)));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(22), dp(20), dp(16));
+        scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+        launcher.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.BOTTOM);
+        titleRow.addView(launcherText("F1", 46, LAUNCHER_TEXT, true));
+        TextView year = launcherText(" 2013", 34, LAUNCHER_RED, true);
+        year.setPadding(dp(4), 0, 0, dp(4));
+        titleRow.addView(year);
+        content.addView(titleRow);
+        TextView subtitle = launcherText("RECOMP · ANDROID · MALI", 12,
+                                         LAUNCHER_MUTED, true);
+        subtitle.setLetterSpacing(0.14f);
+        subtitle.setPadding(0, dp(2), 0, dp(18));
+        content.addView(subtitle);
+
+        // Telemetria (valores ativos da configuração).
+        LinearLayout telemetry = new LinearLayout(this);
+        telemetry.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout fpsCard = telemetryCard("FPS ALVO", "60");
+        LinearLayout presentCard = telemetryCard("PRESENT", "AUTO");
+        LinearLayout resCard = telemetryCard("RES", "NATIVA");
+        telemetryPresent = (TextView) presentCard.getTag();
+        telemetryRes = (TextView) resCard.getTag();
+        LinearLayout.LayoutParams cardParams =
+            new LinearLayout.LayoutParams(0, -2, 1);
+        telemetry.addView(fpsCard, cardParams);
+        LinearLayout.LayoutParams midParams =
+            new LinearLayout.LayoutParams(0, -2, 1);
+        midParams.setMargins(dp(10), 0, dp(10), 0);
+        telemetry.addView(presentCard, midParams);
+        telemetry.addView(resCard, new LinearLayout.LayoutParams(0, -2, 1));
+        content.addView(telemetry);
+
+        // Setup do jogo: pasta/XEX/imagem continuam aqui, fora do viewer.
+        banner = launcherText("Selecione a pasta do jogo", 16, LAUNCHER_TEXT, true);
+        banner.setPadding(0, dp(20), 0, 0);
+        content.addView(banner);
+        diagnostics = launcherText("", 12, LAUNCHER_MUTED, false);
+        diagnostics.setPadding(0, dp(6), 0, dp(12));
+        content.addView(diagnostics);
+
+        LinearLayout setupButtons = new LinearLayout(this);
+        setupButtons.setOrientation(LinearLayout.HORIZONTAL);
+        folderButton = launcherButton("Pasta do jogo", v -> chooseTree());
+        xexButton = launcherButton("Selecionar XEX", v -> chooseXex());
+        setupButtons.addView(folderButton, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams xexParams =
+            new LinearLayout.LayoutParams(0, -2, 1);
+        xexParams.setMargins(dp(10), 0, 0, 0);
+        setupButtons.addView(xexButton, xexParams);
+        content.addView(setupButtons);
+
+        LinearLayout logButtons = new LinearLayout(this);
+        logButtons.setOrientation(LinearLayout.HORIZONTAL);
+        logButtons.setPadding(0, dp(10), 0, 0);
+        logButtons.addView(launcherButton("Log", v -> setLogVisible(!logVisible)),
+            new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams exportParams =
+            new LinearLayout.LayoutParams(0, -2, 1);
+        exportParams.setMargins(dp(10), 0, 0, 0);
+        logButtons.addView(launcherButton("Exportar log", v -> shareLog()),
+            exportParams);
+        content.addView(logButtons);
+
+        TextView note = launcherText(
+            "Valores salvos na hora. Vídeo/performance/textura/áudio aplicam "
+            + "ao JOGAR (log HUB_CONFIG); HUD e controles, imediatamente. "
+            + "Render interno do guest: 1280x720.", 11, LAUNCHER_MUTED, false);
+        note.setPadding(0, dp(16), 0, 0);
+        content.addView(note);
+
+        launcherConfig = new LinearLayout(this);
+        launcherConfig.setOrientation(LinearLayout.VERTICAL);
+        content.addView(launcherConfig);
+        refreshLauncherConfig();
+
+        // Rodapé fixo: JOGAR grande + estado do jogo.
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.VERTICAL);
+        footer.setPadding(dp(20), dp(10), dp(20), dp(18));
+        footer.setBackgroundColor(LAUNCHER_BG);
+        playButton = new Button(this);
+        playButton.setText("JOGAR  ›");
+        playButton.setTextSize(20);
+        playButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        playButton.setAllCaps(false);
+        playButton.setTextColor(LAUNCHER_TEXT);
+        playButton.setMinHeight(0);
+        playButton.setMinimumHeight(0);
+        playButton.setPadding(0, dp(16), 0, dp(16));
+        playButton.setBackground(solidCard(LAUNCHER_RED, 14));
+        playButton.setEnabled(false);
+        playButton.setOnClickListener(v -> onPlayClicked());
+        footer.addView(playButton, new LinearLayout.LayoutParams(-1, -2));
+        launcherStatus = launcherText("", 12, LAUNCHER_MUTED, false);
+        launcherStatus.setGravity(Gravity.CENTER_HORIZONTAL);
+        launcherStatus.setPadding(0, dp(10), 0, 0);
+        footer.addView(launcherStatus);
+        launcher.addView(footer);
+        return launcher;
+    }
+
+    /** Auto-start (extra de teste): espera preparar/importar e toca JOGAR. */
+    private void autoStart(int attempt) {
+        if (destroyed || runnerActive || pendingPlay || viewerVisible) return;
+        if (busy || !readyToRun()) {
+            if (attempt < 40) ui.postDelayed(() -> autoStart(attempt + 1), 500);
+            return;
+        }
+        onPlayClicked();
+    }
+
+    /** JOGAR: gira p/ landscape, mostra o viewer e só então inicia o runner. */
+    private void onPlayClicked() {
+        if (busy || runnerActive || pendingPlay || !readyToRun()) return;
+        saveHubConfig();
+        pendingPlay = true;
+        pendingPlayAttempts = 0;
+        viewerVisible = true;
+        launcherRoot.setVisibility(View.GONE);
+        viewerRoot.setVisibility(View.VISIBLE);
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        updateOverlay();
+        ui.postDelayed(this::tryStartAfterRotate, 150);
+    }
+
+    /** Espera a janela ficar landscape p/ a surface nascer no tamanho certo. */
+    private void tryStartAfterRotate() {
+        if (destroyed || !pendingPlay) return;
+        if (viewerRoot.getWidth() <= viewerRoot.getHeight()
+                && pendingPlayAttempts++ < 20) {
+            ui.postDelayed(this::tryStartAfterRotate, 100);
+            return;
+        }
+        pendingPlay = false;
+        if (!startRunner()) returnToLauncher();
+    }
+
+    /** Volta ao launcher portrait e abandona a fila da surface do viewer. */
+    private void returnToLauncher() {
+        pendingPlay = false;
+        viewerVisible = false;
+        controlsVisible = false;
+        if (touchControls != null) {
+            touchControls.releaseAll();
+            touchControls.setControlsVisible(false);
+        }
+        if (surfaceView != null) {
+            surfaceView.getHolder().removeCallback(this);
+            viewerRoot.removeView(surfaceView);
+            surfaceView = null;
+        }
+        surfaceReady = false;
+        viewerRoot.setVisibility(View.GONE);
+        launcherRoot.setVisibility(View.VISIBLE);
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        refreshLauncherConfig();
+        updateOverlay();
+    }
+
+    private TextView hubSection(String text) {
+        TextView t = launcherText(text, 12, LAUNCHER_RED, true);
+        t.setLetterSpacing(0.12f);
+        t.setPadding(0, dp(22), 0, dp(2));
+        return t;
+    }
+
+    /** Linha da lista: label + descrição à esquerda, valor ativo à direita. */
     private void hubRow(String label, String desc, Supplier<String> value,
                         Runnable onTap) {
-        boolean night = hubNight();
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(5), 0, dp(5));
+        row.setPadding(0, dp(11), 0, dp(11));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
-        TextView l = new TextView(this);
-        l.setText(label);
-        l.setTextSize(14);
-        l.setTextColor(night ? 0xFFFFFFFF : 0xFF10151D);
-        texts.addView(l);
+        texts.addView(launcherText(label, 15, LAUNCHER_TEXT, false));
         if (desc != null) {
-            TextView d = new TextView(this);
-            d.setText(desc);
-            d.setTextSize(11);
-            d.setTextColor(night ? 0xFF93A2B8 : 0xFF5A6B84);
+            TextView d = launcherText(desc, 11, LAUNCHER_MUTED, false);
+            d.setPadding(0, dp(2), 0, 0);
             texts.addView(d);
         }
         row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
-        Button b = new Button(this);
-        b.setText(value.get());
-        b.setTextSize(12);
-        b.setAllCaps(false);
-        b.setMinHeight(0);
-        b.setMinimumHeight(0);
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
-        b.setTextColor(night ? 0xFFFFFFFF : 0xFF10151D);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(night ? 0xFF1B2432 : 0xFFFFFFFF);
-        bg.setCornerRadius(dp(8));
-        bg.setStroke(1, night ? 0x33FFFFFF : 0x22000000);
-        b.setBackground(bg);
-        b.setOnClickListener(v -> { onTap.run(); });
-        row.addView(b);
-        hubContent.addView(row);
+        TextView v = launcherText(value.get(), 14, LAUNCHER_MUTED, false);
+        v.setPadding(dp(12), dp(6), 0, dp(6));
+        row.addView(v);
+        row.setOnClickListener(view -> onTap.run());
+        launcherConfig.addView(row);
+        View divider = new View(this);
+        divider.setBackgroundColor(LAUNCHER_DIVIDER);
+        launcherConfig.addView(divider, new LinearLayout.LayoutParams(-1, 1));
     }
 
     private void hubToggle(String label, String desc, Supplier<Boolean> get,
@@ -572,7 +705,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             set.accept(!get.get());
             hub.markCustom();
             saveHubConfig();
-            refreshHubPanel();
+            refreshLauncherConfig();
             updateOverlay();
         });
     }
@@ -599,16 +732,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 set.accept(values[(cur + 1) % values.length]);
                 if (markCustom) hub.markCustom();
                 saveHubConfig();
-                refreshHubPanel();
+                refreshLauncherConfig();
                 updateOverlay();
             });
     }
 
-    private void refreshHubPanel() {
-        if (hubContent == null) return;
-        hubContent.removeAllViews();
+    private void refreshTelemetry() {
+        if (telemetryPresent != null)
+            telemetryPresent.setText("fifo_relaxed".equals(hub.presentMode)
+                ? "FIFO RELAX" : hub.presentMode.toUpperCase(Locale.US));
+        if (telemetryRes != null)
+            telemetryRes.setText("native".equals(hub.presentRes) ? "NATIVA"
+                : "1920x1080".equals(hub.presentRes) ? "1080p"
+                : "1280x720".equals(hub.presentRes) ? "720p" : "540p");
+    }
 
-        hubContent.addView(hubSection("PERFORMANCE"));
+    private void refreshLauncherConfig() {
+        if (launcherConfig == null) return;
+        refreshTelemetry();
+        launcherConfig.removeAllViews();
+
+        launcherConfig.addView(hubSection("PERFORMANCE"));
         hubCycle("Preset", "Aplica um conjunto às opções abaixo",
             new String[]{"equilibrado", "maximo", "compatibilidade", "personalizado"},
             new String[]{"Equilibrado", "Máximo", "Compatibilidade", "Personalizado"},
@@ -625,7 +769,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hubToggle("Descriptor memo", "Reuso do último descriptor set (opt-in, neutro medido)",
             () -> hub.descMemo, v -> hub.descMemo = v);
 
-        hubContent.addView(hubSection("VÍDEO / PRESENT"));
+        launcherConfig.addView(hubSection("VÍDEO / PRESENT"));
         hubCycle("Present mode", "Auto = MAILBOX, depois FIFO_RELAXED, depois FIFO",
             new String[]{"auto", "fifo_relaxed", "fifo"},
             new String[]{"Auto", "FIFO relaxado", "FIFO"},
@@ -646,14 +790,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             new String[]{"Nativa", "1920x1080", "1280x720", "960x540"},
             () -> hub.presentRes, v -> hub.presentRes = v);
 
-        hubContent.addView(hubSection("TEXTURA / PREPARE"));
+        launcherConfig.addView(hubSection("TEXTURA / PREPARE"));
         hubToggle("Upload de textura via GPU copy", "Sem memcpy p/ staging (r53)",
             () -> hub.texGpuCopy, v -> hub.texGpuCopy = v);
         hubToggle("Cache rápido de textura", "TF cache por fetch constant (r52)",
             () -> hub.texFast, v -> hub.texFast = v);
         hubToggle("Cache de atributos pequenos", "Rects/UI sem re-decode (r54)",
             () -> hub.attrSmall, v -> hub.attrSmall = v);
-        hubToggle("Fingerprint 1 amostra", "Menos leituras guest por textura (r54)",
+        hubToggle("Fingerprint 1 amostra", "Opt-in: medido pior no device, manter desligado (r54)",
             () -> hub.fpOne, v -> hub.fpOne = v);
         hubToggle("Dedup de hook de resolve", "Sync sem re-hookar região (r54)",
             () -> hub.hookDedup, v -> hub.hookDedup = v);
@@ -664,7 +808,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hubToggle("TF cache estável 16 vias", "Memo-populate + janela estável (r54d)",
             () -> hub.tfCache, v -> hub.tfCache = v);
 
-        hubContent.addView(hubSection("CONTROLES"));
+        launcherConfig.addView(hubSection("CONTROLES"));
         hubToggle("Mostrar ao executar", "Overlay touch ao iniciar o jogo",
             () -> hub.controlsOnStart, v -> {
                 hub.controlsOnStart = v;
@@ -680,14 +824,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 touchControls.setAlpha(hub.controlsOpacity / 100f);
             });
 
-        hubContent.addView(hubSection("ÁUDIO"));
+        launcherConfig.addView(hubSection("ÁUDIO"));
         hubCycle("Volume", "audio.cfg lido pelo runner ao registrar o áudio",
             new String[]{"0", "25", "50", "75", "100"},
             new String[]{"Mudo", "25%", "50%", "75%", "100%"},
             () -> String.valueOf(hub.volume),
             v -> hub.volume = Integer.parseInt(v));
 
-        hubContent.addView(hubSection("HUD / LOG"));
+        launcherConfig.addView(hubSection("HUD / LOG"));
         hubToggle("HUD ao executar", "FPS/frame/draws em tempo real",
             () -> hub.hudOnStart, v -> { hub.hudOnStart = v; hudVisible = v; });
         hubToggle("Log ao executar", "Abre o visualizador de runner.log",
@@ -695,14 +839,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hubToggle("Diagnóstico de timing", "Contadores por etapa no log (custo extra)",
             () -> hub.diagTiming, v -> hub.diagTiming = v);
 
-        hubContent.addView(hubSection("RESTAURAR"));
+        launcherConfig.addView(hubSection("RESTAURAR"));
         hubRow("Padrões seguros", "Equilibrado + nativa + volume 100%",
             () -> "Restaurar", () -> {
                 hub = new HubConfig();
                 hudVisible = hub.hudOnStart;
                 touchControls.setAlpha(1f);
                 saveHubConfig();
-                refreshHubPanel();
+                refreshLauncherConfig();
                 updateOverlay();
             });
     }
@@ -866,7 +1010,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                                    + "não serve para este port — veja o erro.");
                 } else {
                     setBusy(false, "Tudo pronto: pasta do jogo copiada e imagem gerada. "
-                                   + "Aperte Executar.");
+                                   + "Toque JOGAR.");
                 }
             } else {
                 setBusy(false, "Pasta copiada (" + entries.size() + " arquivos), mas sem "
@@ -1004,16 +1148,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             && mappedFile().length() == EXPECTED_MAPPED_SIZE;
     }
 
-    private void startRunner() {
-        if (busy || !readyToRun()) return;
-        // Rodada 9: Executar NÃO exige a tela diagnóstica PRESENT (era o
-        // travamento da v199: restore falhava IN_USE e o Executar morria
+    private boolean startRunner() {
+        if (busy || !readyToRun()) return false;
+        // Rodada 9: JOGAR NÃO exige tela diagnóstica PRESENT (era o
+        // travamento da v199: restore falhava IN_USE e o JOGAR morria
         // junto). Cada execução recebe uma SurfaceView NOVA (BufferQueue
         // novo): a conexão do produtor anterior — diagnóstica ou runner
         // morto por _Exit sem teardown — fica na fila antiga e não pode
         // recusar o vkCreateAndroidSurfaceKHR do runner com
         // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR.
-        if (!surfaceCycle.beginStart()) return;
+        if (!surfaceCycle.beginStart()) return false;
         restoreGeneration++;  // cancela restore/retry pendente
         runnerActive = true;
         statusLine = "Executando o jogo…";
@@ -1029,8 +1173,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (logText != null) logText.setText("");
         lastHudText = null;
         lastWatchdogText = null;
-        setupVisible = false;  // recolhe o setup; volta pelo chip "Setup"
-        hubVisible = false;
         saveHubConfig();  // hub.cfg/audio.cfg frescos p/ o processo :runner
         controlsVisible = hub.controlsOnStart;
         touchControls.setControlsVisible(controlsVisible);
@@ -1047,25 +1189,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             surfaceCycle.abortStart();
             runnerActive = false;
             metricsActive = false;
-            setupVisible = true;
             lastError = "Não foi possível iniciar runner.log: " + e.getMessage();
             updateOverlay();
-            return;
+            return false;
         }
         // Teardown completo da diagnóstica (swapchain -> surface ->
         // device -> instance -> ANativeWindow_release, no host) ANTES de
         // trocar a fila; o launch acontece no surfaceCreated da view nova.
         nativeDestroySurface();
         surfaceReady = false;
-        addToLogRing("[app] Executar: tela nova p/ o runner (fila anterior abandonada)");
+        addToLogRing("[app] JOGAR: viewer landscape, tela nova p/ o runner");
         recreateSurfaceView();
+        return true;
     }
 
     /** surfaceCreated em STARTING: entrega a surface fresca ao :runner. */
     private void launchRunner(Surface window) {
         if (window == null || !window.isValid()) {
             endRunnerSession("Runner não executou",
-                "Tela (Surface) nova inválida — toque Executar de novo");
+                "Tela (Surface) nova inválida — toque JOGAR de novo");
             return;
         }
         Intent request = new Intent(this, RunnerService.class);
@@ -1093,11 +1235,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         SurfaceView old = surfaceView;
         if (old != null) {
             old.getHolder().removeCallback(this);
-            rootLayout.removeView(old);
+            viewerRoot.removeView(old);
         }
         surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
-        rootLayout.addView(surfaceView, 0, new FrameLayout.LayoutParams(-1, -1));
+        viewerRoot.addView(surfaceView, 0, new FrameLayout.LayoutParams(-1, -1));
     }
 
     /** Mata o processo :runner (mesmo pacote) se ele ainda estiver vivo. */
@@ -1137,7 +1279,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         runnerActive = false;
         statusLine = status;
         if (error != null) lastError = error;
-        setupVisible = true;
         controlsVisible = false;
         touchControls.releaseAll();
         touchControls.setControlsVisible(false);
@@ -1163,16 +1304,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         long waitedMs = System.currentTimeMillis() - startedMs;
         if (!runnerProcessAlive()) {
             addToLogRing("[app] processo :runner encerrado (espera "
-                + waitedMs + "ms); recriando tela diagnóstica em fila nova");
-            recreateSurfaceView();
+                + waitedMs + "ms); voltando ao launcher");
+            surfaceCycle.diagnosticSettled();
+            returnToLauncher();
             return;
         }
         if (waitedMs >= SurfaceCycle.RUNNER_DEATH_TIMEOUT_MS) {
             // Fila nova torna a diagnóstica independente da fila presa;
             // o timeout fica logado em vez de virar loop de tentativas.
             addToLogRing("[app] :runner ainda vivo após " + waitedMs
-                + "ms; recriando diagnóstica em fila nova mesmo assim");
-            recreateSurfaceView();
+                + "ms; voltando ao launcher mesmo assim (fila abandonada)");
+            surfaceCycle.diagnosticSettled();
+            returnToLauncher();
             return;
         }
         ui.postDelayed(() -> waitRunnerDeathThenRestore(generation, startedMs),
@@ -1347,15 +1490,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void updateOverlay() {
         if (diagnostics == null) return;
-        setupPanel.setVisibility(setupVisible ? View.VISIBLE : View.GONE);
-        hudPanel.setVisibility(hudVisible ? View.VISIBLE : View.GONE);
-        setupChip.setAlpha(setupVisible ? 1f : 0.55f);
+        hudPanel.setVisibility(viewerVisible && hudVisible
+            ? View.VISIBLE : View.GONE);
+        if (launcherChip != null) {
+            launcherChip.setEnabled(!runnerActive && !pendingPlay);
+            launcherChip.setAlpha(runnerActive ? 0.4f : 1f);
+        }
         hudChip.setAlpha(hudVisible ? 1f : 0.55f);
         logChip.setAlpha(logVisible ? 1f : 0.55f);
         controlsChip.setAlpha(controlsVisible ? 1f : 0.55f);
-        if (hubPanel != null)
-            hubPanel.setVisibility(hubVisible ? View.VISIBLE : View.GONE);
-        if (hubChip != null) hubChip.setAlpha(hubVisible ? 1f : 0.55f);
 
         boolean hasXex = xexFile().isFile();
         boolean hasMapped = mappedFile().isFile()
@@ -1368,9 +1511,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             cachedGameFiles = gameDir().isDirectory() ? countFiles(gameDir()) : 0;
             cachedGameFilesAtMs = now;
         }
-        // FPS da tela diagnóstica só fora de execução, rotulado separado —
-        // nunca confundido com o FPS real do jogo (esse é o do HUD).
-        float diagFps = runnerActive ? 0.0f : nativePresentedFps();
         String text = statusLine + "\n"
             + (cachedGameFiles > 0
                 ? "[ok] Pasta do jogo: " + cachedGameFiles + " arquivos"
@@ -1379,20 +1519,31 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + (hasMapped ? "[ok] Imagem gerada pelo app"
                          : "[ ] Imagem: será gerada do XEX") + "\n"
             + "PM4: " + metrics.pm4Total + " | draws: " + metrics.drawTotal
-            + " | frames apresentados: " + metrics.frameTotal
-            + (runnerActive ? "" : " | FPS tela diagnóstica: "
-                              + String.format(Locale.US, "%.1f", diagFps)) + "\n"
+            + " | frames apresentados: " + metrics.frameTotal + "\n"
             + (metrics.lastGate != null ? "Último gate: " + metrics.lastGate + "\n" : "")
-            + "Hub: " + hub.summary() + "\n"
+            + "Config: " + hub.summary() + "\n"
             + "Último erro: " + lastError;
         if (!text.equals(lastDiagnosticsText)) {
             lastDiagnosticsText = text;
             diagnostics.setText(text);
         }
-        boolean canSelect = !busy && !runnerActive;
+        boolean canSelect = !busy && !runnerActive && !pendingPlay;
         folderButton.setEnabled(canSelect);
         xexButton.setEnabled(canSelect);
-        startButton.setEnabled(canSelect && readyToRun());
+        boolean ready = readyToRun();
+        playButton.setEnabled(canSelect && ready);
+        playButton.setAlpha(canSelect && ready ? 1f : 0.45f);
+        if (banner != null)
+            banner.setText(busy ? "Preparando o jogo…"
+                : ready && cachedGameFiles > 0 ? "Jogo pronto"
+                : ready ? "XEX pronto — falta a pasta do jogo"
+                : "Selecione a pasta do jogo");
+        if (launcherStatus != null)
+            launcherStatus.setText(busy ? statusLine
+                : ready && cachedGameFiles > 0
+                    ? "Jogo pronto · pasta detectada · imagem gerada"
+                : ready ? "Imagem gerada · selecione a pasta do jogo"
+                : "Selecione a pasta do jogo ou o XEX para habilitar o JOGAR");
     }
 
     /** present.stats do processo :runner: {game_total, fps*100, swap_count} ou null. */
@@ -1615,7 +1766,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
-        if (holder != surfaceView.getHolder()) return;  // view antiga trocada
+        if (surfaceView == null || holder != surfaceView.getHolder()) return;  // view antiga trocada
         switch (surfaceCycle.onSurfaceCreated()) {
             case LAUNCH_RUNNER:
                 launchRunner(holder.getSurface());
@@ -1630,11 +1781,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     /**
-     * Cria a diagnóstica na fila atual (nova após cada execução). Retry
+     * Cria a diagnóstica na fila atual (legado; launcher não cria surface). Retry
      * curto e justificado: só VK_ERROR_NATIVE_WINDOW_IN_USE_KHR
      * (disconnect ainda propagando no SurfaceFlinger), no máximo
      * SurfaceCycle.MAX_DIAGNOSTIC_ATTEMPTS, motivo logado a cada falha.
-     * Falha definitiva não trava o Executar, que usa fila nova própria.
+     * Falha definitiva não trava o JOGAR, que usa fila nova própria.
      */
     private void createDiagnosticSurface(int generation, int attempt) {
         if (destroyed || generation != restoreGeneration) return;
@@ -1665,7 +1816,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         } else {
             surfaceCycle.diagnosticSettled();
             lastError = "Surface Vulkan: " + result
-                + " (tela diagnóstica indisponível; Executar continua"
+                + " (tela diagnóstica indisponível; JOGAR continua"
                 + " disponível e usa uma tela nova)";
             updateOverlay();
         }
@@ -1673,7 +1824,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format,
                                          int width, int height) {
-        if (holder != surfaceView.getHolder()) return;
+        if (surfaceView == null || holder != surfaceView.getHolder()) return;
         if (surfaceReady && (width <= 0 || height <= 0)) {
             lastError = "Tela com tamanho inválido";
             updateOverlay();
@@ -1681,7 +1832,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
-        if (holder != surfaceView.getHolder()) return;  // view antiga trocada
+        if (surfaceView == null || holder != surfaceView.getHolder()) return;  // view antiga trocada
         surfaceReady = false;
         if (surfaceCycle.destroyDiagnosticOnSurfaceDestroyed()) {
             restoreGeneration++;  // cancela retry contra surface morta
@@ -1690,6 +1841,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         // STARTING/RUNNING/RESTORING: a janela é do runner ou da fila
         // nova a caminho; destruir a diagnóstica aqui competiria com ele.
         updateOverlay();
+    }
+
+    @Override public void onBackPressed() {
+        // No viewer sem jogo rodando, voltar = launcher; rodando, não
+        // derruba a sessão por toque acidental (encerre pelo jogo/log).
+        if (viewerVisible && !runnerActive && !pendingPlay) {
+            returnToLauncher();
+            return;
+        }
+        if (runnerActive || pendingPlay) return;
+        super.onBackPressed();
     }
 
     @Override protected void onResume() {

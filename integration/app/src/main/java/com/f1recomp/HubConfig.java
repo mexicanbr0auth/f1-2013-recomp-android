@@ -25,7 +25,7 @@ public final class HubConfig {
     public boolean texGpuCopy = true;         // F1_R53_TEX_GPU_COPY
     public boolean texFast = true;            // F1_R52_TEX_FAST
     public boolean attrSmall = true;          // F1_R54_ATTR_SMALL_CACHE
-    public boolean fpOne = true;              // F1_R54_FP_ONE
+    public boolean fpOne = false;             // F1_R54_FP_ONE opt-in OFF (r54int: 1 amostra nao paga; device v235 provou regressao)
     public boolean hookDedup = true;          // F1_R54_HOOK_DEDUP
     public boolean lazyFused = true;          // F1_R54_LAZY_FUSED
     public boolean ssboSmallmap = true;       // F1_R54_SSBO_SMALLMAP
@@ -47,7 +47,7 @@ public final class HubConfig {
             case "maximo":
                 presentMode = "auto"; presentOnLatch = true; latchDefer = true;
                 swapchainImages = 3;
-                texGpuCopy = texFast = attrSmall = fpOne = hookDedup = true;
+                texGpuCopy = texFast = attrSmall = hookDedup = true; fpOne = false;
                 lazyFused = ssboSmallmap = tfCache = true;
                 descMemo = true; pipeCache = true; translateCache = true;
                 diagTiming = false;
@@ -66,7 +66,7 @@ public final class HubConfig {
                 preset = "equilibrado";
                 presentMode = "auto"; presentOnLatch = true; latchDefer = true;
                 swapchainImages = 3;
-                texGpuCopy = texFast = attrSmall = fpOne = hookDedup = true;
+                texGpuCopy = texFast = attrSmall = hookDedup = true; fpOne = false;
                 lazyFused = ssboSmallmap = tfCache = true;
                 descMemo = false; pipeCache = false; translateCache = false;
                 diagTiming = false;
@@ -98,12 +98,14 @@ public final class HubConfig {
     public static HubConfig parse(String text) {
         HubConfig c = new HubConfig();
         if (text == null) return c;
+        int cfgVersion = 1;
         for (String line : text.split("\n")) {
             int eq = line.indexOf('=');
             if (eq <= 0) continue;
             String k = line.substring(0, eq).trim();
             String v = line.substring(eq + 1).trim();
             switch (k) {
+                case "cfg_version": cfgVersion = clampInt(v, 1, 99, 1); break;
                 case "preset": c.preset = oneOf(v, c.preset,
                     "equilibrado", "maximo", "compatibilidade", "personalizado"); break;
                 case "present_mode": c.presentMode = oneOf(v, c.presentMode,
@@ -133,6 +135,10 @@ public final class HubConfig {
                 default: break; // desconhecida: ignora
             }
         }
+        // v235 gravava fp_one=1 pelo default errado (sem cfg_version):
+        // migra p/ OFF uma vez; toggle manual posterior (cfg_version=2)
+        // volta a ser respeitado.
+        if (cfgVersion < 2) c.fpOne = false;
         return c;
     }
 
@@ -140,7 +146,8 @@ public final class HubConfig {
 
     public String serialize() {
         StringBuilder s = new StringBuilder(512);
-        s.append("# hub.cfg v235 - escrito pelo app; lido pelo host/runner na inicializacao\n");
+        s.append("# hub.cfg v236 - escrito pelo app; lido pelo host/runner na inicializacao\n");
+        s.append("cfg_version=2\n");
         s.append("preset=").append(preset).append('\n');
         s.append("present_mode=").append(presentMode).append('\n');
         s.append("present_on_latch=").append(b(presentOnLatch)).append('\n');
