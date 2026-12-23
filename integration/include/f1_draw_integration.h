@@ -137,11 +137,21 @@ private:
         // batch. ring_idx<0 = legado (fence_/resolve_readback_).
         int32_t ring_idx{-1};
         int32_t slot{-1};
+        // Rodada48 frente A (lazy-put default ON, =0 rollback): copia submetida p/
+        // readback proprio do anel com fence propria; put so na
+        // completion sob demanda (fetch/latch/ring cheio). Pendente
+        // sobrescrito por resolve novo no mesmo dest/rect e descartado
+        // sem fence-wait nem put (censo r48: 84,8% do put_px morto).
+        bool lazy{};
         bool in_open_batch{};
         uint64_t submit_seq{};  // seq do batch que contem a copia
     };
     bool defer_resolve_on() const;
     bool coalesce_resolve_on() const;
+    bool lazy_put_on() const;  // r48
+    void drop_dead_pending(uint32_t dest, int32_t x, int32_t y,
+                           uint32_t w, uint32_t h);
+    void reap_dropped_ring();
     // Completa TODOS os pendentes, oldest-first (legado = 1).
     bool complete_pending_resolve(const char* reason);
     bool complete_oldest_pending_resolve();
@@ -156,6 +166,8 @@ private:
         VkDeviceMemory memory{VK_NULL_HANDLE};
         VkDeviceSize size{};
         bool in_use{};
+        VkFence fence{VK_NULL_HANDLE};  // r48 lazy: fence da copia
+        bool dropped{};  // r48: pendente morto, espera fence p/ reusar
     };
     std::vector<ResolveRingEntry> resolve_ring_;
     uint32_t resolve_ring_cursor_{};

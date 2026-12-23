@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <functional>
 #include <set>
+#include <unordered_set>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace xenos_draw {
@@ -292,6 +294,25 @@ struct DrawBackend::Impl {
   // 15,8s/120k draws (132us/draw, 2048 reg_read do snapshot ALU, cada
   // um varrendo o overlay). F1_OVERLAY_MAP=0 volta a varredura (A/B).
   std::unordered_map<uint32_t, uint32_t> overlay_map;
+  // Rodada51 frente A (state): state_ms r50 = 252ms/156k draws
+  // (1,6us/draw, ~40 reg_read/draw em decode_draw/resolve/blend,
+  // cada um unordered_map::find + fallback CP). Espelho denso do
+  // overlay p/ indice <64K (todas as faixas SET_CONSTANT/state:
+  // 0x2000..0x4927): array+bitmap valid, mesma semantica
+  // overlay-first/ultima-escrita; fora da faixa ou invalido cai
+  // no caminho legado (map + CP, CP NUNCA cacheado: r44c verify
+  // rejeitou cache CP, type-0 muta entre INVALIDATEs).
+  // Rollback F1_R51_STATE_FAST=0 (map legado byte a byte).
+  static bool r51_state_fast() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R51_STATE_FAST");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  uint32_t overlay_flat[65536]{};
+  uint64_t overlay_flat_valid[65536 / 64]{};
+  mutable uint64_t r51_reg_flat_hit = 0, r51_reg_legacy = 0;
   static bool overlay_map_on() {
     static const bool on = [] {
       const char* e = std::getenv("F1_OVERLAY_MAP");
@@ -402,6 +423,7 @@ struct DrawBackend::Impl {
   void overlay_clear() {
     overlay.clear();
     overlay_map.clear();
+    std::memset(overlay_flat_valid, 0, sizeof(overlay_flat_valid));
     std::memset(alu_mirror_valid, 0, sizeof(alu_mirror_valid));
     bool_loop_valid = 0;
     // Rodada41/43: attr_cache NAO limpa aqui. Medido r43c: limpar no
@@ -433,6 +455,11 @@ struct DrawBackend::Impl {
   // vs hash de footprint vs decode bypass) p/ escolher o proximo corte.
   uint64_t t_const_ns = 0, t_hash_ns = 0, t_decode_ns = 0,
            hash_bytes = 0, hash_calls = 0;
+  // r49b sub-timers restantes (diag only)
+  uint64_t r49_gate_ns=0,r49_vs_ns=0,r49_ps_ns=0,r49_re_ns=0,
+    r49_ssbo_read_ns=0,r49_tex_stash_ns=0,r49_tex_key_ns=0,
+    r49_tex_cache_ns=0,r49_tex_n=0,r49_stash_hit=0,r49_tex_hit=0,
+    r49_ssbo_read_n=0,r49_ssbo_read_dw=0;
   // Rodada21 frente B: censo do vertex_ms (vcount/attrs/ssbo/indices).
   uint64_t census_vcount = 0, census_attrs = 0, census_ssbo_dw = 0,
            census_indices = 0;
@@ -958,7 +985,9 @@ struct DrawBackend::Impl {
   bool decode_attr_maybe_cached(
       const VertexFetchConstant& constant,
       const VertexAttributeFetch& fetch, uint32_t vertex_count,
-      std::vector<std::array<float, 4>>& out, std::string& error) {
+      std::vector<std::array<float, 4>>& out, std::string& error,
+      uint64_t& out_key) {
+    out_key = 0;  // r51b: so hit/memo/admissao emitem chave
     // Rodada45: sub-timer do decode legado (miss/bypass/reval).
     auto legacy_decode = [&](const VertexFetchConstant& c,
                              const VertexAttributeFetch& f, uint32_t vc,
@@ -1055,6 +1084,8 @@ struct DrawBackend::Impl {
           const int64_t tcp0 = diag_timing() ? now_ns() : 0;
           out = *mit->second.data;
           if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
+          out_key = hash_mix64(hash_mix64(shape, mit->second.fingerprint),
+                               vertex_count) | 1ull;  // r51b
           return true;
         }
       }
@@ -1115,6 +1146,8 @@ struct DrawBackend::Impl {
             entry.guest_size = footprint;
             refresh_memo(entry.data, fingerprint);
             out = std::move(fresh);
+            out_key = hash_mix64(hash_mix64(shape, fingerprint),
+                                 vertex_count) | 1ull;  // r51b
             return true;
           }
         }
@@ -1127,6 +1160,8 @@ struct DrawBackend::Impl {
         const int64_t tcp0 = diag_timing() ? now_ns() : 0;
         out = *entry.data;  // alloc (pool reusa)+memcpy float4[vc]
         if (tcp0) t_attr_copy_ns += uint64_t(now_ns() - tcp0);
+        out_key = hash_mix64(hash_mix64(shape, fingerprint),
+                             vertex_count) | 1ull;  // r51b
         return true;
       }
     }
@@ -1156,6 +1191,8 @@ struct DrawBackend::Impl {
         attr_cache_bytes += decoded_bytes;
         ++attr_admit;
         refresh_memo(entry.data, fingerprint);
+        out_key = hash_mix64(hash_mix64(shape, fingerprint),
+                             vertex_count) | 1ull;  // r51b admissao
       }
       return true;
     }
@@ -1177,7 +1214,9 @@ struct DrawBackend::Impl {
   bool decode_index_maybe_cached(const DrawPacket& packet, uint32_t reset,
                                  uint32_t indx_offset,
                                  std::vector<uint32_t>& out,
-                                 uint32_t& vertex_count, std::string& error) {
+                                 uint32_t& vertex_count, std::string& error,
+                                 uint64_t& out_key) {
+    out_key = 0;  // r51b: so hit/memo/admissao emitem chave
     uint32_t top1 = 0, top2 = 0;
     bool has_top2 = false;
     auto legacy = [&](std::vector<uint32_t>& dst,
@@ -1288,6 +1327,8 @@ struct DrawBackend::Impl {
           if (tc0) t_idx_copy_ns += uint64_t(now_ns() - tc0);
           vertex_count = vc_from_tops(mit->second.top1, mit->second.top2,
                                       mit->second.has_top2);
+          out_key = hash_mix64(hash_mix64(shape, mit->second.fingerprint),
+                               packet.num_indices) | 1ull;  // r51b
           return true;
         }
       }
@@ -1350,6 +1391,8 @@ struct DrawBackend::Impl {
             refresh_memo(entry, fingerprint);
             out = std::move(fresh);
             vertex_count = fresh_vc;
+            out_key = hash_mix64(hash_mix64(shape, fingerprint),
+                                 packet.num_indices) | 1ull;  // r51b
             return true;
           }
         }
@@ -1363,6 +1406,8 @@ struct DrawBackend::Impl {
         out = *entry.data;  // alloc (pool reusa) + memcpy uint32[num]
         if (tc0) t_idx_copy_ns += uint64_t(now_ns() - tc0);
         vertex_count = vc_from_tops(entry.top1, entry.top2, entry.has_top2);
+        out_key = hash_mix64(hash_mix64(shape, fingerprint),
+                             packet.num_indices) | 1ull;  // r51b
         return true;
       }
     }
@@ -1391,6 +1436,8 @@ struct DrawBackend::Impl {
         index_cache_bytes += decoded_bytes;
         ++idx_admit;
         refresh_memo(entry, fingerprint);
+        out_key = hash_mix64(hash_mix64(shape, fingerprint),
+                             packet.num_indices) | 1ull;  // r51b
       }
       return true;
     }
@@ -1586,6 +1633,15 @@ struct DrawBackend::Impl {
   // integracao (put_rect no sink_resolve, lookup aqui no prepare).
   std::shared_ptr<ResolveStash> stash;
   uint64_t stash_log_n = 0;
+  // r50a frente A: tex_stash prepare (F1_R50_TEX_STASH_FAST=0 =
+  // legado: footprint calculado 2x no miss + vector novo por tex).
+  static bool r50_tex_fast() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R50_TEX_STASH_FAST");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
   void stash_maybe_log() {
     if (!stash || !diag_timing() || ++stash_log_n % 2000 != 0) return;
     const auto& st = stash->stats();
@@ -1594,7 +1650,8 @@ struct DrawBackend::Impl {
         "miss_incomplete=%llu miss_mismatch=%llu reasons[dims=%llu fmt=%llu "
         "endian=%llu tiled=%llu mip=%llu sign=%llu dim=%llu] entries=%zu "
         "MB=%llu evict=%llu inval=%llu reset=%llu sync=%llu sync_px=%llu "
-        "sync_cause[mismatch=%llu overlap=%llu evict=%llu]\n",
+        "sync_cause[mismatch=%llu overlap=%llu evict=%llu] "
+        "r50_scan[calls=%llu visited=%llu dirty=%d]\n",
         stash->mode(), (unsigned long long)st.put,
         (unsigned long long)st.hit,
         (unsigned long long)st.miss_no_entry,
@@ -1613,7 +1670,10 @@ struct DrawBackend::Impl {
         (unsigned long long)st.sync_px,
         (unsigned long long)st.sync_cause[0],
         (unsigned long long)st.sync_cause[1],
-        (unsigned long long)st.sync_cause[2]);
+        (unsigned long long)st.sync_cause[2],
+        (unsigned long long)st.sync_scan_calls,
+        (unsigned long long)st.sync_scan_visited,
+        stash->has_dirty() ? 1 : 0);
   }
   uint64_t alias_fetch_match = 0, alias_fetch_mismatch = 0,
            alias_used = 0, alias_log_n = 0;
@@ -1633,6 +1693,268 @@ struct DrawBackend::Impl {
   std::unordered_map<uint64_t, std::shared_ptr<const TranslatedShader>>
       shader_cache;
   uint64_t shader_hit = 0, shader_miss = 0;
+
+  // ---- r50 frente B: cache de translate persistente (opt-in path)
+  // Legado: shader_cache em memoria cap 256 com clear() total ao
+  // encher (r49: shader_miss=2416, translate_ms=225/162k prepare;
+  // modulos distintos ~155). Cap sobe p/ 4096 default
+  // (F1_R50_SHADER_ENTRIES=256 = rollback do cap) e, com
+  // F1_R50_TRANSLATE_CACHE_PATH=<arquivo>, cada miss anexa o
+  // TranslatedShader serializado (append-only, checksum por
+  // registro, cauda truncada/corrompida e cortada no load) e o
+  // proximo run carrega tudo antes do 1o lookup.
+  // Rollback: F1_R50_TRANSLATE_CACHE=0 ou sem path (so memoria).
+  // ATENCAO integrador: a chave nao inclui versao do translator;
+  // o path TEM que ser versionado pela versao do app/build, senao
+  // update do shader.cpp serve SPIR-V velho.
+  bool r50_tr_loaded = false, r50_tr_broken = false;
+  std::unordered_set<uint64_t> r50_tr_disk_keys;
+  std::vector<uint8_t> r50_tr_buf; uint64_t r50_tr_buf_n = 0;
+  uint64_t r50_tr_disk_hit = 0, r50_tr_appended = 0, r50_tr_load_ns = 0,
+           r50_tr_save_ns = 0, r50_tr_loaded_n = 0, r50_tr_spirv_B = 0;
+  static const char* r50_tr_path() {
+    static const char* p = [] {
+      const char* e = std::getenv("F1_R50_TRANSLATE_CACHE");
+      if (e && std::strcmp(e, "0") == 0) return (const char*)nullptr;
+      const char* path = std::getenv("F1_R50_TRANSLATE_CACHE_PATH");
+      return (path && *path) ? path : (const char*)nullptr;
+    }();
+    return p;
+  }
+  static size_t r50_shader_cap() {
+    static const size_t v = [] {
+      const char* e = std::getenv("F1_R50_SHADER_ENTRIES");
+      long n = e ? std::atol(e) : 4096;
+      if (n < 16) n = 16;
+      if (n > 65536) n = 65536;
+      return size_t(n);
+    }();
+    return v;
+  }
+  static uint32_t r50_fnv(const uint8_t* p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 16777619u; }
+    return h;
+  }
+  void r50_tr_load() {
+    r50_tr_loaded = true;
+    const char* path = r50_tr_path();
+    if (!path) return;
+    const int64_t t0 = now_ns();
+    std::vector<uint8_t> data;
+    if (FILE* f = std::fopen(path, "rb")) {
+      std::fseek(f, 0, SEEK_END);
+      const long n = std::ftell(f);
+      std::fseek(f, 0, SEEK_SET);
+      if (n > 0 && n <= long(256ull << 20)) {
+        data.resize(size_t(n));
+        if (std::fread(data.data(), 1, data.size(), f) != data.size())
+          data.clear();
+      }
+      std::fclose(f);
+    }
+    size_t valid_end = 0;
+    const char* reject = nullptr;
+    if (data.size() >= 16) {
+      uint64_t magic; uint32_t ver, res;
+      std::memcpy(&magic, data.data(), 8);
+      std::memcpy(&ver, data.data() + 8, 4);
+      std::memcpy(&res, data.data() + 12, 4);
+      if (magic != 0x30355254543146ull /*"F1TR50\0\0" LE*/ || ver != 1)
+        reject = "header";
+      else valid_end = 16;
+    } else if (!data.empty()) reject = "short";
+    size_t off = valid_end;
+    while (!reject && off + 16 <= data.size()) {
+      uint64_t key; uint32_t len, cks;
+      std::memcpy(&key, data.data() + off, 8);
+      std::memcpy(&len, data.data() + off + 8, 4);
+      std::memcpy(&cks, data.data() + off + 12, 4);
+      if (len > (4u << 20) || off + 16 + len > data.size() ||
+          r50_fnv(data.data() + off + 16, len) != cks)
+        break;  // cauda truncada/corrompida: corta abaixo
+      const uint8_t* p = data.data() + off + 16;
+      const uint8_t* end = p + len;
+      auto rd32 = [&](uint32_t& v) {
+        if (end - p < 4) return false;
+        std::memcpy(&v, p, 4); p += 4; return true;
+      };
+      auto rd64 = [&](uint64_t& v) {
+        if (end - p < 8) return false;
+        std::memcpy(&v, p, 8); p += 8; return true;
+      };
+      TranslatedShader sh;
+      uint32_t stage, flags, n;
+      bool ok = rd32(stage) && stage <= 1 &&
+                rd32(sh.interpolator_mask) &&
+                rd32(sh.color_export_mask) && rd32(flags) &&
+                rd64(sh.ucode_hash);
+      sh.stage = ShaderStage(stage);
+      sh.writes_position = flags & 1;
+      sh.writes_depth = flags & 2;
+      sh.uses_bool_loop_constants = flags & 4;
+      sh.alu_const_dynamic = flags & 8;
+      for (int i = 0; ok && i < 4; ++i) ok = rd64(sh.alu_const_used[i]);
+      ok = ok && rd32(n) && n >= 5 && n <= (1u << 20) &&
+           end - p >= ptrdiff_t(n) * 4;
+      if (ok) {
+        auto spirv = std::make_shared<std::vector<uint32_t>>(n);
+        std::memcpy(spirv->data(), p, n * 4); p += n * 4;
+        ok = (*spirv)[0] == 0x07230203u;
+        sh.spirv = spirv;
+      }
+      auto rd_fetches = [&](auto& vec) {
+        uint32_t cnt;
+        if (!rd32(cnt) || cnt > 256) return false;
+        for (uint32_t i = 0; i < cnt; ++i) {
+          typename std::decay_t<decltype(vec)>::value_type use;
+          uint32_t v[9];
+          for (int j = 0; j < 9; ++j) if (!rd32(v[j])) return false;
+          use.fetch.vf_index = v[0]; use.fetch.format = v[1];
+          use.fetch.exp_adjust = int32_t(v[2]);
+          use.fetch.is_signed = v[3] != 0;
+          use.fetch.is_normalized = v[4] != 0;
+          use.fetch.stride_dwords = v[5];
+          use.fetch.offset_dwords = int32_t(v[6]);
+          use.fetch.dest_swizzle = v[7]; use.location = v[8];
+          vec.push_back(use);
+        }
+        return true;
+      };
+      // SsboFetchUse tem binding no lugar de location: mesmo layout.
+      ok = ok && rd_fetches(sh.vertex_fetches);
+      if (ok) {
+        uint32_t cnt;
+        ok = rd32(cnt) && cnt <= 256;
+        for (uint32_t i = 0; ok && i < cnt; ++i) {
+          SsboFetchUse use; uint32_t v[9];
+          for (int j = 0; j < 9; ++j) ok = ok && rd32(v[j]);
+          if (!ok) break;
+          use.fetch.vf_index = v[0]; use.fetch.format = v[1];
+          use.fetch.exp_adjust = int32_t(v[2]);
+          use.fetch.is_signed = v[3] != 0;
+          use.fetch.is_normalized = v[4] != 0;
+          use.fetch.stride_dwords = v[5];
+          use.fetch.offset_dwords = int32_t(v[6]);
+          use.fetch.dest_swizzle = v[7]; use.binding = v[8];
+          sh.ssbo_fetches.push_back(use);
+        }
+      }
+      if (ok) {
+        uint32_t cnt;
+        ok = rd32(cnt) && cnt <= 256;
+        for (uint32_t i = 0; ok && i < cnt; ++i) {
+          TextureFetchUse use;
+          ok = rd32(use.tf_index) && rd32(use.binding);
+          if (ok) sh.texture_fetches.push_back(use);
+        }
+      }
+      if (!ok || p != end) break;
+      r50_tr_spirv_B += sh.spirv->size() * 4;
+      r50_tr_disk_keys.insert(key);
+      shader_cache[key] =
+          std::make_shared<const TranslatedShader>(std::move(sh));
+      ++r50_tr_loaded_n;
+      off += 16 + len;
+      valid_end = off;
+    }
+    if (reject) {
+      r50_tr_broken = true;  // nao anexa em arquivo de outro formato
+    } else if (valid_end < data.size()) {
+      // corta cauda invalida p/ appends futuros serem alcancaveis
+      if (FILE* f = std::fopen(path, "r+b")) {
+        if (::ftruncate(::fileno(f), long(valid_end)) != 0)
+          r50_tr_broken = true;
+        std::fclose(f);
+      } else r50_tr_broken = true;
+      reject = "tail-truncated";
+    }
+    r50_tr_load_ns = uint64_t(now_ns() - t0);
+    std::fprintf(stderr,
+        "R50_TRANSLATE_CACHE loaded=%llu bytes=%zu valid=%zu "
+        "spirv_KB=%llu load_ms=%llu reject=%s broken=%d cap=%zu\n",
+        (unsigned long long)r50_tr_loaded_n, data.size(), valid_end,
+        (unsigned long long)(r50_tr_spirv_B / 1024),
+        (unsigned long long)(r50_tr_load_ns / 1000000),
+        reject ? reject : "-", r50_tr_broken ? 1 : 0, r50_shader_cap());
+  }
+  void r50_tr_append(uint64_t key, const TranslatedShader& sh) {
+    const char* path = r50_tr_path();
+    if (!path || r50_tr_broken || !sh.spirv) return;
+    const int64_t t0 = now_ns();
+    std::vector<uint8_t> payload;
+    auto w32 = [&](uint32_t v) {
+      const size_t at = payload.size(); payload.resize(at + 4);
+      std::memcpy(payload.data() + at, &v, 4);
+    };
+    auto w64 = [&](uint64_t v) {
+      const size_t at = payload.size(); payload.resize(at + 8);
+      std::memcpy(payload.data() + at, &v, 8);
+    };
+    w32(uint32_t(sh.stage)); w32(sh.interpolator_mask);
+    w32(sh.color_export_mask);
+    w32((sh.writes_position ? 1 : 0) | (sh.writes_depth ? 2 : 0) |
+        (sh.uses_bool_loop_constants ? 4 : 0) |
+        (sh.alu_const_dynamic ? 8 : 0));
+    w64(sh.ucode_hash);
+    for (int i = 0; i < 4; ++i) w64(sh.alu_const_used[i]);
+    w32(uint32_t(sh.spirv->size()));
+    for (uint32_t w : *sh.spirv) w32(w);
+    auto w_fetches = [&](const auto& vec, auto loc) {
+      w32(uint32_t(vec.size()));
+      for (const auto& use : vec) {
+        w32(use.fetch.vf_index); w32(use.fetch.format);
+        w32(uint32_t(use.fetch.exp_adjust));
+        w32(use.fetch.is_signed ? 1 : 0);
+        w32(use.fetch.is_normalized ? 1 : 0);
+        w32(use.fetch.stride_dwords);
+        w32(uint32_t(use.fetch.offset_dwords));
+        w32(use.fetch.dest_swizzle); w32(loc(use));
+      }
+    };
+    w_fetches(sh.vertex_fetches,
+              [](const VertexFetchUse& u) { return u.location; });
+    w_fetches(sh.ssbo_fetches,
+              [](const SsboFetchUse& u) { return u.binding; });
+    w32(uint32_t(sh.texture_fetches.size()));
+    for (const auto& use : sh.texture_fetches) {
+      w32(use.tf_index); w32(use.binding);
+    }
+    // Batch: fopen/fclose por registro custava ~1,7ms (smoke r50:
+    // save 159ms/93) > o translate que ele economiza. Acumula e
+    // flush a cada 32 registros ou 256KB; cauda <32 perde no kill
+    // (proximo run retraduz e re-anexa, duplicado inofensivo).
+    const uint32_t len = uint32_t(payload.size());
+    const uint32_t cks = r50_fnv(payload.data(), payload.size());
+    const size_t at = r50_tr_buf.size();
+    r50_tr_buf.resize(at + 16 + payload.size());
+    std::memcpy(r50_tr_buf.data() + at, &key, 8);
+    std::memcpy(r50_tr_buf.data() + at + 8, &len, 4);
+    std::memcpy(r50_tr_buf.data() + at + 12, &cks, 4);
+    std::memcpy(r50_tr_buf.data() + at + 16, payload.data(),
+                payload.size());
+    ++r50_tr_appended;
+    if (++r50_tr_buf_n >= 32 || r50_tr_buf.size() >= (256u << 10)) {
+      bool ok = false;
+      if (FILE* f = std::fopen(path, "ab")) {
+        std::fseek(f, 0, SEEK_END);
+        if (std::ftell(f) == 0) {
+          const uint64_t magic = 0x30355254543146ull;
+          const uint32_t ver = 1, res = 0;
+          ok = std::fwrite(&magic, 8, 1, f) == 1 &&
+               std::fwrite(&ver, 4, 1, f) == 1 &&
+               std::fwrite(&res, 4, 1, f) == 1;
+        } else ok = true;
+        ok = ok && std::fwrite(r50_tr_buf.data(), 1, r50_tr_buf.size(),
+                               f) == r50_tr_buf.size();
+        ok = (std::fclose(f) == 0) && ok;
+      }
+      if (!ok) r50_tr_broken = true;
+      r50_tr_buf.clear();
+      r50_tr_buf_n = 0;
+    }
+    r50_tr_save_ns += uint64_t(now_ns() - t0);
+  }
   bool translate_cached(ShaderStage stage,
                         const std::vector<uint32_t>& ucode,
                         TranslatedShader& out, std::string& error,
@@ -1665,21 +1987,38 @@ struct DrawBackend::Impl {
       std::memcpy(&bits, &options.xy_offset[i], 4);
       key = hash_mix64(key, bits);
     }
+    if (!r50_tr_loaded) r50_tr_load();
     auto it = shader_cache.find(key);
     if (it != shader_cache.end()) {
       ++shader_hit;
+      if (r50_tr_disk_keys.count(key)) ++r50_tr_disk_hit;
       out = *it->second;
       return true;
     }
     ++shader_miss;
     if (!translate_shader(stage, ucode, out, error, options)) return false;
-    if (shader_cache.size() >= 256) shader_cache.clear();
+    r50_tr_append(key, out);
+    if (shader_cache.size() >= r50_shader_cap()) shader_cache.clear();
     shader_cache.emplace(
         key, std::make_shared<const TranslatedShader>(out));
     return true;
   }
 
   uint32_t reg_read(uint32_t index) const {
+    // Censo 1a run: reg_flat=7062 vs legacy=3,13M @60k draws --
+    // state/fetch leem do CP (type-0), overlay quase nunca tem o
+    // reg; o custo era o unordered_map::find por leitura. Flat
+    // espelha o map exato p/ <64K (toda escrita via reg_write,
+    // clear limpa os dois): miss no bitmap = CP direto, sem find.
+    if (r51_state_fast() && index < 65536) {
+      if ((overlay_flat_valid[index >> 6] >> (index & 63)) & 1ull) {
+        ++r51_reg_flat_hit;
+        return overlay_flat[index];
+      }
+      ++r51_reg_legacy;
+      return read_reg ? read_reg(index) : 0;
+    }
+    ++r51_reg_legacy;
     if (overlay_map_on()) {
       auto it = overlay_map.find(index);
       if (it != overlay_map.end()) return it->second;
@@ -1692,6 +2031,10 @@ struct DrawBackend::Impl {
   void reg_write(uint32_t index, uint32_t value) {
     overlay.emplace_back(index, value);
     overlay_map[index] = value;
+    if (index < 65536) {
+      overlay_flat[index] = value;
+      overlay_flat_valid[index >> 6] |= 1ull << (index & 63);
+    }
     if (index >= reg::kAluConstantBase &&
         index < reg::kAluConstantBase + 2048) {
       const uint32_t i = index - reg::kAluConstantBase;
@@ -1919,6 +2262,8 @@ struct DrawBackend::Impl {
       if (t0) t_prepare_ns += uint64_t(now_ns() - t0);
       return true;
     }
+    const int64_t r49_tgate = diag_timing() ? now_ns() : 0;
+    if (t0) r49_gate_ns += uint64_t(r49_tgate - t1);
     ShaderTranslateOptions vs_options;
     // Rodada18 frente B: vte=0x43f (w0_fmt=1, xy_fmt=0, enables de
     // viewport ligados) cobre DOIS casos medidos na VM: UI do loading
@@ -1941,8 +2286,11 @@ struct DrawBackend::Impl {
       vs_options.xy_offset[1] = out.state.vport_y_offset;
     }
     vs_options.screen_space_w0 = out.state.vtx_w0_fmt;
-    if (!translate_cached(ShaderStage::kVertex, vs_ucode, out.vertex_shader, error,
-                          vs_options)) {
+    const int64_t r49_tvs = diag_timing() ? now_ns() : 0;
+    const bool r49_vs_ok = translate_cached(ShaderStage::kVertex, vs_ucode, out.vertex_shader, error,
+                          vs_options);
+    if (t0) r49_vs_ns += uint64_t(now_ns() - r49_tvs);
+    if (!r49_vs_ok) {
       // Rodada 12: na falha do VS, dump das fetch constants (endereços de
       // textura/vértice do draw) p/ ver se referenciam a mesma região do
       // IM_LOAD (overlap superfície/shader).
@@ -2014,9 +2362,11 @@ struct DrawBackend::Impl {
         out.state.surface.color_exp_bias >= 0
             ? float(1 << std::min(out.state.surface.color_exp_bias, 20))
             : 1.0f / float(1 << std::min(-out.state.surface.color_exp_bias, 20));
-    if (!translate_cached(ShaderStage::kPixel, ps_ucode, out.pixel_shader,
-                          error, ps_base_options))
-      { error = "PS: " + error; return false; }
+    { const int64_t r49_tps = diag_timing() ? now_ns() : 0;
+      const bool r49_ps_ok = translate_cached(ShaderStage::kPixel, ps_ucode, out.pixel_shader,
+                          error, ps_base_options);
+      if (t0) r49_ps_ns += uint64_t(now_ns() - r49_tps);
+      if (!r49_ps_ok) { error = "PS: " + error; return false; } }
     // Rodada29: F1_R29_POS_MODE A/B da semantica PA_CL_VTE_CNTL.
     // Spec R5xx: VTX_XY_FMT=0 => xy ainda NAO dividido por W0 (setup
     // divide); VTX_W0_FMT=1 => W0 incoming NAO e 1/W0 (setup
@@ -2051,11 +2401,11 @@ struct DrawBackend::Impl {
       vs_options.screen_space_xy = false;
       if (r29_pos_mode == 1 || r29_pos_mode == 3)
         vs_options.screen_space_w0 = false;
-      if (!translate_cached(ShaderStage::kVertex, vs_ucode,
-                            out.vertex_shader, error, vs_options)) {
-        error = "VS: " + error;
-        return false;
-      }
+      { const int64_t r49_tr = diag_timing() ? now_ns() : 0;
+        const bool r49_ok = translate_cached(ShaderStage::kVertex, vs_ucode,
+                            out.vertex_shader, error, vs_options);
+        if (t0) r49_re_ns += uint64_t(now_ns() - r49_tr);
+        if (!r49_ok) { error = "VS: " + error; return false; } }
     }
     const int64_t t2 = diag_timing() ? now_ns() : 0;
     if (t0) t_translate_ns += uint64_t(t2 - t1);
@@ -2093,11 +2443,11 @@ struct DrawBackend::Impl {
       ps_options.ps_force_magenta = ps_base_options.ps_force_magenta;
       ps_options.ps_force_white = ps_base_options.ps_force_white;
       ps_options.ps_force_interp = ps_base_options.ps_force_interp;
-      if (!translate_cached(ShaderStage::kPixel, ps_ucode,
-                            out.pixel_shader, error, ps_options)) {
-        error = "PS: " + error;
-        return false;
-      }
+      { const int64_t r49_tr = diag_timing() ? now_ns() : 0;
+        const bool r49_ok = translate_cached(ShaderStage::kPixel, ps_ucode,
+                            out.pixel_shader, error, ps_options);
+        if (t0) r49_re_ns += uint64_t(now_ns() - r49_tr);
+        if (!r49_ok) { error = "PS: " + error; return false; } }
     }
     // Índices / contagem de vértices (rodada45: cache de indices
     // decodificados; F1_R45_INDEX_CACHE=0 = decode+scan legado).
@@ -2105,8 +2455,10 @@ struct DrawBackend::Impl {
       const uint32_t reset = out.state.raster.multi_prim_ib_enable
                                  ? out.state.multi_prim_reset_index
                                  : UINT32_MAX;
+      out.index_key = 0;  // r51b
       if (!decode_index_maybe_cached(packet, reset, out.state.indx_offset,
-                                     out.indices, out.vertex_count, error))
+                                     out.indices, out.vertex_count, error,
+                                     out.index_key))
         return false;
     } else {  // auto-index
       out.vertex_count = packet.num_indices + out.state.indx_offset;
@@ -2141,13 +2493,18 @@ struct DrawBackend::Impl {
     } else {
       out.vertex_data.resize(out.vertex_shader.vertex_fetches.size());
     }
+    out.vertex_keys.assign(out.vertex_data.size(), 0);  // r51b
     for (const auto& use : out.vertex_shader.vertex_fetches) {
       const auto constant =
           decode_vertex_fetch_constant(reader(), use.fetch.vf_index);
+      uint64_t r51_key = 0;
       if (!decode_attr_maybe_cached(constant, use.fetch,
                                     out.vertex_count,
-                                    out.vertex_data[use.location], error))
+                                    out.vertex_data[use.location], error,
+                                    r51_key))
         return false;
+      if (use.location < out.vertex_keys.size())
+        out.vertex_keys[use.location] = r51_key;
     }
     const int64_t t_attr = diag_timing() ? now_ns() : 0;
     if (t0) t_attr_ns += uint64_t(t_attr - t_idx);
@@ -2422,8 +2779,11 @@ struct DrawBackend::Impl {
         continue;
       }
       auto ssbo_buf = std::make_shared<std::vector<uint32_t>>();
-      if (!read_vertex_buffer_dwords(read_guest, constant, *ssbo_buf, error))
-        return false;
+      { const int64_t r49_tr = diag_timing() ? now_ns() : 0;
+        const bool r49_ok = read_vertex_buffer_dwords(read_guest, constant, *ssbo_buf, error);
+        if (t0) { r49_ssbo_read_ns += uint64_t(now_ns() - r49_tr);
+          ++r49_ssbo_read_n; r49_ssbo_read_dw += ssbo_buf->size(); }
+        if (!r49_ok) return false; }
       out.ssbo_data[i] = ssbo_buf;
       if (ssbo_fp_ok) {
         // Geracao na chave: fingerprint igual com conteudo diferente
@@ -2601,7 +2961,14 @@ struct DrawBackend::Impl {
       tf_add(u.tf_index);
     for (const auto& u : out.pixel_shader.texture_fetches)
       tf_add(u.tf_index);
+    // r50a: regions reusado entre tex (capacidade fica) e footprint
+    // do miss do stash reusado no tex cache (era calculado 2x).
+    std::vector<GuestRegion> regions;  // r50a hoisted
     for (size_t tf_i = 0; tf_i < tf_indices_n; ++tf_i) {
+      bool r50_fp_done = false, r50_fp_ok = false;
+      if (!r50_tex_fast()) { regions.clear(); regions.shrink_to_fit(); }  // rollback: alloc legado
+      const int64_t r49_tt0 = diag_timing() ? now_ns() : 0;
+      if (t0) ++r49_tex_n;
       const uint32_t tf = tf_indices_buf[tf_i];
       PreparedTexture tex;
       tex.constant = decode_texture_fetch_constant(reader(), tf);
@@ -2612,7 +2979,9 @@ struct DrawBackend::Impl {
       // ao decode; fora disso conta mismatch e segue o caminho legado
       // (com alias ligado a memoria guest estaria stale: mismatch
       // alto no censo = nao ligar default).
-      if (auto ait = resolve_aliases.find(tex.constant.base_address);
+      if (auto ait = (r50_tex_fast() && resolve_aliases.empty())
+                         ? resolve_aliases.end()
+                         : resolve_aliases.find(tex.constant.base_address);
           ait != resolve_aliases.end() && tex.constant.valid) {
         const ResolveAlias& a = ait->second;
         const bool match =
@@ -2644,8 +3013,10 @@ struct DrawBackend::Impl {
           tex.decoded = hit.decoded;
           tex.stash_key = tex.constant.base_address;
           tex.stash_generation = hit.generation;
+          tex.stash_rb_swapped = hit.rb_swapped;  // r48
           out.textures.push_back(std::move(tex));
           stash_maybe_log();
+          if (t0) { r49_tex_stash_ns += uint64_t(now_ns() - r49_tt0); ++r49_stash_hit; }
           continue;
         }
         if (reason >= 2) {
@@ -2671,9 +3042,13 @@ struct DrawBackend::Impl {
           // Footprint exato da fetch (base+mips): o aprox w*h*4 gerava
           // sync falso de frame inteiro (fetch 0x1c008000+1MB vs dest
           // 0x1c028000, 52 syncs/47Mpx na VM r33b) sem overlap real.
-          std::vector<GuestRegion> regions;
-          if (texture_footprint(tex.constant, regions)) {
-            for (const auto& r : regions)
+          std::vector<GuestRegion> legacy_regions;
+          std::vector<GuestRegion>& fp_regions =
+              r50_tex_fast() ? regions : legacy_regions;
+          r50_fp_ok = texture_footprint(tex.constant, fp_regions);
+          r50_fp_done = r50_tex_fast();
+          if (r50_fp_ok) {
+            for (const auto& r : fp_regions)
               stash->sync_overlapping(r.address, r.size);
           } else {
             stash->sync_overlapping(
@@ -2683,14 +3058,18 @@ struct DrawBackend::Impl {
         }
         stash_maybe_log();
       }
+      const int64_t r49_tt1 = diag_timing() ? now_ns() : 0;
+      if (t0) r49_tex_stash_ns += uint64_t(r49_tt1 - r49_tt0);
       // Rodada19: cache decodificado. Chave = 6 dwords crus da fetch
       // constant + hash do footprint guest (base+mips). Hit entrega
       // shared_ptr sem decode nem cópia; o VkImage cache do
       // vulkan_backend usa a mesma content_key. Footprint ilegível ou
       // F1_TEX_CACHE=0 => caminho legado abaixo, idêntico ao anterior.
       uint64_t content_key = 0;
-      std::vector<GuestRegion> regions;
-      if (tex_cache_on() && texture_footprint(tex.constant, regions)) {
+      if (tex_cache_on() &&
+          ((r50_tex_fast() && r50_fp_done)
+               ? r50_fp_ok
+               : texture_footprint(tex.constant, regions))) {
         uint32_t fetch_dw[6];
         for (uint32_t i = 0; i < 6; ++i)
           fetch_dw[i] = reg_read(reg::kFetchConstantBase + tf * 6 + i);
@@ -2925,6 +3304,7 @@ struct DrawBackend::Impl {
             tex.decoded = it->second.decoded;
             out.textures.push_back(std::move(tex));
             tex_cache_maybe_log();
+            if (t0) { r49_tex_key_ns += uint64_t(now_ns() - r49_tt1); ++r49_tex_hit; }
             continue;
           }
           ++tex_miss;
@@ -2953,6 +3333,8 @@ struct DrawBackend::Impl {
       // p/ o upload Vulkan multi-nível. Sem nível 0 (base ausente, só
       // mips), rgba = primeiro nível presente e o Vulkan sintetiza os
       // níveis que faltam por upscale nearest (amostragem definida).
+      const int64_t r49_tt2 = diag_timing() ? now_ns() : 0;
+      if (t0) r49_tex_key_ns += uint64_t(r49_tt2 - r49_tt1);
       DecodedTextureRgba8 decoded;
       const int64_t td0 = diag_timing() ? now_ns() : 0;
       const bool decode_ok =
@@ -2987,6 +3369,7 @@ struct DrawBackend::Impl {
       }
       out.textures.push_back(std::move(tex));
       tex_cache_maybe_log();
+      if (t0) r49_tex_cache_ns += uint64_t(now_ns() - r49_tt2);
     }
     if (t0) {
       const int64_t t4 = now_ns();
@@ -3292,6 +3675,33 @@ bool DrawBackend::handle_type3(uint8_t opcode, bool predicate,
             (unsigned long long)im.idx_memo_verify_mismatch,
             (unsigned long long)im.idx_memo_volatile,
             (unsigned long long)im.idx_memo_inval);
+      if (Impl::diag_timing() && im.draws_prepared % 6000 == 0)
+        std::fprintf(stderr,
+          "R49_PREP_SUB draws=%llu gate_ms=%llu vs_ms=%llu ps_ms=%llu re_ms=%llu "
+          "ssbo_read_ms=%llu ssbo_read_n=%llu ssbo_read_MB=%llu tex_n=%llu "
+          "tex_stash_ms=%llu stash_hit=%llu tex_key_ms=%llu tex_hit=%llu tex_post_ms=%llu r50tr[loaded=%llu disk_hit=%llu appended=%llu load_ms=%llu save_ms=%llu entries=%zu cap=%zu] r51[reg_flat=%llu reg_legacy=%llu]\n",
+          (unsigned long long)im.draws_prepared,
+          (unsigned long long)(im.r49_gate_ns/1000000),
+          (unsigned long long)(im.r49_vs_ns/1000000),
+          (unsigned long long)(im.r49_ps_ns/1000000),
+          (unsigned long long)(im.r49_re_ns/1000000),
+          (unsigned long long)(im.r49_ssbo_read_ns/1000000),
+          (unsigned long long)im.r49_ssbo_read_n,
+          (unsigned long long)(im.r49_ssbo_read_dw*4/1048576),
+          (unsigned long long)im.r49_tex_n,
+          (unsigned long long)(im.r49_tex_stash_ns/1000000),
+          (unsigned long long)im.r49_stash_hit,
+          (unsigned long long)(im.r49_tex_key_ns/1000000),
+          (unsigned long long)im.r49_tex_hit,
+          (unsigned long long)(im.r49_tex_cache_ns/1000000),
+          (unsigned long long)im.r50_tr_loaded_n,
+          (unsigned long long)im.r50_tr_disk_hit,
+          (unsigned long long)im.r50_tr_appended,
+          (unsigned long long)(im.r50_tr_load_ns/1000000),
+          (unsigned long long)(im.r50_tr_save_ns/1000000),
+          im.shader_cache.size(), Impl::r50_shader_cap(),
+          (unsigned long long)im.r51_reg_flat_hit,
+          (unsigned long long)im.r51_reg_legacy);
       const bool sink_ok = im.sink ? im.sink(prepared, error) : true;
       im.reclaim_pool(prepared);
       return sink_ok;

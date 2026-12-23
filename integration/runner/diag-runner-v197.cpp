@@ -39,6 +39,10 @@
 #include <vector>
 #include <sys/mman.h>
 #include "f1_input_audio_pure.h"  // v197: IPC input + conversao audio + ring
+#if defined(__linux__)
+#include <execinfo.h>  // r51c fault diag v2
+#include <pthread.h>
+#endif
 
 static GuestArena* guest_arena = nullptr;
 
@@ -57,9 +61,39 @@ static std::atomic<uint64_t> diag_swap_count{0};
 // draw front após o swap (ver runner_vulkan_bridge.h). Ponteiro setado na
 // inicialização do draw (host Android ou estado headless da VM).
 static std::atomic<F1SharedFrameState*> diag_shared_frame{nullptr};
+static const auto r51c_process_t0 = std::chrono::steady_clock::now();
 static uint64_t diag_note_vd_swap() {
     const uint64_t count =
         diag_swap_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    // r51c: boot tempo-ate-menu proxy (swap176/250/300, r49c), elapsed
+    // desde o 1o swap e desde o start do processo (init estatico).
+    // Rollback F1_R51C_BOOT_LOG=0. So log, sem semantica.
+    if (count == 1 || count == 176 || count == 250 || count == 300 ||
+        count == 350) {
+        static const bool r51c_boot = [] {
+            const char* e = std::getenv("F1_R51C_BOOT_LOG");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        static std::atomic<int64_t> r51c_first_swap_ms{-1};
+        if (r51c_boot) {
+            const int64_t now_ms = std::chrono::duration_cast<
+                std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - r51c_process_t0).count();
+            int64_t first = r51c_first_swap_ms.load(
+                std::memory_order_relaxed);
+            if (count == 1) {
+                r51c_first_swap_ms.store(now_ms,
+                    std::memory_order_relaxed);
+                first = now_ms;
+            }
+            std::fprintf(stderr,
+                "R51C_BOOT swap=%llu elapsed_ms=%lld since_first_swap_ms=%lld\n",
+                static_cast<unsigned long long>(count),
+                static_cast<long long>(now_ms),
+                static_cast<long long>(first >= 0 ? now_ms - first : 0));
+            std::fflush(stderr);
+        }
+    }
     if (F1SharedFrameState* shared =
             diag_shared_frame.load(std::memory_order_acquire))
         shared->swap_count.fetch_add(1, std::memory_order_release);
@@ -1231,6 +1265,14 @@ struct F1SegSnapSlot {
     std::vector<std::pair<uint32_t, uint32_t>> chunks;  // src,len
     uint64_t last_use = 0;
     uint32_t restores = 0;
+    // r48c closure: lista referenciada fora/invalida no snapshot.
+    int closure_incomplete = 0;
+    uint32_t closure_chunks = 0;
+    // r50c IB closure
+    uint32_t ib_chunks = 0;
+    uint32_t ib_bytes = 0;
+    int ib_incomplete = 0;
+    uint32_t snap_fence_max = 0;
 };
 static std::mutex f1_seg_snap_mutex;
 static std::array<F1SegSnapSlot, 512> f1_seg_snap_slots{};
@@ -1278,6 +1320,8 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     uint32_t chain_off = 0xffffffffu;
     bool walk_complete = false;
     uint32_t walk_fail_hdr = 0;
+    std::vector<uint32_t> r48c_list_ptrs;
+    std::vector<std::pair<uint32_t,uint32_t>> r50c_ib_refs;  // (gpu_addr,dwords)
     for (int guard = 0; guard < 100000; ++guard) {
         if (pkt < 0x10000u || pkt >= 0xe0000000u || (pkt & 3u))
             break;
@@ -1295,6 +1339,33 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
         if (hdr == 0x8d000000u) {
             pkt += 8;
             continue;
+        }
+        if (hdr == 0x89000000u) {
+            r48c_list_ptrs.push_back(rd32(pkt + 4));
+            r48c_list_ptrs.push_back(rd32(pkt + 8));
+            pkt += 12;
+            continue;
+        }
+        if (hdr == 0x8a000000u) {
+            r48c_list_ptrs.push_back(rd32(pkt + 8));
+            r48c_list_ptrs.push_back(rd32(pkt + 12));
+            pkt += 20;
+            continue;
+        }
+        if ((hdr >> 24) == 0x81u || (hdr >> 24) == 0x8fu) {
+            // r50c: submit IB (sub_82B1DA80 elem {hdr,w1}):
+            // hdr&0xffffff = dwords, w1 = gpu addr do IB.
+            r50c_ib_refs.emplace_back(rd32(pkt + 4), hdr & 0xffffffu);
+            pkt += 8; continue;
+        }
+        if ((hdr >> 24) == 0x8eu) {
+            // elem {w2,w3}: um e len, outro addr (ordem por plausibilidade)
+            const uint32_t w2 = rd32(pkt + 8), w3 = rd32(pkt + 12);
+            if (w2 && w2 < 0x100000u && w3 >= 0x10000u)
+                r50c_ib_refs.emplace_back(w3, w2);
+            else if (w3 && w3 < 0x100000u && w2 >= 0x10000u)
+                r50c_ib_refs.emplace_back(w2, w3);
+            pkt += 16; continue;
         }
         switch (hdr >> 24) {
             case 0x80: pkt += 252; continue;
@@ -1384,9 +1455,127 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     // (return 0 = legado): shadow na fila quebrou a semantica guest
     // (plateau fence2367, mgr139, sem zero-end). O restore acontece
     // so na perda provada (zero-end no parser, f1_segment_restore).
-    constexpr uint32_t kSlotBytes = 16u * 1024u;
+    static const bool r50c_ib_on = [] {
+        const char* e = std::getenv("F1_R50C_IB_CLOSURE");
+        return !e || std::strcmp(e, "0") != 0;  // r50 default ON; =0 rollback (junto c/ stale guard)
+    }();
+    const uint32_t kSlotBytes = r50c_ib_on ? 256u * 1024u : 16u * 1024u;
     constexpr uint32_t kSlots = 512;
     if (!total || total > kSlotBytes) return 0;
+    // r48c closure (default ON; F1_R48C_CLOSURE=0 rollback): snapshot
+    // tambem das listas
+    // referenciadas por 0x89 (w1/w2) e 0x8a (w2/w3), estrutura C90
+    // node->end=*node, entradas [node+4,end), term=*end
+    // (0xc0000000 ou proximo node). Crash lr82b30c98: restore do
+    // segmento sozinho replaya 0x89 cuja lista foi limpa fora do
+    // snapshot (term em seg+0x1084 = 0). Sem closure valida,
+    // closure_incomplete marca o slot p/ guarda vetar o restore.
+    static const bool closure_on = [] {
+        const char* e = std::getenv("F1_R48C_CLOSURE");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    int closure_incomplete = 0;
+    uint32_t closure_chunks = 0;
+    if (closure_on && walk_complete) {
+        auto sane = [](uint32_t a) {
+            return a >= 0x10000u && a < 0xe0000000u && !(a & 3u);
+        };
+        const std::vector<uint32_t>& list_ptrs = r48c_list_ptrs;
+        for (uint32_t node : list_ptrs) {
+            if (!node) continue;  // 31668 guarda r4!=0 no 2o uso
+            bool ok = sane(node);
+            for (int li = 0; ok && li < 8; ++li) {
+                const uint32_t end = rd32(node);
+                if (!sane(end) || end <= node || end - node > 8192u) {
+                    ok = false; break;
+                }
+                const uint32_t len = end + 4 - node;
+                bool covered = false;
+                for (const Chunk& c : chunks)
+                    if (node >= c.src && node + len <= c.src + c.len)
+                        covered = true;
+                if (!covered) {
+                    if (total + len > kSlotBytes) { ok = false; break; }
+                    chunks.push_back({node, len, 0xffffffffu});
+                    total += len; ++closure_chunks;
+                }
+                const uint32_t term = rd32(end);
+                if (term == 0xc0000000u) break;
+                if (!sane(term)) { ok = false; break; }
+                node = term;
+                if (li == 7) ok = false;
+            }
+            if (!ok) closure_incomplete = 1;
+        }
+    }
+
+    // r50c IB closure (default ON; F1_R50C_IB_CLOSURE=0 rollback): plateau fence-gap
+    // ~450 sem WAIT pending pos-SEG_RESTORE seg+4 (c6/c8b/r49a-off2/
+    // r49b-off2): closure r48c restaurou segmento+listas, mas os IBs
+    // referenciados pelos pacotes 0x81/0x8f/0x8e ja tinham sido
+    // reusados pelo produtor: replay submete IB de geracao mista
+    // (PM4_IB_TRUNCATED/FRAMING_SKIPPED + FENCE_TAIL antigo +
+    // MONOTONIC_SKIP logo apos o restore), o fence do tail se perde
+    // e o guest espera p/ sempre (HOST_FENCE_TIMEOUT 10s, next
+    // sobe ~82/ciclo). Snapshot tambem do payload de cada IB
+    // (recursivo via pacotes INDIRECT 0x3f/0x37 enquadrados);
+    // restore reaplica segmento+listas+IBs da mesma geracao.
+    uint32_t ib_chunks = 0, ib_bytes = 0;
+    int ib_incomplete = 0;
+    if (r50c_ib_on && walk_complete && !r50c_ib_refs.empty()) {
+        std::vector<std::pair<uint32_t,uint32_t>> stack = r50c_ib_refs;
+        std::vector<std::pair<uint32_t,uint32_t>> seen;
+        auto guest_alias = [](uint32_t gpu) {
+            return (gpu & 0x1fffffffu) | 0xd0000000u;  // alias do segmento
+        };
+        while (!stack.empty()) {
+            auto [gpu, dwords] = stack.back(); stack.pop_back();
+            if (!gpu || !dwords || dwords > 16384u) {
+                ib_incomplete = 1; continue;
+            }
+            const uint32_t src = guest_alias(gpu);
+            const uint32_t len = dwords * 4u;
+            bool dup = false;
+            for (auto& p : seen) if (p.first == src && p.second >= len) dup = true;
+            if (dup) continue;
+            seen.emplace_back(src, len);
+            bool covered = false;
+            for (const Chunk& c : chunks)
+                if (src >= c.src && src + len <= c.src + c.len) covered = true;
+            if (!covered) {
+                if (total + len > kSlotBytes) { ib_incomplete = 1; continue; }
+                chunks.push_back({src, len, 0xffffffffu});
+                total += len; ++ib_chunks; ib_bytes += len;
+            }
+            // nested INDIRECT: walk PM4 enquadrado do payload
+            uint32_t cur = 0;
+            while (cur < dwords) {
+                const uint32_t h = rd32(src + cur * 4u);
+                const uint32_t type = h >> 30;
+                uint32_t payload = 0;
+                if (type == 0 || type == 3) payload = ((h >> 16) & 0x3fffu) + 1;
+                else if (type == 1) payload = 2;
+                else if (type == 2 && h == 0x80000000u) payload = 0;
+                else break;
+                if (cur + 1 + payload > dwords) break;
+                if (type == 3 && payload == 2 &&
+                    (((h >> 8) & 0xffu) == 0x3fu || ((h >> 8) & 0xffu) == 0x37u)) {
+                    const uint32_t a = rd32(src + (cur + 1) * 4u);
+                    const uint32_t l = rd32(src + (cur + 2) * 4u) & 0xfffffu;
+                    if (a && l && l <= 16384u) stack.emplace_back(a, l);
+                }
+                cur += 1 + payload;
+            }
+        }
+        static std::atomic<uint64_t> ib_n{0};
+        const uint64_t n = ib_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n < 20 || n % 1000 == 0)
+            std::fprintf(stderr,
+                "R50C_IB_CLOSURE n=%llu seg=0x%08x refs=%zu ib_chunks=%u "
+                "ib_bytes=%u total=%u incomplete=%d\n",
+                (unsigned long long)n, seg, r50c_ib_refs.size(),
+                ib_chunks, ib_bytes, total, ib_incomplete);
+    }
     auto& snap_mutex = f1_seg_snap_mutex;
     auto& slots = f1_seg_snap_slots;
     static uint64_t use_counter = 0;
@@ -1478,6 +1667,32 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                          stored.size(), total);
         slots[slot].restores = 0;
     }
+    // r50c stale guard: max fence EVENT_WRITE_SHD no snapshot
+    // (segmento+IBs). Restore de snapshot de geracao velha
+    // (spin250: snap fence~195, fence atual 10891) replaya IBs
+    // antigos em loop (q2 468->1985, MONOTONIC_SKIP x6024) e
+    // congela o produtor: veto no restore, nao mascara fence.
+    uint32_t snap_fence_max = 0;
+    static const bool stale_scan = [] {
+        const char* e = std::getenv("F1_R50C_STALE_GUARD");
+        return !e || std::strcmp(e, "0") != 0;  // r50 default ON; =0 rollback
+    }();
+    for (size_t i = 0; stale_scan && i + 16 <= fresh.size(); i += 4) {
+        auto be = [&](size_t o) {
+            uint32_t v; std::memcpy(&v, fresh.data() + o, 4);
+            return __builtin_bswap32(v);
+        };
+        if (be(i) != 0xc0025800u) continue;
+        const uint32_t init = be(i + 4), addr = be(i + 8), val = be(i + 12);
+        if (init < 64u && (addr & 3u) == 2u && (addr & ~3u) && val < 1000000u)
+            snap_fence_max = std::max(snap_fence_max, val);
+    }
+    slots[slot].snap_fence_max = snap_fence_max;
+    slots[slot].closure_incomplete = closure_incomplete;
+    slots[slot].closure_chunks = closure_chunks;
+    slots[slot].ib_chunks = ib_chunks;
+    slots[slot].ib_bytes = ib_bytes;
+    slots[slot].ib_incomplete = ib_incomplete;
     slots[slot].bytes = std::move(fresh);
     slots[slot].chunks.clear();
     for (const Chunk& chunk : chunks)
@@ -1503,6 +1718,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
     (void)out_addr;
     return 0;
 }
+
 // Rodada37 restore: parser bateu em header zero/0x0000ffff (segmento
 // limpo/reusado pelo produtor antes do consumo). Restaura o snapshot
 // do enqueue sobre o segmento original e o parser retenta o mesmo
@@ -1554,6 +1770,23 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
         snap_hdr = __builtin_bswap32(snap_hdr);
         if (snap_hdr == 0 || snap_hdr == 0x0000ffffu)
             return fail("snapshot-zero");
+        {
+            static const bool stale_guard = [] {
+                const char* e = std::getenv("F1_R50C_STALE_GUARD");
+                return !e || std::strcmp(e, "0") != 0;  // r50 default ON; =0 rollback
+            }();
+            const uint32_t cur_fence =
+                r24i_fence_max.load(std::memory_order_relaxed);
+            if (stale_guard && slot.snap_fence_max &&
+                cur_fence > slot.snap_fence_max + 512u) {
+                std::fprintf(stderr,
+                    "R50C_STALE_VETO seg=0x%08x pkt=0x%08x snap_fence_max=%u "
+                    "cur_fence=%u ib_chunks=%u\n",
+                    seg, pkt, slot.snap_fence_max, cur_fence,
+                    slot.ib_chunks);
+                return fail("snapshot-stale-fence");
+            }
+        }
         if (slot.restores >= 8) return fail("limite-restores");
         // Rodada39 guarda anti-stale (F1_R39_RESTORE_GUARD=0 legado):
         // crash r38 def90b pos-restore hdr=0x80000000 pkt=seg+4,
@@ -1616,6 +1849,38 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                     continue;
                 }
                 if (hdr == 0x8d000000u) { cur += 8; continue; }
+                if (hdr == 0x89000000u || hdr == 0x8a000000u) {
+                    // r48c: lista referenciada tem que estar no
+                    // snapshot (closure) ou valida na memoria atual;
+                    // term=0 fora do snapshot = crash 82b30c98.
+                    static const bool closure_on = [] {
+                        const char* e = std::getenv("F1_R48C_CLOSURE");
+                        return !e || std::strcmp(e, "0") != 0;
+                    }();
+                    if (closure_on) {
+                        if (slot.closure_incomplete)
+                            return fail("snapshot-closure-incomplete");
+                        const uint32_t ptrs[2] = {
+                            snap32(cur + (hdr == 0x89000000u ? 4 : 8)),
+                            snap32(cur + (hdr == 0x89000000u ? 8 : 12))};
+                        for (uint32_t node : ptrs) {
+                            if (!node) continue;
+                            for (int li = 0; li < 8; ++li) {
+                                const uint32_t end = snap32(node);
+                                if (end == 0xffffffffu)
+                                    return fail("snapshot-list-fora");
+                                const uint32_t term = snap32(end);
+                                if (term == 0xc0000000u) break;
+                                if (term == 0 || term == 0xffffffffu ||
+                                    term < 0x10000u || term >= 0xe0000000u)
+                                    return fail("snapshot-list-term");
+                                node = term;
+                            }
+                        }
+                    }
+                    cur += (hdr == 0x89000000u) ? 12 : 20;
+                    continue;
+                }
                 switch (hdr >> 24) {
                     case 0x80: cur += 252; continue;
                     case 0x81: case 0x8f: case 0x88:
@@ -1623,8 +1888,6 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                     case 0x83: case 0x84: case 0x85: case 0x86:
                     case 0x87: case 0x8b:
                         cur += 4; continue;
-                    case 0x89: cur += 12; continue;
-                    case 0x8a: cur += 20; continue;
                     case 0x8e: cur += 16; continue;
                     default: break;
                 }
@@ -1659,10 +1922,12 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
         if (n < 40 || n % 100 == 0)
             std::fprintf(stderr,
                          "SEG_RESTORE n=%llu seg=0x%08x pkt=0x%08x "
-                         "off=%u bytes=%zu hdr=0x%08x restores=%u\n",
+                         "off=%u bytes=%zu hdr=0x%08x restores=%u "
+                         "ib_chunks=%u ib_bytes=%u ib_incomplete=%d\n",
                          static_cast<unsigned long long>(n), seg, pkt,
                          off, slot.bytes.size(), snap_hdr,
-                         slot.restores);
+                         slot.restores, slot.ib_chunks, slot.ib_bytes,
+                         slot.ib_incomplete);
         return 1;
     }
     return fail("sem-slot");
@@ -1675,6 +1940,76 @@ extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
 // nao foi promovida). F1_R39_DRAIN_EVENT=1 liga (A/B); o tick
 // 60Hz continua existindo (clock de apresentacao do guest).
 static void request_drain_event();
+// Rodada41 (sem testes ainda, default OFF): trailing-edge p/ os dois
+// drops que re-quantizam o WAIT pkt60 no tick de vblank 16,7ms.
+// (A) F1_R41_DRAIN_TRAILING=1: request_drain_event rate-limited
+//     (1ms) DESCARTA o evento; se era o ultimo da rajada, o proximo
+//     source=0 e o proximo flush ou o tick. US=0 piorou (r40:
+//     seq315 steady0,90), entao o limite fica e so ganha a borda
+//     final: um dispatch agendado p/ last+intervalo, coalescido
+//     (1 pendente), taxa maxima inalterada.
+// (B) F1_R41_FLUSH_TRAILING=1: flush bloqueado pelo escape do gate
+//     ou pelo handshake current==4 retorna sem retry agendado; o
+//     retry existente e o thread_checkpoint com throttle de 10ms
+//     ou o proximo after_fence/parser_exit. Agenda 1 retry
+//     coalescido (escape: no deadline do escape; handshake: 1ms).
+//     O ramo progress-renew NAO agenda: parser drenando ja tem
+//     evento (parser_exit) e retry frequente renovaria
+//     blocked_since, adiando o escape (semantica do gate muda).
+// Rollback: flags ausentes/0 = comportamento r40 (sem dispatch,
+// retry ou log extra; r41_schedule_trailing nem e chamado).
+// Delay >20ms nao agenda (o tick
+// de 16,7ms chega antes; thread destacada longa nao vale).
+static bool r41_drain_trailing_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R41_DRAIN_TRAILING");
+        return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+static bool r41_flush_trailing_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R41_FLUSH_TRAILING");
+        return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+// scheduled deve ter vida de programa (static); limpa a flag ANTES
+// de chamar fn p/ o fn poder reagendar se ainda estiver bloqueado.
+static bool r41_schedule_trailing(std::atomic<bool>& scheduled,
+                                  int64_t delay_us, void (*fn)()) {
+    if (delay_us <= 0 || delay_us > 20000) return false;
+    if (scheduled.exchange(true, std::memory_order_relaxed))
+        return false;
+    try {
+        std::thread([&scheduled, delay_us, fn] {
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(delay_us));
+            scheduled.store(false, std::memory_order_relaxed);
+            fn();
+        }).detach();
+    } catch (...) {
+        scheduled.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+static std::atomic<bool> r41_flush_trailing_scheduled{false};
+static void r41_flush_trailing_schedule(int64_t delay_us,
+                                        const char* site) {
+    if (!r41_flush_trailing_enabled()) return;
+    if (!r41_schedule_trailing(r41_flush_trailing_scheduled, delay_us,
+                               &flush_pending_fence_mirrors))
+        return;
+    static std::atomic<uint64_t> n{0};
+    const uint64_t count =
+        n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count < 20 || count % 1000 == 0)
+        std::fprintf(stderr,
+                     "R41_FLUSH_TRAILING n=%llu site=%s delay_us=%lld\n",
+                     static_cast<unsigned long long>(count), site,
+                     static_cast<long long>(delay_us));
+}
 static void flush_pending_fence_mirrors() {
     // rodada12 throughput/race: fence (direto no identifier ou mirror
     // da fence page) so e publicado quando o parser de segmento
@@ -1757,7 +2092,14 @@ static void flush_pending_fence_mirrors() {
                 const char* e = std::getenv("F1_FENCE_GATE_ESCAPE_MS");
                 return e ? int64_t(std::atoll(e)) : int64_t(100);
             }();
-            if (now_ms - blocked_since_ms < escape_ms) return;
+            if (now_ms - blocked_since_ms < escape_ms) {
+                // R41-B (OFF): retry no deadline do escape em vez
+                // de esperar o throttle de 10ms do checkpoint.
+                r41_flush_trailing_schedule(
+                    (escape_ms - (now_ms - blocked_since_ms)) * 1000,
+                    "escape");
+                return;
+            }
             static std::atomic<uint64_t> escape_n{0};
             const uint64_t n =
                 escape_n.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1783,8 +2125,15 @@ static void flush_pending_fence_mirrors() {
                 if (address & 4u) continue;  // +4 = IB, nao comando
                 uint32_t current = 0;
                 if (guest_arena->read_be32(address, current) &&
-                    current == 4u)
+                    current == 4u) {
+                    // R41-B (OFF): handshake fechando nao gera
+                    // evento; retry 1ms em vez de checkpoint 10ms/
+                    // proximo flush. Nao pede drain aqui: quem limpa
+                    // o 4 e o handler source=1, nao o drain source=0
+                    // (hipotese a discriminar se B nao ganhar).
+                    r41_flush_trailing_schedule(1000, "handshake");
                     return;
+                }
             }
         }
         pending.swap(pending_fence_mirrors);
@@ -2505,6 +2854,83 @@ static void fault(int signal, siginfo_t* info, void* raw_context) {
                 static_cast<unsigned long long>(sym_off),
                 static_cast<unsigned long long>(mctx.regs[0]),
                 static_cast<unsigned long long>(mctx.regs[1]));
+        }
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+        // r51c: o dump r24c so symbolizava [rsp] (lixo quando rsp nao e
+        // frame) e nunca o RIP: fault em DSO (llvmpipe/libc) ficava sem
+        // dono. Diag fatal-only: dladdr(RIP), nome da thread host,
+        // diag_tls_guest_tid, backtrace e scan da stack por ponteiros
+        // executaveis symbolizaveis. Rollback F1_R51C_FAULT_DIAG=0.
+        {
+            static const bool r51c_diag = [] {
+                const char* e = std::getenv("F1_R51C_FAULT_DIAG");
+                return !e || std::strcmp(e, "0") != 0;
+            }();
+            if (r51c_diag && raw_context) {
+                const auto& g =
+                    reinterpret_cast<ucontext_t*>(raw_context)
+                        ->uc_mcontext.gregs;
+                const uintptr_t rip = static_cast<uintptr_t>(g[REG_RIP]);
+                const uintptr_t rsp = static_cast<uintptr_t>(g[REG_RSP]);
+                Dl_info dl{};
+                const bool have_dl = dladdr(
+                    reinterpret_cast<void*>(rip), &dl) != 0;
+                char tname[64] = "?";
+                pthread_getname_np(pthread_self(), tname, sizeof(tname));
+                std::fprintf(stderr,
+                    "R51C_FAULT rip=0x%016llx dso=%s dso_base=0x%016llx "
+                    "dso_off=0x%llx sym=%s sym_off=0x%llx thread=%s "
+                    "diag_tls_guest_tid=%u r8=0x%016llx r9=0x%016llx "
+                    "r10=0x%016llx r11=0x%016llx r12=0x%016llx "
+                    "r13=0x%016llx r14=0x%016llx r15=0x%016llx\n",
+                    static_cast<unsigned long long>(rip),
+                    have_dl && dl.dli_fname ? dl.dli_fname : "?",
+                    static_cast<unsigned long long>(
+                        have_dl ? reinterpret_cast<uintptr_t>(dl.dli_fbase)
+                                : 0),
+                    static_cast<unsigned long long>(
+                        have_dl ? rip - reinterpret_cast<uintptr_t>(
+                                             dl.dli_fbase)
+                                : 0),
+                    have_dl && dl.dli_sname ? dl.dli_sname : "?",
+                    static_cast<unsigned long long>(
+                        have_dl && dl.dli_saddr
+                            ? rip - reinterpret_cast<uintptr_t>(dl.dli_saddr)
+                            : 0),
+                    tname, diag_tls_guest_tid,
+                    static_cast<unsigned long long>(g[REG_R8]),
+                    static_cast<unsigned long long>(g[REG_R9]),
+                    static_cast<unsigned long long>(g[REG_R10]),
+                    static_cast<unsigned long long>(g[REG_R11]),
+                    static_cast<unsigned long long>(g[REG_R12]),
+                    static_cast<unsigned long long>(g[REG_R13]),
+                    static_cast<unsigned long long>(g[REG_R14]),
+                    static_cast<unsigned long long>(g[REG_R15]));
+                void* bt[32];
+                const int bt_n = backtrace(bt, 32);
+                std::fprintf(stderr, "R51C_BT n=%d\n", bt_n);
+                if (bt_n > 0) backtrace_symbols_fd(bt, bt_n, STDERR_FILENO);
+                int shown = 0;
+                for (int i = 0; i < 256 && shown < 24; ++i) {
+                    uintptr_t v = 0;
+                    std::memcpy(&v,
+                        reinterpret_cast<const void*>(rsp + i * 8),
+                        sizeof(v));
+                    if (v < 0x10000) continue;
+                    Dl_info sd{};
+                    if (!dladdr(reinterpret_cast<void*>(v), &sd) ||
+                        !sd.dli_sname)
+                        continue;
+                    std::fprintf(stderr,
+                        "R51C_STACK +%d 0x%016llx %s+0x%llx (%s)\n", i * 8,
+                        static_cast<unsigned long long>(v), sd.dli_sname,
+                        static_cast<unsigned long long>(
+                            v - reinterpret_cast<uintptr_t>(sd.dli_saddr)),
+                        sd.dli_fname ? sd.dli_fname : "?");
+                    ++shown;
+                }
+            }
         }
 #endif
         std::fflush(stderr);
@@ -3362,13 +3788,37 @@ static void request_drain_event() {
             std::chrono::steady_clock::now().time_since_epoch())
             .count();
     int64_t prev = last_us.load(std::memory_order_relaxed);
+    // R41-A (F1_R41_DRAIN_TRAILING, OFF): evento rate-limited nao e
+    // descartado, agenda a borda final em prev+min_interval. Se outro
+    // dispatch cair no meio, o trailing reagenda (flag limpa antes
+    // da chamada) e a taxa continua <= 1/min_interval + tick.
+    static std::atomic<bool> trailing_scheduled{false};
+    static std::atomic<uint64_t> trailing_n{0};
+    const auto schedule_trailing = [&](int64_t delay_us) {
+        if (!r41_drain_trailing_enabled()) return;
+        if (!r41_schedule_trailing(trailing_scheduled, delay_us,
+                                   &request_drain_event))
+            return;
+        const uint64_t count =
+            trailing_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count < 20 || count % 1000 == 0)
+            std::fprintf(stderr,
+                         "R41_DRAIN_TRAILING n=%llu delay_us=%lld\n",
+                         static_cast<unsigned long long>(count),
+                         static_cast<long long>(delay_us));
+    };
     if (min_interval_us > 0 && now_us - prev < min_interval_us) {
         limited_n.fetch_add(1, std::memory_order_relaxed);
+        schedule_trailing(min_interval_us - (now_us - prev));
         return;
     }
     if (!last_us.compare_exchange_strong(prev, now_us,
-                                         std::memory_order_relaxed))
+                                         std::memory_order_relaxed)) {
+        // Corrida: outro flush acabou de consumir o slot; mesmo
+        // drop do rate-limit, mesma borda final.
+        schedule_trailing(min_interval_us);
         return;
+    }
     uint32_t callback = 0;
     {
         std::lock_guard lock(graphics_callback_mutex);
@@ -3999,6 +4449,18 @@ extern "C" void ppc_mm_store_u32(uint8_t* base, uint32_t address,
     std::memcpy(base + address, &value, sizeof(value));
 }
 static void guest_thread_enter(PPCContext* ctx, uint32_t id) {
+#if defined(__x86_64__)
+    // r46b: csr zerado desmascara MXCSR no 1o storeFromGuest; semeia
+    // mask bits (ver KeEnableFpuExceptions). Rollback F1_R46B_FPE_MASK=0.
+    static const bool r46b_fpe_mask = [] {
+        const char* e = std::getenv("F1_R46B_FPE_MASK");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    if (r46b_fpe_mask && ctx) {
+        ctx->fpscr.csr |= 0x1f80u;
+        ctx->fpscr.setcsr(ctx->fpscr.csr);
+    }
+#endif
     diag_threads_entered.fetch_add(1, std::memory_order_relaxed);
     diag_tls_guest_tid = id;
     if (id < diag_ctx_by_guest.size())
@@ -5192,7 +5654,19 @@ void __imp__KeEnableFpuExceptions(PPCContext& ctx, uint8_t*) {
     // The observed title call passes false, so clear these bits and preserve
     // the rest of the thread's rounding/flush configuration.
     constexpr uint32_t kFpcrTrapEnableMask = (0x1Fu << 8) | (1u << 15);
-    const uint32_t fpcr = ctx.fpscr.getcsr() & ~kFpcrTrapEnableMask;
+    uint32_t fpcr = ctx.fpscr.getcsr() & ~kFpcrTrapEnableMask;
+#if defined(__x86_64__)
+    // r46b frente B (host VM): MXCSR mask bits sao 7-12, nao 8-12/15 do
+    // FPCR; csr guest zerado + storeFromGuest desmascarava tudo e cada
+    // FP div0/overflow virava SIGFPE (216k/90s, 3,7% CPU steady).
+    // Mascara em csr p/ storeFromGuest/enableFlush preservarem.
+    // Rollback: F1_R46B_FPE_MASK=0. ARM64 inalterado.
+    static const bool r46b_fpe_mask = [] {
+        const char* e = std::getenv("F1_R46B_FPE_MASK");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    if (r46b_fpe_mask) fpcr |= 0x1f80u;
+#endif
     ctx.fpscr.csr = fpcr;
     ctx.fpscr.setcsr(fpcr);
     std::fprintf(stderr, "KeEnableFpuExceptions enabled=0 guest lr=0x%08llx\n",
@@ -10850,4 +11324,15 @@ extern "C" int f1_runner_validate_vulkan_context(
         static_cast<int>(vulkan->swapchain_format));
     fence.reset();
     return 0;
+}
+
+extern "C" int f1_segment_restore_full(uint8_t* base, uint32_t seg) {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R48C_RESTART");
+        return !e || std::strcmp(e, "0") != 0;  // default ON, =0 rollback
+    }();
+    if (!on) return 0;
+    const int rc = f1_segment_restore(base, seg, seg + 4);
+    std::fprintf(stderr, "R48C_RESTART seg=0x%08x rc=%d\n", seg, rc);
+    return rc;
 }

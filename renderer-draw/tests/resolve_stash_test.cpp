@@ -106,9 +106,16 @@ int main() {
       CHECK(decode_texture_mips_rgba8(read_guest, fetch(DEST, W, H), decoded,
                                       error),
             "decode guest");
+      // r48: rb_swapped = decoded em ordem do readback; trocando R/B
+      // volta a equivalencia byte a byte com o decode guest. Sem
+      // rbflag (rollback) rb_swapped=0 e a equivalencia e direta.
+      auto stash_rgba = hit.decoded->levels[0].rgba;
+      if (hit.rb_swapped)
+        for (size_t i = 0; i < stash_rgba.size(); i += 4)
+          std::swap(stash_rgba[i], stash_rgba[i + 2]);
       CHECK(decoded.levels.size() == 1 &&
-                decoded.levels[0].rgba == hit.decoded->levels[0].rgba,
-            "stash == decode byte a byte");
+                decoded.levels[0].rgba == stash_rgba,
+            "stash == decode byte a byte (modulo rb_swapped r48)");
     }
   }
 
@@ -140,9 +147,12 @@ int main() {
           "parcial pos-completo hit nova geracao");
     // Banda0 nova (decoded [b,g,r,a] sem swap) + banda1 antiga intacta.
     const auto& rgba = hit.decoded->levels[0].rgba;
-    CHECK(rgba[0] == band0b[2] && rgba[2] == band0b[0], "banda0 atualizada");
+    // swap=0,bgra=0: legado decoded=[b,g,r,a]; r48 rb_swapped guarda
+    // [r,g,b,a] (ordem do readback).
+    const int c0 = hit.rb_swapped ? 0 : 2, c2 = hit.rb_swapped ? 2 : 0;
+    CHECK(rgba[0] == band0b[c0] && rgba[2] == band0b[c2], "banda0 atualizada");
     const size_t row32 = size_t(32) * W * 4;
-    CHECK(rgba[row32] == band1[2] && rgba[row32 + 2] == band1[0],
+    CHECK(rgba[row32] == band1[c0] && rgba[row32 + 2] == band1[c2],
           "banda1 preservada");
     // Mismatch estrito.
     auto c = fetch(DEST, W, H); c.height = H / 2;
@@ -219,6 +229,24 @@ int main() {
     for (const auto& [addr, byte] : expected2)
       if (guest[addr] != byte) same = false;
     CHECK(same, "evict sincronizou guest");
+  }
+
+  // r48 censo put morto: put full repetido sem hit = 1 put morto
+  // inteiro; hit consome o pending (overwrite seguinte nao e morto).
+  {
+    ResolveStash stash; stash.set_mode_for_test(1);
+    CHECK(stash.put_rect(put(DEST, W, H, 0, 0, W, H, pixels.data())), "c1");
+    CHECK(stash.put_rect(put(DEST, W, H, 0, 0, W, H, pixels.data())), "c2");
+    CHECK(stash.stats().dead_overwrite_px == uint64_t(W) * H,
+          "censo dead_overwrite");
+    CHECK(stash.stats().dead_put_full == 1, "censo dead_put_full");
+    ResolveStash::Hit hit; int reason;
+    CHECK(stash.lookup(fetch(DEST, W, H), hit, reason), "censo hit");
+    CHECK(stash.stats().consumed_hit_px == uint64_t(W) * H,
+          "censo consumed_hit");
+    CHECK(stash.put_rect(put(DEST, W, H, 0, 0, W, H, pixels.data())), "c3");
+    CHECK(stash.stats().dead_overwrite_px == uint64_t(W) * H,
+          "censo sem morto pos-hit");
   }
 
   if (failures == 0) std::printf("resolve_stash_test PASS\n");

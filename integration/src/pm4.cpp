@@ -1078,6 +1078,34 @@ ParseResult CommandProcessor::process(std::span<const uint32_t> words,
                                 }
                             }
                         }
+                        // r49 frente C: WAIT eq com bits da referencia
+                        // fora da mascara e insatisfazivel por construcao
+                        // ((value & mask) == reference nunca casa):
+                        // snapshot IB de geracao mista (mask = proximo
+                        // pacote type0 0x1844, plateau fence~224x
+                        // swap~175 sem restore). Deadlock garantido do
+                        // worker; pula nomeado como pacote stale.
+                        // Default ON (integrador r49); rollback
+                        // F1_R49C_WAIT_UNSAT=0 = legado (deadlock).
+                        static const bool r49c_wait_unsat = [] {
+                            const char* e =
+                                std::getenv("F1_R49C_WAIT_UNSAT");
+                            return !e || std::strcmp(e, "0") != 0;
+                        }();
+                        if (r49c_wait_unsat &&
+                            (wait_info & 7u) == 3u &&
+                            (reference & ~mask) != 0) {
+                            static std::atomic<uint64_t> unsat_n{0};
+                            const uint64_t n = unsat_n.fetch_add(
+                                1, std::memory_order_relaxed) + 1;
+                            std::fprintf(stderr,
+                                "PM4_WAIT_UNSAT_SKIPPED n=%llu "
+                                "addr=0x%08x reference=0x%08x "
+                                "mask=0x%08x wait=0x%08x\n",
+                                (unsigned long long)n, poll_addr,
+                                reference, mask, wait);
+                            dispatched = true;
+                        } else {
                         // v194: timeout RENOVAVEL (antes: 30 s -> erro ->
                         // worker faulted permanente -> guest _Exit(78) no
                         // MMIO). Fence que o CPU guest ainda vai escrever
@@ -1244,6 +1272,7 @@ ParseResult CommandProcessor::process(std::span<const uint32_t> words,
                             std::this_thread::sleep_for(
                                 std::chrono::microseconds(sleep_us));
                         }
+                        }  // r49c else (poll legado)
                     }
                 }
             } else {

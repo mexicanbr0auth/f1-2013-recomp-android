@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -380,6 +381,9 @@ class ResolveStash {
   struct Hit {
     std::shared_ptr<const DecodedTextureRgba8> decoded;
     uint64_t generation = 0;
+    // Rodada48 frente A: decoded em ordem do readback (R/B trocado vs
+    // ordem decodificada legada); upload deve usar imagem BGRA.
+    bool rb_swapped = false;
   };
   struct PutRect {
     uint32_t dest = 0, pitch = 0, height = 0, format = 0;
@@ -398,6 +402,21 @@ class ResolveStash {
     // sync por causa: 0 mismatch, 1 fetch overlap, 2 evict/reset/inval.
     uint64_t sync_cause[3]{};
     uint64_t mismatch_reason[10]{};
+    // Rodada48 frente A censo put morto: px escritos desde o ultimo
+    // consumo (hit/sync/mismatch-decode) por entrada (pending_rects).
+    // dead_overwrite = pending sobrescrito por put novo antes de
+    // qualquer consumo; dead_drop = pending perdido em evict/
+    // invalidate/reset sem sync; consumed_* = pending consumido.
+    // Rects pending parciais sobrepostos entre si podem contar 2x no
+    // overlap (bandas reais sao disjuntas/identicas; aproximacao
+    // declarada). put_full/partial e identity/swap em px.
+    uint64_t put_px = 0, put_full_px = 0, put_identity_px = 0,
+             dead_overwrite_px = 0, dead_drop_px = 0,
+             consumed_hit_px = 0, consumed_sync_px = 0,
+             consumed_mismatch_px = 0, dead_put_full = 0,
+             pending_overflow = 0;
+    // r50a: censo do scan de sync/invalidate (entradas visitadas).
+    uint64_t sync_scan_calls = 0, sync_scan_visited = 0;
   };
   using WriteGuest =
       std::function<bool(uint32_t, std::span<const std::byte>)>;
@@ -421,11 +440,20 @@ class ResolveStash {
   // integracao. Chamado no inicio de lookup/sync_*/invalidate_overlap
   // com o range guest acessado; a integracao completa o resolve
   // pendente (fence+put) se sobrepor, antes de qualquer leitura.
-  using PendingHook = std::function<void(uint32_t, uint64_t)>;
+  using PendingHook = std::function<void(uint32_t, uint64_t, int)>;
   void set_pending_hook(PendingHook h) { pending_hook_ = std::move(h); }
   const Stats& stats() const { return stats_; }
   size_t entries() const { return map_.size(); }
   uint64_t bytes() const { return bytes_; }
+  // r50a: ha entrada dirty (guest stale) p/ sync_overlapping?
+  bool has_dirty() const { return dirty_count_ > 0; }
+  static bool r50_stash_fast() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R50_STASH_FAST");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
 
   bool put_rect(const PutRect& p) {
     if (mode_ == 0 || !p.dest || !p.pixels || p.w == 0 || p.h == 0 ||
@@ -442,6 +470,8 @@ class ResolveStash {
          it->second.swap != p.swap ||
          it->second.guest_tiled != p.guest_tiled)) {
       if (it->second.guest_dirty) (void)sync_entry(it->second);
+      if (it->second.guest_dirty) --dirty_count_;  // r50a sync falhou
+      census_drop(it->second);
       bytes_ -= it->second.bytes;
       map_.erase(it);
       ++stats_.reset;
@@ -461,18 +491,114 @@ class ResolveStash {
       e.rows.assign(p.height, {});
       it = map_.emplace(p.dest, std::move(e)).first;
       bytes_ += need;
+      // r50a: teto (so cresce; superestima apos evict = scan maior,
+      // nunca menor) p/ janela do sync_overlapping.
+      max_extent_ = std::max(max_extent_, extent(it->second));
     }
     Entry& e = it->second;
     // Decoded = [b,g,r,a] sem dest_swap, [r,g,b,a] com swap (ver pack em
     // sink_resolve + decode fmt6). Readback host RGBA/BGRA: identidade
     // (memcpy por linha) ou troca R/B por palavra, sem branch por pixel.
+    // Rodada47 frente A (default ON; F1_R47_STASH_FAST=0 = legado p/ A/B
+    // mesmo binario): pkt34=12,5s/90s r46, stash_ms=4,1s/6062 puts
+    // (672us/put). O legado chamava cover_row por linha mesmo com a
+    // entrada ja completa: alocacao de vector + sort por linha/put
+    // (720 allocs num put 1280x720) so p/ descobrir added=0. Fast:
+    // entrada completa pula cobertura (covered_px ja >= total, banda
+    // parcial nao descompleta); incompleta usa merge in-place sem
+    // alocacao; troca R/B em SWAR 2px/palavra de 64 bits. Copy e
+    // cobertura em passes separados nos dois modos (sem dependencia;
+    // rollback nao e byte-identico no escalonamento de cache, so na
+    // semantica). Sub-timers copy/cover sob F1_DIAG_TIMING.
+    static const bool fast = [] {
+      const char* e2 = std::getenv("F1_R47_STASH_FAST");
+      return !e2 || std::strcmp(e2, "0") != 0;
+    }();
+    static const bool diag = std::getenv("F1_DIAG_TIMING") != nullptr;
+    // Rodada48 frente A (default ON; F1_R48_STASH_RBFLAG=0 = legado
+    // r47 p/ A/B mesmo binario): put sem troca R/B. O copy legado
+    // trocava R/B em 78% dos puts (2,45MB/put, banda read+write com
+    // SWAR); aqui o decoded guarda os bytes na ordem do readback e
+    // marca rb_swapped quando essa ordem difere da decodificada
+    // legada. Consumidores compensam sem custo por pixel: upload
+    // Vulkan usa imagem BGRA (componente R = byte2) e sync_entry
+    // troca byte0/byte2 da palavra. Identity (22%) ja era memcpy.
+    static const bool rbflag = [] {
+      const char* e2 = std::getenv("F1_R48_STASH_RBFLAG");
+      return !e2 || std::strcmp(e2, "0") != 0;
+    }();
+    const auto t0 = diag ? std::chrono::steady_clock::now()
+                         : std::chrono::steady_clock::time_point{};
     uint8_t* dst_base = e.decoded->levels[0].rgba.data();
     const bool identity = (p.src_bgra != p.swap);
+    const bool want_rb = rbflag && !identity;
+    if (!e.rb_set) {
+      e.rb_swapped = want_rb;
+      e.rb_set = true;
+    } else if (e.rb_swapped != want_rb) {
+      // Ordem mudou sem reset (src_bgra novo; swap muda reseta a
+      // entrada acima): materializa o buffer existente trocando R/B
+      // in-place (zeros nao cobertos seguem zero). Raro/never no
+      // caminho quente (formato RT fixo por device).
+      if (e.covered_px > 0) {
+        uint8_t* b = dst_base;
+        const size_t n = size_t(p.pitch) * p.height;
+        for (size_t i = 0; i < n; ++i) std::swap(b[i * 4], b[i * 4 + 2]);
+      }
+      e.rb_swapped = want_rb;
+    }
+    // Censo r48: pending sobrescrito antes de consumo = put morto.
+    {
+      const uint64_t area = uint64_t(p.w) * p.h;
+      stats_.put_px += area;
+      if (p.x == 0 && p.y == 0 && p.w == p.pitch && p.h == p.height)
+        stats_.put_full_px += area;
+      if (identity) stats_.put_identity_px += area;
+      bool identical_dead = false;
+      for (auto pit = e.pending_rects.begin();
+           pit != e.pending_rects.end();) {
+        const auto& r = *pit;
+        const uint32_t ox0 = std::max(r[0], p.x), oy0 = std::max(r[1], p.y);
+        const uint32_t ox1 = std::min(r[0] + r[2], p.x + p.w);
+        const uint32_t oy1 = std::min(r[1] + r[3], p.y + p.h);
+        if (ox1 > ox0 && oy1 > oy0) {
+          stats_.dead_overwrite_px += uint64_t(ox1 - ox0) * (oy1 - oy0);
+          if (r[0] == p.x && r[1] == p.y && r[2] == p.w && r[3] == p.h) {
+            identical_dead = true;
+            pit = e.pending_rects.erase(pit);
+            continue;
+          }
+        }
+        ++pit;
+      }
+      if (identical_dead) ++stats_.dead_put_full;
+      if (e.pending_rects.size() >= 64) {
+        ++stats_.pending_overflow;
+        e.pending_rects.clear();  // censo subconta a partir daqui
+      }
+      e.pending_rects.push_back({p.x, p.y, p.w, p.h});
+    }
     for (uint32_t row = 0; row < p.h; ++row) {
       const uint8_t* src = p.pixels + size_t(row) * p.w * 4;
       uint8_t* dst = dst_base + (size_t(p.y + row) * p.pitch + p.x) * 4;
-      if (identity) {
+      if (identity || rbflag) {
         std::memcpy(dst, src, size_t(p.w) * 4);
+      } else if (fast) {
+        uint32_t col = 0;
+        for (; col + 2 <= p.w; col += 2) {
+          uint64_t v;
+          std::memcpy(&v, src + size_t(col) * 4, 8);
+          v = (v & 0xFF00FF00FF00FF00ull) |
+              ((v & 0x000000FF000000FFull) << 16) |
+              ((v >> 16) & 0x000000FF000000FFull);
+          std::memcpy(dst + size_t(col) * 4, &v, 8);
+        }
+        if (col < p.w) {
+          uint32_t v;
+          std::memcpy(&v, src + size_t(col) * 4, 4);
+          v = (v & 0xFF00FF00u) | ((v & 0xFFu) << 16) | ((v >> 16) & 0xFFu);
+          std::memcpy(dst + size_t(col) * 4, &v, 4);
+        }
       } else {
         for (uint32_t col = 0; col < p.w; ++col) {
           uint32_t v;
@@ -481,12 +607,67 @@ class ResolveStash {
           std::memcpy(dst + size_t(col) * 4, &v, 4);
         }
       }
-      e.covered_px += cover_row(e.rows[p.y + row], p.x, p.x + p.w);
+    }
+    const auto t1 = diag ? std::chrono::steady_clock::now()
+                         : std::chrono::steady_clock::time_point{};
+    uint64_t cover_skip_rows = 0;
+    if (fast && e.complete) {
+      cover_skip_rows = p.h;  // cobertura ja total; banda nao descompleta
+    } else {
+      for (uint32_t row = 0; row < p.h; ++row)
+        e.covered_px += fast
+            ? cover_row_fast(e.rows[p.y + row], p.x, p.x + p.w)
+            : cover_row(e.rows[p.y + row], p.x, p.x + p.w);
+    }
+    if (diag) {
+      const auto t2 = std::chrono::steady_clock::now();
+      static uint64_t d_put = 0, d_px = 0, d_copy_ns = 0, d_cover_ns = 0,
+                      d_identity = 0, d_skip_rows = 0, d_rows = 0;
+      ++d_put;
+      d_px += uint64_t(p.w) * p.h;
+      d_copy_ns += uint64_t(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+              .count());
+      d_cover_ns += uint64_t(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1)
+              .count());
+      if (identity) ++d_identity;
+      d_skip_rows += cover_skip_rows;
+      d_rows += p.h;
+      if (d_put % 2000 == 0)
+        std::fprintf(stderr,
+            "R47_STASH_PUT fast=%d put=%llu px=%llu copy_ms=%llu "
+            "cover_ms=%llu identity_put=%llu rows=%llu skip_rows=%llu\n",
+            fast ? 1 : 0, (unsigned long long)d_put,
+            (unsigned long long)d_px,
+            (unsigned long long)(d_copy_ns / 1000000),
+            (unsigned long long)(d_cover_ns / 1000000),
+            (unsigned long long)d_identity, (unsigned long long)d_rows,
+            (unsigned long long)d_skip_rows);
+      if (d_put % 2000 == 0)
+        std::fprintf(stderr,
+            "R48_STASH_CENSUS rbflag=%d put=%llu put_px=%llu "
+            "full_px=%llu identity_px=%llu dead_overwrite_px=%llu "
+            "dead_drop_px=%llu dead_put_full=%llu consumed_hit_px=%llu "
+            "consumed_sync_px=%llu consumed_mismatch_px=%llu "
+            "pending_overflow=%llu\n",
+            rbflag ? 1 : 0, (unsigned long long)(stats_.put + 1),
+            (unsigned long long)stats_.put_px,
+            (unsigned long long)stats_.put_full_px,
+            (unsigned long long)stats_.put_identity_px,
+            (unsigned long long)stats_.dead_overwrite_px,
+            (unsigned long long)stats_.dead_drop_px,
+            (unsigned long long)stats_.dead_put_full,
+            (unsigned long long)stats_.consumed_hit_px,
+            (unsigned long long)stats_.consumed_sync_px,
+            (unsigned long long)stats_.consumed_mismatch_px,
+            (unsigned long long)stats_.pending_overflow);
     }
     e.complete = e.covered_px >= uint64_t(p.pitch) * p.height;
     e.generation = ++generation_counter_;
     e.last_used = ++clock_;
     if (!p.guest_synced) {
+      if (!e.guest_dirty) ++dirty_count_;  // r50a
       e.guest_dirty = true;
       // Dedup: banda repetida por frame nao acumula retangulo (o sync
       // le o buffer atual, entao 1 copia do retangulo basta).
@@ -505,7 +686,7 @@ class ResolveStash {
     reason = 1;
     if (pending_hook_ && c.valid && c.base_address)
       pending_hook_(c.base_address,
-                    uint64_t(c.width) * c.height * 4 + (64ull << 10));
+                    uint64_t(c.width) * c.height * 4 + (64ull << 10), 0);
     if (mode_ == 0 || !c.valid) return false;
     auto it = map_.find(c.base_address);
     if (it == map_.end()) { ++stats_.miss_no_entry; return false; }
@@ -514,6 +695,8 @@ class ResolveStash {
       reason = r;
       ++stats_.miss_mismatch;
       if (r >= 0 && r < 10) ++stats_.mismatch_reason[r];
+      // Censo r48: fetch mismatch consome via sync+decode guest.
+      census_consume(e, 2);
       return false;
     };
     if (!e.complete) {
@@ -547,8 +730,10 @@ class ResolveStash {
         (c.packed_mips && std::min(c.width, c.height) <= 16))
       return mismatch(9);
     e.last_used = ++clock_;
+    census_consume(e, 0);
     hit.decoded = e.decoded;
     hit.generation = e.generation;
+    hit.rb_swapped = e.rb_swapped;
     reason = 0;
     ++stats_.hit;
     return true;
@@ -558,7 +743,7 @@ class ResolveStash {
 
   // Sync preguicoso (modo 2): pack dos retangulos dirty p/ o guest.
   bool sync_dest(uint32_t dest) {
-    if (pending_hook_ && dest) pending_hook_(dest, 4);
+    if (pending_hook_ && dest) pending_hook_(dest, 4, 0);
     auto it = map_.find(dest);
     if (it == map_.end() || !it->second.guest_dirty) return true;
     return sync_entry(it->second, 0);
@@ -566,9 +751,30 @@ class ResolveStash {
   // Fetch cuja base cai dentro de uma entrada (mismatch de endereco):
   // sincroniza p/ o decode legado ler o dado do resolve, nao o stale.
   void sync_overlapping(uint32_t base, uint64_t size) {
-    if (pending_hook_ && base && size) pending_hook_(base, size);
+    if (pending_hook_ && base && size) pending_hook_(base, size, 0);
     if (mode_ != 2) return;
-    for (auto& [dest, e] : map_) {
+    // r50a (F1_R50_STASH_FAST=0 = scan legado de map_ inteiro):
+    // miss_no_entry era 67k/90s com 75 entradas e sync overlap=0;
+    // varrer tudo por fetch custava a maior parte do tex_stash do
+    // prepare. map_ e ordenado por dest: candidato precisa
+    // dest < base+size e dest+extent > base; extent <= max_extent_
+    // (teto monotono) => dest > base-max_extent_. Janela exata,
+    // mesmo conjunto sincronizado. Sem dirty, nada a sincronizar
+    // (hook acima ja rodou: complete de pendente nao depende disso).
+    if (r50_stash_fast() && dirty_count_ == 0) return;
+    auto scan_begin = map_.begin();
+    auto scan_end = map_.end();
+    if (r50_stash_fast()) {
+      const uint64_t lo =
+          uint64_t(base) > max_extent_ ? uint64_t(base) - max_extent_ + 1 : 0;
+      scan_begin = map_.lower_bound(uint32_t(std::min<uint64_t>(lo, 0xFFFFFFFFull)));
+      scan_end = map_.lower_bound(
+          uint32_t(std::min<uint64_t>(uint64_t(base) + size, 0xFFFFFFFFull)));
+      ++stats_.sync_scan_calls;
+    }
+    for (auto scan_it = scan_begin; scan_it != scan_end; ++scan_it) {
+      auto& [dest, e] = *scan_it;
+      if (r50_stash_fast()) ++stats_.sync_scan_visited;
       if (!e.guest_dirty) continue;
       const uint64_t b = dest, en = b + extent(e);
       if (uint64_t(base) < en && b < uint64_t(base) + size) {
@@ -588,13 +794,27 @@ class ResolveStash {
   // Resolve em outro dest sobreposto invalida a entrada (guest da regiao
   // passa a ser de outro dono). Mesmo dest = banda, mantem.
   void invalidate_overlap(uint32_t addr, uint64_t size, uint32_t except) {
-    if (pending_hook_ && addr && size) pending_hook_(addr, size);
+    if (pending_hook_ && addr && size) pending_hook_(addr, size, 1);
     if (mode_ == 0 || !addr || size == 0) return;
-    for (auto it = map_.begin(); it != map_.end();) {
+    // r50a: mesma janela ordenada do sync_overlapping (legado = tudo).
+    auto scan_begin = map_.begin();
+    if (r50_stash_fast()) {
+      const uint64_t lo =
+          uint64_t(addr) > max_extent_ ? uint64_t(addr) - max_extent_ + 1 : 0;
+      scan_begin = map_.lower_bound(uint32_t(std::min<uint64_t>(lo, 0xFFFFFFFFull)));
+      ++stats_.sync_scan_calls;
+    }
+    for (auto it = scan_begin; it != map_.end();) {
+      if (r50_stash_fast()) {
+        ++stats_.sync_scan_visited;
+        if (uint64_t(it->first) >= uint64_t(addr) + size) break;
+      }
       if (it->first == except) { ++it; continue; }
       const uint64_t b = it->first, en = b + extent(it->second);
       if (uint64_t(addr) < en && b < uint64_t(addr) + size) {
         if (it->second.guest_dirty) (void)sync_entry(it->second);
+        if (it->second.guest_dirty) --dirty_count_;  // r50a
+        census_drop(it->second);
         bytes_ -= it->second.bytes;
         it = map_.erase(it);
         ++stats_.invalidate;
@@ -616,11 +836,63 @@ class ResolveStash {
     uint64_t generation = 0, last_used = 0, bytes = 0;
     bool guest_dirty = false;
     std::vector<std::array<uint32_t, 4>> dirty_rects;
+    // Rodada48: ordem dos canais do decoded (ver put_rect) + rects
+    // escritos desde o ultimo consumo (censo put morto).
+    bool rb_swapped = false, rb_set = false;
+    std::vector<std::array<uint32_t, 4>> pending_rects;
   };
+  uint64_t pending_area(const Entry& e) const {
+    uint64_t n = 0;
+    for (const auto& r : e.pending_rects) n += uint64_t(r[2]) * r[3];
+    return n;
+  }
+  // kind: 0 hit, 1 sync, 2 mismatch-decode.
+  void census_consume(Entry& e, int kind) {
+    if (e.pending_rects.empty()) return;
+    const uint64_t n = pending_area(e);
+    if (kind == 0) stats_.consumed_hit_px += n;
+    else if (kind == 1) stats_.consumed_sync_px += n;
+    else stats_.consumed_mismatch_px += n;
+    e.pending_rects.clear();
+  }
+  void census_drop(Entry& e) {
+    stats_.dead_drop_px += pending_area(e);
+    e.pending_rects.clear();
+  }
   static uint64_t extent(const Entry& e) {
     if (!e.guest_tiled) return uint64_t(e.pitch) * e.height * 4;
     auto align32 = [](uint32_t v) { return (v + 31u) & ~31u; };
     return uint64_t(align32(e.pitch)) * align32(e.height) * 4;
+  }
+  // Rodada47: mesma semantica de cover_row (intervalos ordenados,
+  // disjuntos, adjacentes fundem), merge in-place sem alocacao/sort.
+  static uint32_t cover_row_fast(
+      std::vector<std::pair<uint32_t, uint32_t>>& intervals, uint32_t x0,
+      uint32_t x1) {
+    uint32_t added = x1 - x0;
+    size_t first = intervals.size(), last = intervals.size();
+    uint32_t nx0 = x0, nx1 = x1;
+    for (size_t i = 0; i < intervals.size(); ++i) {
+      const auto& iv = intervals[i];
+      if (iv.second < nx0 || iv.first > nx1) continue;
+      const uint32_t ox0 = std::max(iv.first, x0);
+      const uint32_t ox1 = std::min(iv.second, x1);
+      if (ox1 > ox0) added -= ox1 - ox0;
+      nx0 = std::min(nx0, iv.first);
+      nx1 = std::max(nx1, iv.second);
+      if (first == intervals.size()) first = i;
+      last = i + 1;
+    }
+    if (first == intervals.size()) {
+      size_t pos = 0;
+      while (pos < intervals.size() && intervals[pos].first < nx0) ++pos;
+      intervals.insert(intervals.begin() + ptrdiff_t(pos), {nx0, nx1});
+    } else {
+      intervals[first] = {nx0, nx1};
+      intervals.erase(intervals.begin() + ptrdiff_t(first + 1),
+                      intervals.begin() + ptrdiff_t(last));
+    }
+    return added;
   }
   static uint32_t cover_row(
       std::vector<std::pair<uint32_t, uint32_t>>& intervals, uint32_t x0,
@@ -656,6 +928,8 @@ class ResolveStash {
       if (lru == map_.end()) return false;
       if (lru->second.guest_dirty && !sync_entry(lru->second))
         return false;  // sem sync nao evicta dirty (perderia o resolve)
+      if (lru->second.guest_dirty) --dirty_count_;  // r50a (defensivo)
+      census_drop(lru->second);
       bytes_ -= lru->second.bytes;
       map_.erase(lru);
       ++stats_.evict;
@@ -671,6 +945,10 @@ class ResolveStash {
       auto word_at = [&](uint32_t px, uint32_t py) {
         uint32_t v;
         std::memcpy(&v, base + (size_t(py) * e.pitch + px) * 4, 4);
+        // Rodada48: decoded em ordem do readback; volta p/ ordem
+        // decodificada legada antes do endian do guest.
+        if (e.rb_swapped)
+          v = (v & 0xFF00FF00u) | ((v & 0xFFu) << 16) | ((v >> 16) & 0xFFu);
         return gpu_swap32(v, e.endian);
       };
       if (!e.guest_tiled) {
@@ -748,7 +1026,9 @@ class ResolveStash {
     for (const auto& r : e.dirty_rects)
       stats_.sync_px += uint64_t(r[2]) * r[3];
     e.dirty_rects.clear();
+    if (e.guest_dirty) --dirty_count_;  // r50a
     e.guest_dirty = false;
+    census_consume(e, 1);
     ++stats_.sync;
     if (cause >= 0 && cause < 3) ++stats_.sync_cause[cause];
     return true;
@@ -759,6 +1039,8 @@ class ResolveStash {
   uint64_t max_bytes_ = 64ull << 20;
   std::map<uint32_t, Entry> map_;
   uint64_t bytes_ = 0, clock_ = 0, generation_counter_ = 0;
+  uint64_t dirty_count_ = 0;   // r50a entradas guest_dirty
+  uint64_t max_extent_ = 0;    // r50a teto monotono de extent()
   WriteGuest writer_;
   PendingHook pending_hook_;
   Stats stats_;
@@ -832,6 +1114,12 @@ struct TranslatedShader {
   // constants (bit N = bN), [8..39] = loop constants i0..31 (count bits
   // 0..7, start 8..15, step int8 16..23). Sem uso, UBO = só c[256].
   bool uses_bool_loop_constants = false;
+  // Rodada44 frente C: vec4 ALU c0..255 (banco do stage) que o
+  // SPIR-V emitido le estaticamente; alu_const_dynamic = leitura
+  // c[base+aL/a0] (banco inteiro pode ser lido). Backend materializa
+  // so os slots usados (fill legado era 2048 read_reg/draw).
+  std::array<uint64_t, 4> alu_const_used{};
+  bool alu_const_dynamic = false;
 };
 
 // Traduz microcode Xenos (dwords host, já sem endian do guest: o IM_LOAD lê
@@ -907,6 +1195,9 @@ struct PreparedTexture {
   // desde o ultimo upload daquela imagem.
   uint32_t stash_key = 0;
   uint64_t stash_generation = 0;
+  // Rodada48 frente A: decoded do stash em ordem do readback (R/B
+  // trocado vs legado); renderer sobe p/ imagem BGRA.
+  bool stash_rb_swapped = false;
 };
 struct PreparedDraw {
   DrawPacket packet;
@@ -952,6 +1243,22 @@ struct PreparedDraw {
   // periodica; renderer mantem VkBuffer persistente por chave e pula
   // o upload (memcpy 360KB/draw no vf93) nos hits.
   std::vector<uint64_t> ssbo_keys;
+  // Rodada51 frente B: chave de conteudo do atributo decodificado
+  // (paralelo a vertex_data; 0 = sem cache) e dos indices
+  // decodificados (0 = sem cache). Mesma identidade dos caches
+  // attr/index do backend (shape+fingerprint amostrado+revalidacao
+  // periodica): o renderer mantem VkBuffer persistente por chave e
+  // pula o upload scratch nos hits. Working set medido r50:
+  // attr 92 entradas/2MB, index 30/~0MB, mas upload record
+  // vtx 1071MB + idx 272MB /36k draws. Chave so e emitida quando o
+  // backend serve/admite do cache (hit/memo/admissao); bypass,
+  // placeholder 1a ocorrencia e volatil = 0 (upload legado).
+  // Validade no record: vertex_keys so vale fora de rectangle list
+  // (prim 8 expande vertex_data); index_key so vale se os indices
+  // expandidos forem identicos aos decodificados (sem quad list,
+  // sem reescrita de restart).
+  std::vector<uint64_t> vertex_keys;
+  uint64_t index_key = 0;
   std::array<float, 4> alu_constants[512]{};  // VS c0..255 + PS c0..255 (slots 256..511)
   // Snapshot bool/loop constants p/ o membro bool_loop[40] do UBO (ver
   // TranslatedShader::uses_bool_loop_constants). Backend preenche dos

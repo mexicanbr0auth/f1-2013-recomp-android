@@ -29,6 +29,25 @@ float reg_float(const ReadRegister& r, uint32_t i) noexcept {
   return f;
 }
 constexpr uint32_t kPhysicalMask = 0x1FFFFFFFu;
+// Rodada51 frente A (prepare attr/tex_post/state restantes, r50:
+// prepare 3290ms/156k; attr_decode 445 + copy 121 + fp 59,
+// tex_post 915 one-off decode, state 252). Rollbacks =0 legados.
+bool r51_env_on(const char* name) {
+  const char* e = std::getenv(name);
+  return !e || std::strcmp(e, "0") != 0;
+}
+bool r51_state_fast() {
+  static const bool on = r51_env_on("F1_R51_STATE_FAST");
+  return on;
+}
+bool r51_attr_fast() {
+  static const bool on = r51_env_on("F1_R51_ATTR_FAST");
+  return on;
+}
+bool r51_tex_fast() {
+  static const bool on = r51_env_on("F1_R51_TEX_FAST");
+  return on;
+}
 
 }  // namespace
 
@@ -85,19 +104,19 @@ DrawState decode_draw_state(const ReadRegister& r) {
                                     0.0f, 1.0f);
 
   // Scissor: window ∩ screen, com window offset opcional.
-  s.scissor_raw = {r(reg::kPaScWindowScissorTl), r(reg::kPaScWindowScissorBr),
-                   r(reg::kPaScScreenScissorTl), r(reg::kPaScScreenScissorBr),
-                   r(reg::kPaScWindowOffset)};
+  // r51: legados reliam os 4 regs de scissor + offset ate 3x/draw.
   const uint32_t wtl = r(reg::kPaScWindowScissorTl);
   const uint32_t wbr = r(reg::kPaScWindowScissorBr);
   const uint32_t stl = r(reg::kPaScScreenScissorTl);
   const uint32_t sbr = r(reg::kPaScScreenScissorBr);
+  const uint32_t woff = r(reg::kPaScWindowOffset);
+  s.scissor_raw = {wtl, wbr, stl, sbr, woff};
   int32_t tl_x = static_cast<int32_t>(bits(wtl, 0, 14));
   int32_t tl_y = static_cast<int32_t>(bits(wtl, 16, 14));
   int32_t br_x = static_cast<int32_t>(bits(wbr, 0, 14));
   int32_t br_y = static_cast<int32_t>(bits(wbr, 16, 14));
   if (!(wtl & (1u << 31))) {
-    const uint32_t off = r(reg::kPaScWindowOffset);
+    const uint32_t off = woff;
     tl_x += sign_extend(bits(off, 0, 15), 15);
     br_x += sign_extend(bits(off, 0, 15), 15);
     tl_y += sign_extend(bits(off, 16, 15), 15);
@@ -123,7 +142,7 @@ DrawState decode_draw_state(const ReadRegister& r) {
       return !e || std::strcmp(e, "0") != 0; // r27 default on, =0 rollback
     }();
     if (wo_vp && !(wtl & (1u << 31))) {
-      const uint32_t off = r(reg::kPaScWindowOffset);
+      const uint32_t off = woff;
       s.viewport.x += float(sign_extend(bits(off, 0, 15), 15));
       s.viewport.y += float(sign_extend(bits(off, 16, 15), 15));
     }
@@ -211,7 +230,11 @@ DrawState decode_draw_state(const ReadRegister& r) {
 
 ResolveState decode_resolve_state(const ReadRegister& r) {
   ResolveState s;
-  if (std::getenv("F1_NO_R26_RESOLVE")) { s.valid = true; return s; }
+  // r51: getenv era por draw (todo prepare); static no fast.
+  static const bool no_r26 = std::getenv("F1_NO_R26_RESOLVE") != nullptr;
+  if (r51_state_fast() ? no_r26 : std::getenv("F1_NO_R26_RESOLVE") != nullptr) {
+    s.valid = true; return s;
+  }
   s.valid = true;
   s.dest_base_raw = r(reg::kRbCopyDestBase);
   s.dest_pitch_raw = r(reg::kRbCopyDestPitch);
@@ -514,6 +537,20 @@ bool decode_vertex_attribute(const ReadGuestBytes& read_guest,
     out.resize(vertex_count);
     const uint32_t comps = (f.format == 31 || f.format == 32)
                                ? fmt_bytes / 2 : fmt_bytes / 4;
+    // r51: float contiguo endian-none sem exp = memcpy do bulk
+    // (w/comp ausente corrigido depois; 38 e exato inteiro).
+    if (r51_attr_fast() && f.format != 31 && f.format != 32 &&
+        c.endian == Endian::kNone && f.exp_adjust == 0 &&
+        uint32_t(f.stride_dwords) * 4 == fmt_bytes) {
+      std::memcpy(out.data(), bulk.data(),
+                  size_t(vertex_count) * fmt_bytes);
+      if (comps < 4)
+        for (auto& dst : out) {
+          for (uint32_t i = comps; i < 3; ++i) dst[i] = 0.0f;
+          dst[3] = 1.0f;
+        }
+      return true;
+    }
     for (uint32_t v = 0; v < vertex_count; ++v) {
       const std::byte* src =
           bulk.data() + size_t(int64_t(v) * f.stride_dwords) * 4;
@@ -535,6 +572,90 @@ bool decode_vertex_attribute(const ReadGuestBytes& read_guest,
           w = gpu_swap32(w, c.endian);
           std::memcpy(&dst[i], &w, 4);
         }
+      }
+      if (f.exp_adjust != 0)
+        for (float& x : dst) x *= exp_scale;
+    }
+    return true;
+  }
+  // r51: formatos que caiam no generico por vertice (memcpy raw +
+  // loop endian + lambdas + switch): bulk direto, semantica
+  // identica ao generico (swap por dword, norm_u, exp em tudo).
+  if (!bulk.empty() && r51_attr_fast() &&
+      (f.format == 6 || f.format == 7 || f.format == 16 ||
+       f.format == 17 || f.format == 25 || f.format == 26 ||
+       f.format == 33 || f.format == 34 || f.format == 35)) {
+    out.resize(vertex_count);
+    static const bool no_fmt16_norm =
+        std::getenv("F1_NO_FMT16_NORM") != nullptr;
+    for (uint32_t v = 0; v < vertex_count; ++v) {
+      const std::byte* src =
+          bulk.data() + size_t(int64_t(v) * f.stride_dwords) * 4;
+      auto& dst = out[v];
+      dst = {0.0f, 0.0f, 0.0f, 1.0f};
+      uint32_t dw[4] = {0, 0, 0, 0};
+      std::memcpy(dw, src, fmt_bytes);
+      for (uint32_t d = 0; d * 4 < fmt_bytes; ++d)
+        dw[d] = gpu_swap32(dw[d], c.endian);
+      const uint32_t w = dw[0];
+      switch (f.format) {
+        case 6:
+          for (int i = 0; i < 4; ++i)
+            dst[i] = norm_u((w >> (8 * i)) & 0xFFu, 8, f.is_signed,
+                            f.is_normalized);
+          break;
+        case 7:
+          dst[0] = norm_u(bits(w, 0, 10), 10, f.is_signed, f.is_normalized);
+          dst[1] = norm_u(bits(w, 10, 10), 10, f.is_signed, f.is_normalized);
+          dst[2] = norm_u(bits(w, 20, 10), 10, f.is_signed, f.is_normalized);
+          dst[3] = norm_u(bits(w, 30, 2), 2, f.is_signed, f.is_normalized);
+          break;
+        case 16: case 17: {
+          if (!no_fmt16_norm && f.is_normalized) {
+            if (f.format == 16) {
+              dst[0] = norm_u(bits(w, 0, 10), 10, f.is_signed, true);
+              dst[1] = norm_u(bits(w, 10, 11), 11, f.is_signed, true);
+              dst[2] = norm_u(bits(w, 21, 11), 11, f.is_signed, true);
+            } else {
+              dst[0] = norm_u(bits(w, 0, 11), 11, f.is_signed, true);
+              dst[1] = norm_u(bits(w, 11, 11), 11, f.is_signed, true);
+              dst[2] = norm_u(bits(w, 22, 10), 10, f.is_signed, true);
+            }
+          } else {
+            auto ufloat = [](uint32_t val, uint32_t mant_bits) {
+              const uint32_t exp = val >> mant_bits,
+                             frac = val & ((1u << mant_bits) - 1);
+              if (exp == 0)
+                return std::ldexp(float(frac) / float(1u << mant_bits), -14);
+              if (exp == 31) return frac ? NAN : INFINITY;
+              return std::ldexp(1.0f + float(frac) / float(1u << mant_bits),
+                                int(exp) - 15);
+            };
+            if (f.format == 16) {
+              dst[0] = ufloat(bits(w, 0, 10), 5);
+              dst[1] = ufloat(bits(w, 10, 11), 6);
+              dst[2] = ufloat(bits(w, 21, 11), 6);
+            } else {
+              dst[0] = ufloat(bits(w, 0, 11), 6);
+              dst[1] = ufloat(bits(w, 11, 11), 6);
+              dst[2] = ufloat(bits(w, 22, 10), 5);
+            }
+          }
+          dst[3] = 1.0f;
+          break;
+        }
+        case 25: case 26: {
+          const uint16_t* halfs = reinterpret_cast<const uint16_t*>(dw);
+          for (uint32_t i = 0; i < fmt_bytes / 2; ++i)
+            dst[i] = norm_u(halfs[i], 16, f.is_signed, f.is_normalized);
+          break;
+        }
+        case 33: case 34: case 35:
+          for (uint32_t i = 0; i < fmt_bytes / 4; ++i)
+            dst[i] = static_cast<float>(static_cast<int32_t>(dw[i]));
+          break;
+        default:
+          break;
       }
       if (f.exp_adjust != 0)
         for (float& x : dst) x *= exp_scale;
@@ -1167,6 +1288,9 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
                                const TextureFetchConstant& c,
                                DecodedTextureRgba8& out, std::string& error) {
   out = DecodedTextureRgba8{};
+  // r51: um unico storage reusado (declaracoes thread_local
+  // distintas seriam variaveis distintas, sem reuso).
+  thread_local std::vector<std::byte> storage_tls;
   if (!c.valid) { error = "tfetch: fetch constant invalida (type!=texture)"; return false; }
   if (c.dimension == 2) {
     error = "tfetch: dimensao 2 (3D) nao suportada (gate)";
@@ -1377,13 +1501,47 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
     // Bulk: extent do storage (com padding) numa leitura só, se razoável.
     uint64_t extent = face_extent;
     if (extent > 0 && extent <= (128ull << 20)) {
-      std::vector<std::byte> storage(static_cast<size_t>(extent));
-      if (read_guest(face_address, storage))
-        reader.storage = std::move(storage);
+      // r51: storage reusado entre decodes (alloc+zero do extent
+      // inteiro por textura/mip/face; tex_post one-off 915ms).
+      if (r51_tex_fast()) {
+        storage_tls.resize(static_cast<size_t>(extent));
+        if (read_guest(face_address, storage_tls))
+          reader.storage = std::move(storage_tls);
+      } else {
+        std::vector<std::byte> storage(static_cast<size_t>(extent));
+        if (read_guest(face_address, storage))
+          reader.storage = std::move(storage);
+      }
     }
 
     std::vector<uint8_t> element(bpb);
     uint8_t block_rgba[64];
+    // r51: 8_8_8_8 linear endian-none com storage bulk = memcpy
+    // por linha (era read_element+decode+memcpy 4B por texel).
+    if (r51_tex_fast() && !c.tiled && c.endian == Endian::kNone &&
+        (info.base_format == 6 || info.base_format == 14) &&
+        info.components == 4 && !reader.storage.empty() &&
+        layout.offset_x_blocks == 0) {
+      bool row_ok = true;
+      for (uint32_t y = 0; y < layout.height; ++y) {
+        const uint64_t off =
+            uint64_t(y + layout.offset_y_blocks) * layout.pitch_blocks * 4;
+        if (off + uint64_t(layout.width) * 4 > reader.storage.size()) {
+          row_ok = false;
+          break;
+        }
+        std::memcpy(&decoded.rgba[(size_t(y + face * layout.height) *
+                                       layout.width) *
+                                  4],
+                    reader.storage.data() + off, size_t(layout.width) * 4);
+      }
+      if (row_ok) {
+        if (!reader.storage.empty())
+          storage_tls = std::move(reader.storage);
+        continue;
+      }
+      // fora do storage: cai no caminho por elemento (erro nomeado).
+    }
     for (uint32_t by = 0; by < blocks_y; ++by) {
       for (uint32_t bx = 0; bx < blocks_x; ++bx) {
         const uint32_t ex = bx + layout.offset_x_blocks;
@@ -1406,6 +1564,22 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
             block_rgba[i * 4 + 3] = block_rgba[i * 4 + 0];
           }
         }
+        // r51: bloco 4x4 inteiro dentro da largura = 4 memcpy de
+        // 16B (era 16 memcpy de 4B com bounds por pixel).
+        if (r51_tex_fast() && info.block_width == 4 &&
+            info.block_height == 4 && info.components != 1 &&
+            bx * 4 + 4 <= layout.width) {
+          for (uint32_t y = 0; y < 4; ++y) {
+            const uint32_t py = by * 4 + y;
+            if (py >= layout.height) break;
+            std::memcpy(&decoded.rgba[(size_t(py + face * layout.height) *
+                                           layout.width +
+                                       bx * 4) *
+                                      4],
+                        &block_rgba[y * 16], 16);
+          }
+          continue;
+        }
         for (uint32_t y = 0; y < info.block_height; ++y) {
           const uint32_t py = by * info.block_height + y;
           if (py >= layout.height) break;
@@ -1422,6 +1596,8 @@ bool decode_texture_mips_rgba8(const ReadGuestBytes& read_guest,
         }
       }
     }
+    if (r51_tex_fast() && !reader.storage.empty())
+      storage_tls = std::move(reader.storage);
     }  // face
     // Rodada35 gamma par (F1_R35_GAMMA=1): sign3 lineariza na
     // amostragem (HW); LUT pow(c,2.2) so nos canais sign3.

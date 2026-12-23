@@ -16,7 +16,9 @@
 #include <initializer_list>
 #include <map>
 #include <mutex>
+#include <string>
 #include <string_view>
+#include <vector>
 #include <thread>
 #include <unordered_map>
 
@@ -418,6 +420,30 @@ struct VulkanDrawRenderer::Impl {
   VkPhysicalDevice physical = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
   VkPhysicalDeviceMemoryProperties mem_props{};
+  // r48 integrador: BGRA8 sampled+transfer_dst e obrigatorio no
+  // Vulkan 1.1, mas driver (G57/FlareVK) nao conferido no device.
+  // Consulta format properties 1x; sem suporte, imagem RGBA8 com os
+  // mesmos bytes + view swizzle R<->B compensa (zero copia CPU).
+  // F1_R48_BGRA_UNSUPPORTED=1 forca o fallback p/ teste VM.
+  int bgra_ok_cache = -1;
+  bool bgra_sampled_ok() {
+    if (bgra_ok_cache >= 0) return bgra_ok_cache != 0;
+    bool ok = false;
+    const char* force = std::getenv("F1_R48_BGRA_UNSUPPORTED");
+    if (physical && !(force && std::strcmp(force, "0") != 0)) {
+      VkFormatProperties fp{};
+      vkGetPhysicalDeviceFormatProperties(
+          physical, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+      const VkFormatFeatureFlags need =
+          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      ok = (fp.optimalTilingFeatures & need) == need;
+    }
+    bgra_ok_cache = ok ? 1 : 0;
+    std::fprintf(stderr, "R48_BGRA sampled_transfer_dst=%d%s\n", ok ? 1 : 0,
+                 ok ? "" : " fallback=RGBA8+view-swizzle-RB");
+    return ok;
+  }
   // Rodada40: unordered_map (find por draw; std::map pagava arvore).
   std::unordered_map<uint64_t, VkPipeline> pipelines;
   std::unordered_map<uint64_t, VkPipelineLayout> layouts;
@@ -452,6 +478,24 @@ struct VulkanDrawRenderer::Impl {
   // Rodada40 diag: sub-timers do record (F1_DIAG_TIMING).
   uint64_t rt_expand_ns = 0, rt_pipe_ns = 0, rt_upload_ns = 0,
            rt_tex_ns = 0, rt_desc_ns = 0, rt_cmd_ns = 0;
+  // r49b sub-timers restantes (diag only)
+  uint64_t r49_module_ns=0,r49_layout_ns=0,r49_pipekey_ns=0,r49_pipecreate_ns=0,
+    r49_module_miss=0,r49_pipe_miss=0,r49_layout_miss=0,
+    r49_ubo_ns=0,r49_vtxup_ns=0,r49_ssboup_ns=0,r49_idxup_ns=0,
+    r49_ubo_B=0,r49_vtx_B=0,r49_ssbo_B=0,r49_idx_B=0,r49_ssbo_cache_hit=0,
+    r49_tex_n=0,r49_tex_stash_ns=0,r49_tex_cache_ns=0,r49_tex_upload_ns=0,
+    r49_tex_stash_n=0,r49_tex_stash_up=0,r49_tex_cache_hit=0,r49_tex_vol=0,
+    r49_tex_vol_B=0,r49_desc_key_ns=0,r49_desc_write_ns=0,
+    r49_ssbo_cache_ns=0,r49_ssbo_lazy_ns=0,r49_ssbo_copy_ns=0,
+    r49_ssbo_cache_n=0,r49_ssbo_lazy_n=0,r49_ssbo_copy_n=0,
+    r49_ssbo_lazy_B=0,r49_ssbo_copy_B=0,r49_ssbo_slots=0;
+  std::unordered_map<uint64_t,uint64_t> r49_ssbo_keys_seen, r49_lazy_seen;
+  uint64_t r49_lazy_repeat=0, r49_copy_repeat=0;
+  // r50a frente A census ssbo_lazy persistente + swap.
+  uint64_t r50_lazy_persist_n=0, r50_lazy_persist_B=0,
+           r50_lazy_epoch_repeat=0, r50_lazy_first_skip=0,
+           r50_lazy_fallback=0, r50_lazy_admit=0, r50_lazy_evict=0,
+           r50_swap_fast_n=0, r50_swap_fast_B=0;
   static bool diag_timing() {
     static const bool on = std::getenv("F1_DIAG_TIMING") != nullptr;
     return on;
@@ -470,6 +514,144 @@ struct VulkanDrawRenderer::Impl {
       return v;
     }();
     return f;
+  }
+
+  // ---- r50 frente B: VkPipelineCache (memoria + persistente opt-in)
+  // Legado: vkCreateGraphicsPipelines(VK_NULL_HANDLE) recompilava
+  // VS+PS a cada pipeline distinto (r49: pipecreate 1539ms/158
+  // misses lavapipe, one-off de loading; no G57 e compile do
+  // driver). Cache em memoria ja deixa o driver reusar shader
+  // compilado entre pipelines que compartilham modulo; com
+  // F1_R50_PIPE_CACHE_PATH=<arquivo> o blob do driver persiste
+  // entre runs (header validado vendor/device/UUID; invalido =
+  // ignora e comeca vazio). Save periodico a cada 16 pipelines
+  // novos + shutdown/~Impl (runner morto por timeout/crash nao
+  // perde tudo), atomico tmp+rename, teto 64MB.
+  // Rollback exato legado: F1_R50_PIPE_CACHE=0 (VK_NULL_HANDLE).
+  VkPipelineCache r50_pipe_cache = VK_NULL_HANDLE;
+  VkPhysicalDeviceProperties r50_props{};
+  std::string r50_pipe_path;
+  bool r50_pipe_dirty = false, r50_pipe_save_pending = false;
+  int r50_pipe_state = 0;  // 0=off 1=memoria 2=persistente-loaded 3=persistente-cold
+  uint64_t r50_pipe_saves = 0, r50_pipe_save_ns = 0,
+           r50_pipe_loaded_B = 0, r50_pipe_saved_B = 0;
+  static bool r50_pipe_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R50_PIPE_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  void r50_pipe_cache_save(const char* why) {
+    if (!r50_pipe_cache || r50_pipe_path.empty() || !r50_pipe_dirty)
+      return;
+    const int64_t t0 = now_ns();
+    size_t size = 0;
+    std::vector<uint8_t> data;
+    bool ok = vkGetPipelineCacheData(device, r50_pipe_cache, &size,
+                                     nullptr) == VK_SUCCESS &&
+              size >= sizeof(VkPipelineCacheHeaderVersionOne) &&
+              size <= (64ull << 20);
+    if (ok) {
+      data.resize(size);
+      ok = vkGetPipelineCacheData(device, r50_pipe_cache, &size,
+                                  data.data()) == VK_SUCCESS;
+      data.resize(size);
+    }
+    if (ok) {
+      const std::string tmp = r50_pipe_path + ".tmp";
+      FILE* f = std::fopen(tmp.c_str(), "wb");
+      ok = f && std::fwrite(data.data(), 1, data.size(), f) == data.size();
+      if (f) ok = (std::fclose(f) == 0) && ok;
+      if (ok) ok = std::rename(tmp.c_str(), r50_pipe_path.c_str()) == 0;
+    }
+    r50_pipe_save_ns += uint64_t(now_ns() - t0);
+    if (ok) {
+      r50_pipe_dirty = false;
+      ++r50_pipe_saves;
+      r50_pipe_saved_B = data.size();
+    }
+    std::fprintf(stderr,
+        "R50_PIPE_CACHE save why=%s ok=%d bytes=%zu saves=%llu save_ms=%llu\n",
+        why, ok ? 1 : 0, data.size(),
+        (unsigned long long)r50_pipe_saves,
+        (unsigned long long)(r50_pipe_save_ns / 1000000));
+  }
+  void r50_pipe_cache_destroy() {
+    if (!r50_pipe_cache) return;
+    r50_pipe_cache_save("shutdown");
+    vkDestroyPipelineCache(device, r50_pipe_cache, nullptr);
+    r50_pipe_cache = VK_NULL_HANDLE;
+    r50_pipe_state = 0;
+  }
+  void r50_pipe_cache_init() {
+    r50_pipe_cache_destroy();
+    if (!r50_pipe_on()) {
+      std::fprintf(stderr, "R50_PIPE_CACHE state=off rollback\n");
+      return;
+    }
+    const char* p = std::getenv("F1_R50_PIPE_CACHE_PATH");
+    r50_pipe_path = p ? p : "";
+    std::vector<uint8_t> data;
+    const char* reject = nullptr;
+    if (!r50_pipe_path.empty()) {
+      if (FILE* f = std::fopen(r50_pipe_path.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (n > 0 && n <= long(64ull << 20)) {
+          data.resize(size_t(n));
+          if (std::fread(data.data(), 1, data.size(), f) != data.size())
+            reject = "read";
+        } else if (n > 0) reject = "size";
+        std::fclose(f);
+      }
+      if (!data.empty() && !reject) {
+        if (data.size() < sizeof(VkPipelineCacheHeaderVersionOne)) {
+          reject = "short";
+        } else {
+          VkPipelineCacheHeaderVersionOne h;
+          std::memcpy(&h, data.data(), sizeof(h));
+          if (h.headerSize < sizeof(h) ||
+              h.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE)
+            reject = "header";
+          else if (h.vendorID != r50_props.vendorID ||
+                   h.deviceID != r50_props.deviceID ||
+                   std::memcmp(h.pipelineCacheUUID,
+                               r50_props.pipelineCacheUUID,
+                               VK_UUID_SIZE) != 0)
+            reject = "device-uuid";
+        }
+      }
+      if (reject) data.clear();
+    }
+    VkPipelineCacheCreateInfo info{
+        VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.empty() ? nullptr : data.data();
+    VkResult r = vkCreatePipelineCache(device, &info, nullptr,
+                                       &r50_pipe_cache);
+    if (r != VK_SUCCESS && !data.empty()) {  // blob recusado: vazio
+      reject = "driver";
+      data.clear();
+      info.initialDataSize = 0;
+      info.pInitialData = nullptr;
+      r = vkCreatePipelineCache(device, &info, nullptr, &r50_pipe_cache);
+    }
+    if (r != VK_SUCCESS) {
+      r50_pipe_cache = VK_NULL_HANDLE;
+      std::fprintf(stderr,
+          "R50_PIPE_CACHE state=create-failed VkResult=%d (legado)\n",
+          int(r));
+      return;
+    }
+    r50_pipe_loaded_B = data.size();
+    r50_pipe_state = r50_pipe_path.empty() ? 1 : (data.empty() ? 3 : 2);
+    std::fprintf(stderr,
+        "R50_PIPE_CACHE state=%s loaded_bytes=%zu reject=%s path_set=%d\n",
+        r50_pipe_state == 1 ? "memory"
+        : r50_pipe_state == 2 ? "persistent-loaded" : "persistent-cold",
+        data.size(), reject ? reject : "-", r50_pipe_path.empty() ? 0 : 1);
   }
   static int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -655,6 +837,7 @@ struct VulkanDrawRenderer::Impl {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     uint32_t width = 0, height = 0;
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;  // r48: BGRA se rb_swapped
     uint64_t uploaded_generation = 0;
     bool ever_uploaded = false;
     uint64_t bytes = 0;
@@ -810,7 +993,18 @@ struct VulkanDrawRenderer::Impl {
       return it->second.buffer;
     }
     if (size > (64ull << 20)) return VK_NULL_HANDLE;
-    while (ssbo_cache.size() >= 32 ||
+    // r49b: cap de entradas 32 estrangulava o cache (working set
+    // ~104 content_keys, 2MB usados de 64MB; copy_repeat 12k/6k draws,
+    // mesmo padrao do tex r45 64->192). Default 256, teto de bytes
+    // inalterado; F1_R49_VK_SSBO_ENTRIES=32 = rollback legado.
+    static const size_t r49_ssbo_entries = [] {
+      const char* e = std::getenv("F1_R49_VK_SSBO_ENTRIES");
+      long v = e ? std::atol(e) : 256;
+      if (v < 1) v = 1;
+      if (v > 4096) v = 4096;
+      return size_t(v);
+    }();
+    while (ssbo_cache.size() >= r49_ssbo_entries ||
            ssbo_cache_bytes + size > (64ull << 20)) {
       auto lru = ssbo_cache.end();
       for (auto i = ssbo_cache.begin(); i != ssbo_cache.end(); ++i) {
@@ -885,6 +1079,357 @@ struct VulkanDrawRenderer::Impl {
           (unsigned long long)vk_ssbo_admit,
           (unsigned long long)vk_ssbo_evict, ssbo_cache.size(),
           (unsigned long long)(ssbo_cache_bytes >> 20));
+    return buffer;
+  }
+  // Rodada50 frente A: buffer persistente por endereco p/ SSBO lazy
+  // (F1_R50_SSBO_LAZY_PERSIST=0 = legado scratch por draw).
+  // r49: lazy 615ms/2000 usos/681MB, distinct=103, repeat=1897,
+  // bypass_ssbo=1981 (~todo uso lazy quebrava o desc cache) +
+  // 681MB atravessando o cursor do scratch. Conteudo e volatil:
+  // a copia guest->buffer continua por uso (nao e cache de
+  // conteudo); o ganho e handle estavel (desc hit), zero suballoc
+  // e, sem endian, leitura direta no mapped (1 copia).
+  // Seguranca (snapshot por draw + GPU em voo): entrada por
+  // (chave addr/size/endian, slot de scratch) e so 1 atualizacao
+  // por epoch do slot. Epoch avanca em scratch_reset_slot, que o
+  // chamador so faz pos-fence do slot (batch) ou no inicio do
+  // record sem batch (contrato submit+wait) — mesma premissa do
+  // reuso do cursor do scratch. Repeticao da mesma chave no
+  // mesmo epoch (conteudo pode ter mudado entre draws do batch)
+  // cai p/ scratch, preservando o snapshot. Admissao na 2a
+  // ocorrencia da chave; cap 512 entradas / F1_R50_SSBO_LAZY_MB
+  // (default 64) com evict LRU idade>1024 draws + waitIdle +
+  // desc_invalidate (mesma guarda do cache SSBO r36).
+  static bool r50_lazy_persist() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R50_SSBO_LAZY_PERSIST");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r50_swap_fast() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R50_SSBO_SWAP_FAST");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  // Swap endian 2 dwords/iteracao SWAR, switch fora do loop. O
+  // legado chamava gpu_swap32 (outra TU, sem LTO) por dword:
+  // 170M calls/90s no caminho lazy. Semantica identica a
+  // gpu_swap32 (state.cpp) p/ os 3 modos + none.
+  static void r50_swap_dwords(uint32_t* d, uint32_t n, Endian e) {
+    uint32_t i = 0;
+    if (e == Endian::k8in16) {
+      for (; i + 2 <= n; i += 2) {
+        uint64_t v; std::memcpy(&v, d + i, 8);
+        v = ((v & 0x00FF00FF00FF00FFull) << 8) |
+            ((v & 0xFF00FF00FF00FF00ull) >> 8);
+        std::memcpy(d + i, &v, 8);
+      }
+    } else if (e == Endian::k8in32) {
+      for (; i + 2 <= n; i += 2) {
+        uint64_t v; std::memcpy(&v, d + i, 8);
+        v = ((v & 0x000000FF000000FFull) << 24) |
+            ((v & 0x0000FF000000FF00ull) << 8) |
+            ((v >> 8) & 0x0000FF000000FF00ull) |
+            ((v >> 24) & 0x000000FF000000FFull);
+        std::memcpy(d + i, &v, 8);
+      }
+    } else if (e == Endian::k16in32) {
+      for (; i + 2 <= n; i += 2) {
+        uint64_t v; std::memcpy(&v, d + i, 8);
+        v = ((v & 0x0000FFFF0000FFFFull) << 16) |
+            ((v >> 16) & 0x0000FFFF0000FFFFull);
+        std::memcpy(d + i, &v, 8);
+      }
+    } else {
+      return;
+    }
+    if (i < n) d[i] = gpu_swap32(d[i], e);
+  }
+  struct LazySsbo {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    uint64_t bytes = 0;
+    uint64_t epoch_used = UINT64_MAX;
+    uint64_t last_used_draw = 0;
+  };
+  struct LazyKey {
+    uint64_t key; uint32_t slot;
+    bool operator==(const LazyKey& o) const {
+      return key == o.key && slot == o.slot;
+    }
+  };
+  struct LazyKeyHash {
+    size_t operator()(const LazyKey& k) const {
+      uint64_t h = k.key ^ (uint64_t(k.slot + 1) * 0x9E3779B97F4A7C15ull);
+      h ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 33;
+      return size_t(h);
+    }
+  };
+  std::unordered_map<LazyKey, LazySsbo, LazyKeyHash> lazy_ssbo;
+  std::unordered_map<uint64_t, uint32_t> lazy_seen;
+  uint64_t lazy_ssbo_bytes = 0;
+  uint64_t slot_epoch[8] = {};  // kScratchSlots (definido abaixo)
+  void destroy_lazy_ssbo() {
+    if (!device) return;
+    for (auto& [k, v] : lazy_ssbo) {
+      if (v.mapped) vkUnmapMemory(device, v.memory);
+      if (v.buffer) vkDestroyBuffer(device, v.buffer, nullptr);
+      if (v.memory) vkFreeMemory(device, v.memory, nullptr);
+    }
+    lazy_ssbo.clear();
+    lazy_ssbo_bytes = 0;
+  }
+  // Buffer pronto p/ atualizar neste epoch, ou nullptr (fallback
+  // scratch: 1a ocorrencia, repeat no epoch, sem vaga/alloc).
+  LazySsbo* lazy_persist_get(uint64_t key, uint32_t slot,
+                             VkDeviceSize size) {
+    if (size > (8ull << 20)) { ++r50_lazy_fallback; return nullptr; }
+    const LazyKey lk{key, slot & 7u};
+    auto it = lazy_ssbo.find(lk);
+    if (it != lazy_ssbo.end()) {
+      if (it->second.epoch_used == slot_epoch[lk.slot]) {
+        ++r50_lazy_epoch_repeat;
+        return nullptr;
+      }
+      it->second.last_used_draw = draw_counter;
+      return &it->second;
+    }
+    if (lazy_seen.size() >= 4096 && !lazy_seen.count(key))
+      lazy_seen.clear();
+    if (++lazy_seen[key] < 2) { ++r50_lazy_first_skip; return nullptr; }
+    static const uint64_t cap_bytes = [] {
+      const char* e = std::getenv("F1_R50_SSBO_LAZY_MB");
+      long v = e ? std::atol(e) : 64;
+      if (v < 4) v = 4;
+      if (v > 256) v = 256;
+      return uint64_t(v) << 20;
+    }();
+    while (lazy_ssbo.size() >= 512 || lazy_ssbo_bytes + size > cap_bytes) {
+      auto lru = lazy_ssbo.end();
+      for (auto i = lazy_ssbo.begin(); i != lazy_ssbo.end(); ++i) {
+        if (i->second.last_used_draw + 1024 >= draw_counter) continue;
+        if (lru == lazy_ssbo.end() ||
+            i->second.last_used_draw < lru->second.last_used_draw)
+          lru = i;
+      }
+      if (lru == lazy_ssbo.end()) { ++r50_lazy_fallback; return nullptr; }
+      vkDeviceWaitIdle(device);
+      desc_cache_invalidate();
+      if (lru->second.mapped) vkUnmapMemory(device, lru->second.memory);
+      vkDestroyBuffer(device, lru->second.buffer, nullptr);
+      vkFreeMemory(device, lru->second.memory, nullptr);
+      lazy_ssbo_bytes -= lru->second.bytes;
+      lazy_ssbo.erase(lru);
+      ++r50_lazy_evict;
+    }
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = std::max<VkDeviceSize>(size, 16);
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    std::string error;
+    if (!vk_ok(vkCreateBuffer(device, &info, nullptr, &buffer),
+               "vkCreateBuffer(ssbo-lazy-persist)", error)) {
+      ++r50_lazy_fallback; return nullptr;
+    }
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    const uint32_t type = find_memory(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    bool ok = type != UINT32_MAX;
+    if (ok) {
+      VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      alloc.allocationSize = req.size;
+      alloc.memoryTypeIndex = type;
+      ok = vk_ok(vkAllocateMemory(device, &alloc, nullptr, &memory),
+                 "vkAllocateMemory(ssbo-lazy-persist)", error);
+    }
+    if (ok)
+      ok = vk_ok(vkBindBufferMemory(device, buffer, memory, 0),
+                 "vkBindBufferMemory(ssbo-lazy-persist)", error);
+    if (ok)
+      ok = vk_ok(vkMapMemory(device, memory, 0, info.size, 0, &mapped),
+                 "vkMapMemory(ssbo-lazy-persist)", error);
+    if (!ok) {
+      if (buffer) vkDestroyBuffer(device, buffer, nullptr);
+      if (memory) vkFreeMemory(device, memory, nullptr);
+      ++r50_lazy_fallback;
+      return nullptr;
+    }
+    LazySsbo entry;
+    entry.buffer = buffer;
+    entry.memory = memory;
+    entry.mapped = mapped;
+    entry.bytes = size;
+    entry.last_used_draw = draw_counter;
+    auto inserted = lazy_ssbo.emplace(lk, entry);
+    lazy_ssbo_bytes += size;
+    ++r50_lazy_admit;
+    return &inserted.first->second;
+  }
+
+  // Rodada51 frente B (record vtx/ubo/upload restantes + RSS caps).
+  // Censo r50int @36k record: vtxup 69ms/1071MB, idxup 16ms/272MB,
+  // ubo 22ms/281MB (8KB/draw sempre), ssbo_lazy 472ms/619MB (r50a
+  // ja persistente), tex_upload 868ms one-off, pipecreate 1438ms
+  // one-off. Working set decodificado no backend e minusculo
+  // (attr 92 entradas/2MB, index 30/~0MB) mas sem chave de conteudo
+  // o record re-upava tudo p/ o scratch a cada draw (cursor +
+  // flush + banda write-combined no device). Agora backend emite
+  // vertex_keys/index_key (identidade dos caches attr/index) e o
+  // record mantem VkBuffer persistente por chave, mesmo desenho
+  // do cache SSBO r36/r49: admissao na emissao da chave (backend
+  // ja gateou 2a ocorrencia), evict LRU idade>1024 draws +
+  // waitIdle (vertex/index nao entram em descriptor set, sem
+  // desc_invalidate). Caps RSS: F1_R51_VTXIDX_ENTRIES (256) e
+  // F1_R51_VTXIDX_MB (16, compartilhado vtx+idx; entrada > cap/4
+  // bypassa p/ nao expulsar o working set). Rollback:
+  // F1_R51_VTXIDX_CACHE=0 (upload scratch legado exato).
+  static bool r51_vtxidx_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R51_VTXIDX_CACHE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  static bool r51_ubo_sparse_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("F1_R51_UBO_SPARSE");
+      return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+  }
+  struct CachedBuf {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint64_t bytes = 0;
+    uint64_t last_used_draw = 0;
+  };
+  std::unordered_map<uint64_t, CachedBuf> r51_buf_cache;
+  uint64_t r51_buf_bytes = 0;
+  uint64_t r51_vtx_hit = 0, r51_vtx_admit = 0, r51_vtx_bypass = 0,
+           r51_idx_hit = 0, r51_idx_admit = 0, r51_idx_bypass = 0,
+           r51_buf_evict = 0, r51_saved_B = 0, r51_copied_B = 0,
+           r51_ubo_vec4 = 0, r51_ubo_full = 0, r51_ubo_sparse_n = 0;
+  void destroy_r51_buf_cache() {
+    if (!device) return;
+    for (auto& [k, v] : r51_buf_cache) {
+      if (v.buffer) vkDestroyBuffer(device, v.buffer, nullptr);
+      if (v.memory) vkFreeMemory(device, v.memory, nullptr);
+    }
+    r51_buf_cache.clear();
+    r51_buf_bytes = 0;
+  }
+  // Buffer persistente por chave ou VK_NULL_HANDLE (fallback scratch).
+  VkBuffer r51_buf_get(uint64_t key, VkBufferUsageFlags usage,
+                       const void* data, VkDeviceSize size, bool is_index) {
+    auto it = r51_buf_cache.find(key);
+    if (it != r51_buf_cache.end() && it->second.bytes == size) {
+      it->second.last_used_draw = draw_counter;
+      if (is_index) ++r51_idx_hit; else ++r51_vtx_hit;
+      r51_saved_B += size;
+      return it->second.buffer;
+    }
+    static const size_t cap_entries = [] {
+      const char* e = std::getenv("F1_R51_VTXIDX_ENTRIES");
+      long v = e ? std::atol(e) : 256;
+      if (v < 8) v = 8;
+      if (v > 4096) v = 4096;
+      return size_t(v);
+    }();
+    static const uint64_t cap_bytes = [] {
+      const char* e = std::getenv("F1_R51_VTXIDX_MB");
+      long v = e ? std::atol(e) : 16;
+      if (v < 1) v = 1;
+      if (v > 256) v = 256;
+      return uint64_t(v) << 20;
+    }();
+    if (size == 0 || size > cap_bytes / 4) {
+      if (is_index) ++r51_idx_bypass; else ++r51_vtx_bypass;
+      return VK_NULL_HANDLE;
+    }
+    bool waited = false;
+    while (r51_buf_cache.size() >= cap_entries ||
+           r51_buf_bytes + size > cap_bytes) {
+      auto lru = r51_buf_cache.end();
+      for (auto i = r51_buf_cache.begin(); i != r51_buf_cache.end(); ++i) {
+        if (i->second.last_used_draw + 1024 >= draw_counter) continue;
+        if (lru == r51_buf_cache.end() ||
+            i->second.last_used_draw < lru->second.last_used_draw)
+          lru = i;
+      }
+      if (lru == r51_buf_cache.end()) {
+        if (is_index) ++r51_idx_bypass; else ++r51_vtx_bypass;
+        return VK_NULL_HANDLE;
+      }
+      if (!waited) { vkDeviceWaitIdle(device); waited = true; }
+      vkDestroyBuffer(device, lru->second.buffer, nullptr);
+      vkFreeMemory(device, lru->second.memory, nullptr);
+      r51_buf_bytes -= lru->second.bytes;
+      r51_buf_cache.erase(lru);
+      ++r51_buf_evict;
+    }
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = std::max<VkDeviceSize>(size, 16);
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    std::string error;
+    if (!vk_ok(vkCreateBuffer(device, &info, nullptr, &buffer),
+               "vkCreateBuffer(r51-vtxidx)", error)) {
+      if (is_index) ++r51_idx_bypass; else ++r51_vtx_bypass;
+      return VK_NULL_HANDLE;
+    }
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    const uint32_t type = find_memory(
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool ok = type != UINT32_MAX;
+    if (ok) {
+      VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      alloc.allocationSize = req.size;
+      alloc.memoryTypeIndex = type;
+      ok = vk_ok(vkAllocateMemory(device, &alloc, nullptr, &memory),
+                 "vkAllocateMemory(r51-vtxidx)", error);
+    }
+    if (ok)
+      ok = vk_ok(vkBindBufferMemory(device, buffer, memory, 0),
+                 "vkBindBufferMemory(r51-vtxidx)", error);
+    if (ok && data && size) {
+      void* mapped = nullptr;
+      ok = vk_ok(vkMapMemory(device, memory, 0, size, 0, &mapped),
+                 "vkMapMemory(r51-vtxidx)", error);
+      if (ok) {
+        std::memcpy(mapped, data, size_t(size));
+        vkUnmapMemory(device, memory);
+      }
+    }
+    if (!ok) {
+      if (buffer) vkDestroyBuffer(device, buffer, nullptr);
+      if (memory) vkFreeMemory(device, memory, nullptr);
+      if (is_index) ++r51_idx_bypass; else ++r51_vtx_bypass;
+      return VK_NULL_HANDLE;
+    }
+    CachedBuf entry;
+    entry.buffer = buffer;
+    entry.memory = memory;
+    entry.bytes = size;
+    entry.last_used_draw = draw_counter;
+    r51_buf_cache[key] = entry;
+    r51_buf_bytes += size;
+    r51_copied_B += size;
+    if (is_index) ++r51_idx_admit; else ++r51_vtx_admit;
     return buffer;
   }
   // Rodada41: cache persistente de descriptor set (flag default OFF,
@@ -1540,7 +2085,10 @@ struct VulkanDrawRenderer::Impl {
     destroy_scratch();
     destroy_tex_cache();
     destroy_ssbo_cache();
+    destroy_lazy_ssbo();  // r50a
+    destroy_r51_buf_cache();  // r51b
     destroy_stash_images();
+    r50_pipe_cache_destroy();
     for (auto& [k, v] : pipelines) vkDestroyPipeline(device, v, nullptr);
     for (auto& [k, v] : layouts) vkDestroyPipelineLayout(device, v, nullptr);
     for (auto& [k, v] : layouts_dyn) vkDestroyPipelineLayout(device, v, nullptr);
@@ -1659,6 +2207,9 @@ struct VulkanDrawRenderer::Impl {
     sl.retired.clear();
   }
   void scratch_reset_slot(ScratchSlot& sl) {
+    // r50a: novo epoch do slot (pos-fence/contrato do cursor):
+    // buffers lazy persistentes deste slot podem ser atualizados.
+    slot_epoch[uint32_t(&sl - scratch_slots) & 7u]++;
     scratch_destroy_retired(sl);
     sl.cursor = 0;
     if (sl.pool && (!desc_cache_on() || sl.desc_allocs > 0))
@@ -1834,8 +2385,10 @@ bool VulkanDrawRenderer::attach(VkPhysicalDevice physical, VkDevice device,
     std::fprintf(stderr,
                  "R41_DESC_CACHE off: minUniformBufferOffsetAlignment=%u "
                  "> 256\n",
-                 props.limits.minUniformBufferOffsetAlignment);
+                 (unsigned)props.limits.minUniformBufferOffsetAlignment);
   vkGetPhysicalDeviceMemoryProperties(physical, &impl_->mem_props);
+  impl_->r50_props = props;
+  impl_->r50_pipe_cache_init();
   impl_->pipe_create_pool();  // r43 frente B; no-op com flag OFF
   return true;
 }
@@ -1850,8 +2403,11 @@ void VulkanDrawRenderer::shutdown() {
   im.destroy_desc_cache();
   im.destroy_tex_cache();
   im.destroy_ssbo_cache();
+  im.destroy_lazy_ssbo();  // r50a
+  im.destroy_r51_buf_cache();  // r51b
   im.destroy_host_aliases();
   im.destroy_stash_images();
+  im.r50_pipe_cache_destroy();
   for (auto& [k, v] : im.pipelines) vkDestroyPipeline(im.device, v, nullptr);
   for (auto& [k, v] : im.layouts) vkDestroyPipelineLayout(im.device, v, nullptr);
   for (auto& [k, v] : im.layouts_dyn) vkDestroyPipelineLayout(im.device, v, nullptr);
@@ -2558,7 +3114,7 @@ bool VulkanDrawRenderer::record_draw_impl(
     if (!vk_ok(vkCreateShaderModule(im.device, &info, nullptr, &mod),
                "vkCreateShaderModule", error))
       return false;
-    im.modules[key] = mod;
+    im.modules[key] = mod; ++im.r49_module_miss;
     return true;
   };
   VkShaderModule vs_mod, ps_mod;
@@ -2582,6 +3138,8 @@ bool VulkanDrawRenderer::record_draw_impl(
       !get_module(draw.pixel_shader, alpha_key, ps_override, ps_mod))
     return false;
 
+  const int64_t r49_tp1 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.r49_module_ns += uint64_t(r49_tp1 - rt1);
   // descriptor set layout: binding 0 UBO + 1+tf texturas + 33+slot SSBO
   // Rodada41: com F1_R41_DESC_CACHE=1 o binding 0 e dinamico em
   // todos os draws (layouts/pipelines variantes proprios; o set
@@ -2620,7 +3178,7 @@ bool VulkanDrawRenderer::record_draw_impl(
                                            &set_layout),
                "vkCreateDescriptorSetLayout", error))
       return false;
-    set_layout_map[layout_key] = set_layout;
+    set_layout_map[layout_key] = set_layout; ++im.r49_layout_miss;
   }
   auto& pipe_layout_map = desc_dyn ? im.layouts_dyn : im.layouts;
   VkPipelineLayout pipe_layout;
@@ -2640,6 +3198,8 @@ bool VulkanDrawRenderer::record_draw_impl(
     pipe_layout_map[layout_key] = pipe_layout;
   }
 
+  const int64_t r49_tp2 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.r49_layout_ns += uint64_t(r49_tp2 - r49_tp1);
   uint64_t pipe_key = draw.vertex_shader.ucode_hash * 1099511628211ull ^
                       draw.pixel_shader.ucode_hash ^
                       (uint64_t(topology) << 40) ^ (uint64_t(restart) << 41) ^
@@ -2704,6 +3264,8 @@ bool VulkanDrawRenderer::record_draw_impl(
   mix(draw.vertex_shader.vertex_fetches.size());
   mix(draw.vertex_shader.ssbo_fetches.size() + 0x5353424full);
 
+  const int64_t r49_tp3 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.r49_pipekey_ns += uint64_t(r49_tp3 - r49_tp2);
   VkPipeline pipeline;
   auto pit = im.pipelines.find(pipe_key);
   if (pit != im.pipelines.end()) {
@@ -2844,15 +3406,23 @@ bool VulkanDrawRenderer::record_draw_impl(
     info.layout = pipe_layout;
     info.renderPass = render_pass;
     info.subpass = 0;
-    if (!vk_ok(vkCreateGraphicsPipelines(im.device, VK_NULL_HANDLE, 1, &info,
-                                         nullptr, &pipeline),
+    if (!vk_ok(vkCreateGraphicsPipelines(im.device, im.r50_pipe_cache, 1,
+                                         &info, nullptr, &pipeline),
                "vkCreateGraphicsPipelines", error))
       return false;
-    im.pipelines[pipe_key] = pipeline;
+    im.pipelines[pipe_key] = pipeline; ++im.r49_pipe_miss;
+    im.r50_pipe_dirty = true;
+    if (im.r49_pipe_miss % 16 == 0) im.r50_pipe_save_pending = true;
   }
 
   const int64_t rt2 = Impl::diag_timing() ? Impl::now_ns() : 0;
-  if (rt0) im.rt_pipe_ns += uint64_t(rt2 - rt1);
+  if (rt0) { im.rt_pipe_ns += uint64_t(rt2 - rt1);
+    im.r49_pipecreate_ns += uint64_t(rt2 - r49_tp3); }
+  // r50: save fora do pipecreate_ms (custo proprio em save_ms).
+  if (im.r50_pipe_save_pending) {
+    im.r50_pipe_save_pending = false;
+    im.r50_pipe_cache_save("periodic16");
+  }
   // --- uploads
   // UBO: c[512] (VS+PS) sempre; +160 B de bool_loop[40] (offset 8192) quando
   // algum shader do draw usa b#/i# (v194 wiring — sem isso b#/i# liam
@@ -2875,7 +3445,48 @@ bool VulkanDrawRenderer::record_draw_impl(
                      res, ubo_buf, error))
       return false;
     uint8_t* dst = static_cast<uint8_t*>(ubo_buf.mapped);
-    std::memcpy(dst, draw.alu_constants, sizeof(draw.alu_constants));
+    // r51b UBO sparse: escreve so os vec4 que VS/PS leem
+    // (alu_const_used do translator; dinamico = banco inteiro do
+    // stage) em runs consecutivos. Mesma premissa do fill r44c no
+    // backend: slot nao usado nao e lido pelo shader (stale no
+    // scratch e irrelevante). Censo r50: ~18 vec4 usados/draw de
+    // 512 (const_used_vec4 2,49M/~138k prepare) = 288B vs 8KB.
+    // >384 vec4 usados = memcpy cheio (runs nao compensam).
+    // Rollback F1_R51_UBO_SPARSE=0 = memcpy legado exato.
+    bool r51_sparse_done = false;
+    if (Impl::r51_ubo_sparse_on()) {
+      uint64_t used[8]{};
+      uint32_t used_n = 0;
+      for (int w = 0; w < 4; ++w) {
+        used[w] = draw.vertex_shader.alu_const_dynamic
+                      ? ~0ull : draw.vertex_shader.alu_const_used[w];
+        used[4 + w] = draw.pixel_shader.alu_const_dynamic
+                          ? ~0ull : draw.pixel_shader.alu_const_used[w];
+        used_n += uint32_t(__builtin_popcountll(used[w]) +
+                           __builtin_popcountll(used[4 + w]));
+      }
+      if (used_n <= 384) {
+        for (uint32_t w = 0; w < 8; ++w) {
+          uint64_t bits = used[w];
+          while (bits) {
+            const uint32_t first = uint32_t(__builtin_ctzll(bits));
+            uint32_t run = 1;
+            while (first + run < 64 && (bits >> (first + run)) & 1ull)
+              ++run;
+            const uint32_t slot = w * 64 + first;
+            std::memcpy(dst + slot * 16,
+                        &draw.alu_constants[slot], run * 16);
+            bits &= ~(((run == 64) ? ~0ull : ((1ull << run) - 1)) << first);
+          }
+        }
+        r51_sparse_done = true;
+        if (rt0) { im.r51_ubo_vec4 += used_n; ++im.r51_ubo_sparse_n; }
+      }
+    }
+    if (!r51_sparse_done) {
+      std::memcpy(dst, draw.alu_constants, sizeof(draw.alu_constants));
+      if (rt0) ++im.r51_ubo_full;
+    }
     if (uses_bool_loop)
       std::memcpy(dst + sizeof(draw.alu_constants),
                   draw.bool_loop_constants.data(),
@@ -2892,15 +3503,35 @@ bool VulkanDrawRenderer::record_draw_impl(
                      ubo_data.data(), res, ubo_buf, error))
       return false;
   }
+  const int64_t r49_tu1 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) { im.r49_ubo_ns += uint64_t(r49_tu1 - rt2); im.r49_ubo_B += ubo_size; }
   std::vector<Impl::SubAlloc> vertex_buffers;
   for (size_t loc = 0; loc < vertex_data->size(); ++loc) {
     Impl::SubAlloc buf;
     const auto& data = (*vertex_data)[loc];
-    if (!im.suballoc(data.size() * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                     data.data(), res, buf, error))
+    // r51b: buffer persistente por vertex_key (fora de rect list,
+    // que expande vertex_data e invalida a chave).
+    const uint64_t r51_key =
+        (Impl::r51_vtxidx_on() && draw.packet.prim_type != 8 &&
+         loc < draw.vertex_keys.size())
+            ? draw.vertex_keys[loc] : 0;
+    VkBuffer r51_cached = VK_NULL_HANDLE;
+    if (r51_key && !data.empty())
+      r51_cached = im.r51_buf_get(r51_key ^ 0x52353156ull,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                  data.data(), data.size() * 16, false);
+    if (r51_cached) {
+      buf = {r51_cached, 0, nullptr};
+    } else if (!im.suballoc(data.size() * 16,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                            data.data(), res, buf, error)) {
       return false;
+    }
     vertex_buffers.push_back(buf);
   }
+  const int64_t r49_tu2 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) { im.r49_vtxup_ns += uint64_t(r49_tu2 - r49_tu1);
+    for (const auto& d : *vertex_data) im.r49_vtx_B += d.size()*16; }
   std::vector<Impl::SubAlloc> ssbo_buffers;
   std::vector<uint8_t> ssbo_persistent;  // r41, paralelo a ssbo_buffers
   std::vector<VkDeviceSize> ssbo_sizes;
@@ -2932,8 +3563,10 @@ bool VulkanDrawRenderer::record_draw_impl(
                   (uint64_t(src.size_dwords) << 2) |
                   uint64_t(uint32_t(src.endian) & 3))
                : uint64_t(reinterpret_cast<uintptr_t>(data_ptr.get()));
+      if (rt0) ++im.r49_ssbo_slots;
       auto it = uploaded.find(key);
       if (it == uploaded.end()) {
+        const int64_t r49_ts0 = Impl::diag_timing() ? Impl::now_ns() : 0;
         Impl::SubAlloc buf;
         const uint64_t content_key =
             i < draw.ssbo_keys.size() ? draw.ssbo_keys[i] : 0;
@@ -2942,7 +3575,7 @@ bool VulkanDrawRenderer::record_draw_impl(
           const VkBuffer cached = im.ssbo_cache_get(
               content_key, data_ptr->data(), size_dw * 4ull,
               cache_error);
-          if (cached) buf = {cached, 0, nullptr};
+          if (cached) { buf = {cached, 0, nullptr}; ++im.r49_ssbo_cache_hit; }
         }
         if (buf.buf) {
           // hit/admissao no cache persistente: sem upload
@@ -2959,7 +3592,14 @@ bool VulkanDrawRenderer::record_draw_impl(
             error = "vfetch SSBO lazy sem reader injetado";
             return false;
           }
-          if (!im.suballoc(size_dw * 4ull,
+          // r50a: buffer persistente por (chave,slot), 1 update por
+          // epoch; nullptr = fallback scratch legado abaixo.
+          Impl::LazySsbo* r50_lazy = nullptr;
+          if (Impl::r50_lazy_persist())
+            r50_lazy = im.lazy_persist_get(key, im.active_slot,
+                                           size_dw * 4ull);
+          if (!r50_lazy &&
+              !im.suballoc(size_dw * 4ull,
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nullptr,
                            res, buf, error))
             return false;
@@ -2972,23 +3612,52 @@ bool VulkanDrawRenderer::record_draw_impl(
           static thread_local std::vector<uint32_t> staging;
           constexpr uint32_t kChunkDw = 65536;  // 256KB
           if (staging.size() < kChunkDw) staging.resize(kChunkDw);
-          uint8_t* dst = static_cast<uint8_t*>(buf.mapped);
-          for (uint32_t done = 0; done < size_dw;) {
-            const uint32_t n = std::min(kChunkDw, size_dw - done);
+          uint8_t* dst = r50_lazy
+              ? static_cast<uint8_t*>(r50_lazy->mapped)
+              : static_cast<uint8_t*>(buf.mapped);
+          if (r50_lazy && src.endian == Endian::kNone) {
+            // Sem endian: leitura direta no mapped (1 copia).
             if (!im.ssbo_reader(
-                    (src.guest_address + done * 4u) & 0x1FFFFFFFu,
+                    src.guest_address & 0x1FFFFFFFu,
                     std::span<std::byte>(
-                        reinterpret_cast<std::byte*>(staging.data()),
-                        n * 4ull))) {
+                        reinterpret_cast<std::byte*>(dst),
+                        size_dw * 4ull))) {
               error = "vfetch SSBO: leitura guest fora de range (addr=0x" +
                       std::to_string(src.guest_address) + ")";
               return false;
             }
-            if (src.endian != Endian::kNone)
-              for (uint32_t d = 0; d < n; ++d)
-                staging[d] = gpu_swap32(staging[d], src.endian);
-            std::memcpy(dst + done * 4ull, staging.data(), n * 4ull);
-            done += n;
+          } else {
+            for (uint32_t done = 0; done < size_dw;) {
+              const uint32_t n = std::min(kChunkDw, size_dw - done);
+              if (!im.ssbo_reader(
+                      (src.guest_address + done * 4u) & 0x1FFFFFFFu,
+                      std::span<std::byte>(
+                          reinterpret_cast<std::byte*>(staging.data()),
+                          n * 4ull))) {
+                error = "vfetch SSBO: leitura guest fora de range (addr=0x" +
+                        std::to_string(src.guest_address) + ")";
+                return false;
+              }
+              if (src.endian != Endian::kNone) {
+                if (Impl::r50_swap_fast()) {
+                  Impl::r50_swap_dwords(staging.data(), n, src.endian);
+                  if (rt0) { ++im.r50_swap_fast_n;
+                             im.r50_swap_fast_B += n * 4ull; }
+                } else {
+                  for (uint32_t d = 0; d < n; ++d)
+                    staging[d] = gpu_swap32(staging[d], src.endian);
+                }
+              }
+              std::memcpy(dst + done * 4ull, staging.data(), n * 4ull);
+              done += n;
+            }
+          }
+          if (r50_lazy) {
+            r50_lazy->epoch_used =
+                im.slot_epoch[im.active_slot & 7u];
+            buf = {r50_lazy->buffer, 0, nullptr};  // persistente r41
+            if (rt0) { ++im.r50_lazy_persist_n;
+                       im.r50_lazy_persist_B += size_dw * 4ull; }
           }
         } else {
           // Scratch desligado (A/B legado): snapshot temporario.
@@ -3015,20 +3684,54 @@ bool VulkanDrawRenderer::record_draw_impl(
         const bool persistent = buf.buf && !buf.mapped &&
                                 Impl::scratch_on();
         it = uploaded.emplace(key, UploadedSsbo{buf, persistent}).first;
+        if (rt0) { const uint64_t r49_el = uint64_t(Impl::now_ns()-r49_ts0);
+          if (lazy) { im.r49_ssbo_lazy_ns += r49_el; ++im.r49_ssbo_lazy_n; im.r49_ssbo_lazy_B += size_dw*4ull; }
+          else if (persistent) { im.r49_ssbo_cache_ns += r49_el; ++im.r49_ssbo_cache_n; }
+          else { im.r49_ssbo_copy_ns += r49_el; ++im.r49_ssbo_copy_n; im.r49_ssbo_copy_B += size_dw*4ull; }
+          if (lazy) { const uint64_t lk=(uint64_t(src.guest_address)<<32)|size_dw;
+            if (im.r49_lazy_seen[lk]++) ++im.r49_lazy_repeat; }
+          else if (content_key) { if (im.r49_ssbo_keys_seen[content_key]++) ++im.r49_copy_repeat; } }
       }
       ssbo_buffers.push_back(it->second.buf);
       ssbo_persistent.push_back(it->second.persistent ? 1 : 0);
       ssbo_sizes.push_back(size_dw * 4ull);
     }
   }
+  const int64_t r49_tu3 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) { im.r49_ssboup_ns += uint64_t(r49_tu3 - r49_tu2);
+    for (auto s : ssbo_sizes) im.r49_ssbo_B += s; }
   Impl::SubAlloc index_buf;
-  if (!indices.empty() &&
-      !im.suballoc(indices.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                   indices.data(), res, index_buf, error))
-    return false;
+  {
+    // r51b: index_key so vale se indices expandidos == decodificados
+    // (sem quad list prim13, sem rect prim8, sem reescrita restart).
+    const uint32_t r51_reset = st.raster.multi_prim_ib_enable
+                                   ? st.multi_prim_reset_index
+                                   : UINT32_MAX;
+    const bool r51_idx_ok =
+        Impl::r51_vtxidx_on() && draw.index_key &&
+        draw.packet.source_select == 0 && draw.packet.prim_type != 8 &&
+        draw.packet.prim_type != 13 &&
+        !(restart && r51_reset != UINT32_MAX) &&
+        indices.size() == draw.indices.size() && !indices.empty();
+    VkBuffer r51_cached = VK_NULL_HANDLE;
+    if (r51_idx_ok)
+      r51_cached = im.r51_buf_get(draw.index_key ^ 0x52353149ull,
+                                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                  indices.data(), indices.size() * 4, true);
+    if (r51_cached) {
+      index_buf = {r51_cached, 0, nullptr};
+    } else if (!indices.empty() &&
+               !im.suballoc(indices.size() * 4,
+                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                            indices.data(), res, index_buf, error)) {
+      return false;
+    }
+  }
 
   const int64_t rt3 = Impl::diag_timing() ? Impl::now_ns() : 0;
-  if (rt0) im.rt_upload_ns += uint64_t(rt3 - rt2);
+  if (rt0) { im.rt_upload_ns += uint64_t(rt3 - rt2);
+    im.r49_idxup_ns += uint64_t(rt3 - r49_tu3);
+    im.r49_idx_B += indices.size()*4; }
   // persistent (r41): view/sampler de cache/alias/stash (handle
   // estavel entre draws); upload por draw = volatil (res destroi).
   struct TexRes {
@@ -3067,6 +3770,7 @@ bool VulkanDrawRenderer::record_draw_impl(
         im.r45_tex_maybe_log();
       }
     } r45_guard{im, r45_t0, r45_path, r45_bytes};
+    if (rt0) ++im.r49_tex_n;
     if (tex.host_alias_key) r45_path = Impl::kTexAlias;
     // Rodada31 frente A: textura alias de resolve. Copia pendente
     // gravada aqui (apos os draws anteriores do batch, antes do
@@ -3206,6 +3910,7 @@ bool VulkanDrawRenderer::record_draw_impl(
       }
       tex_res.push_back({vit->second.view, vit->second.sampler, tex.binding,
                          true});
+      if (rt0) im.r49_tex_cache_ns += uint64_t(Impl::now_ns()-r45_t0);
       continue;
     }
     // Rodada33 frente B: textura do stash de resolve. Imagem
@@ -3224,10 +3929,16 @@ bool VulkanDrawRenderer::record_draw_impl(
                 std::to_string(tex.stash_key);
         return false;
       }
+      const bool stash_rb_fallback =
+          tex.stash_rb_swapped && !im.bgra_sampled_ok();
+      const VkFormat stash_format =
+          (tex.stash_rb_swapped && !stash_rb_fallback)
+              ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
       auto sit = im.stash_images.find(tex.stash_key);
       if (sit != im.stash_images.end() &&
           (sit->second.width != tex.constant.width ||
-           sit->second.height != tex.constant.height)) {
+           sit->second.height != tex.constant.height ||
+           sit->second.format != stash_format)) {
         std::fprintf(stderr,
                      "R32B_STASH_RECREATE dest=0x%08x %ux%u -> %ux%u\n",
                      tex.stash_key, sit->second.width, sit->second.height,
@@ -3248,10 +3959,11 @@ bool VulkanDrawRenderer::record_draw_impl(
           Impl::StashImage entry;
           entry.width = tex.constant.width;
           entry.height = tex.constant.height;
+          entry.format = stash_format;
           entry.bytes = bytes;
           VkImageView dummy = VK_NULL_HANDLE;
           if (!im.make_image(entry.width, entry.height,
-                             VK_FORMAT_R8G8B8A8_UNORM,
+                             stash_format,
                              VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, entry.image,
@@ -3335,14 +4047,18 @@ bool VulkanDrawRenderer::record_draw_impl(
             (uint64_t(tex.constant.min_filter & 1) << 10) |
             (uint64_t(tex.constant.clamp[0] & 7) << 7) |
             (uint64_t(tex.constant.clamp[1] & 7) << 4) |
-            (uint64_t(tex.constant.clamp[2] & 7) << 1);
+            (uint64_t(tex.constant.clamp[2] & 7) << 1) |
+            (tex.stash_rb_swapped ? 1ull : 0ull);  // r48 fallback swizzle
+        const bool rb_fallback = stash_rb_fallback;
         auto vit = e.views.find(vkey);
         if (vit == e.views.end()) {
           auto swz = [&](uint32_t comp) {
             switch ((tex.constant.swizzle >> (3 * comp)) & 7) {
-              case 0: return VK_COMPONENT_SWIZZLE_R;
+              case 0: return rb_fallback ? VK_COMPONENT_SWIZZLE_B
+                                          : VK_COMPONENT_SWIZZLE_R;
               case 1: return VK_COMPONENT_SWIZZLE_G;
-              case 2: return VK_COMPONENT_SWIZZLE_B;
+              case 2: return rb_fallback ? VK_COMPONENT_SWIZZLE_R
+                                          : VK_COMPONENT_SWIZZLE_B;
               case 3: return VK_COMPONENT_SWIZZLE_A;
               case 4: return VK_COMPONENT_SWIZZLE_ZERO;
               default: return VK_COMPONENT_SWIZZLE_ONE;
@@ -3352,7 +4068,7 @@ bool VulkanDrawRenderer::record_draw_impl(
               VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
           vinfo.image = e.image;
           vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-          vinfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+          vinfo.format = e.format;  // r48
           vinfo.components = {swz(0), swz(1), swz(2), swz(3)};
           vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
           VkImageView view;
@@ -3382,6 +4098,7 @@ bool VulkanDrawRenderer::record_draw_impl(
         }
         tex_res.push_back({vit->second.view, vit->second.sampler,
                            tex.binding, true});
+        if (rt0) { im.r49_tex_stash_ns += uint64_t(Impl::now_ns()-r45_t0); ++im.r49_tex_stash_n; }
         continue;
       }
     }
@@ -3411,6 +4128,7 @@ bool VulkanDrawRenderer::record_draw_impl(
       mix(tex.constant.mag_filter | (tex.constant.min_filter << 2) |
           (tex.constant.mip_filter << 4) | (tex.constant.mip_min << 6) |
           (tex.constant.mip_max << 10));
+      mix(tex.stash_rb_swapped ? 0x5242ull : 0ull);  // r48 ordem R/B
       mix(tex.constant.sign[0] | (tex.constant.sign[1] << 2) |
           (tex.constant.sign[2] << 4) | (tex.constant.sign[3] << 6));
     }
@@ -3428,6 +4146,7 @@ bool VulkanDrawRenderer::record_draw_impl(
         tex_res.push_back({it->second.view, it->second.sampler, tex.binding,
                            true});
         im.tex_cache_maybe_log();
+        if (rt0) { im.r49_tex_cache_ns += uint64_t(Impl::now_ns()-r45_t0); ++im.r49_tex_cache_hit; }
         continue;
       }
       if (im.tex_seen.size() > 4096) im.tex_seen.clear();
@@ -3542,8 +4261,13 @@ bool VulkanDrawRenderer::record_draw_impl(
     VkImage image;
     VkDeviceMemory mem;
     VkImageView view;
+    const bool rb_fallback =
+        tex.stash_key && tex.stash_rb_swapped && !im.bgra_sampled_ok();
+    const VkFormat upload_format =
+        (tex.stash_key && tex.stash_rb_swapped && !rb_fallback)
+            ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
     if (!im.make_image(tex.constant.width, tex.constant.height,
-                       VK_FORMAT_R8G8B8A8_UNORM,
+                       upload_format,
                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, image, mem, view,
                        VK_IMAGE_ASPECT_COLOR_BIT, error, level_count))
@@ -3556,9 +4280,11 @@ bool VulkanDrawRenderer::record_draw_impl(
     vkDestroyImageView(im.device, view, nullptr);
     auto swz = [&](uint32_t comp) {
       switch ((tex.constant.swizzle >> (3 * comp)) & 7) {
-        case 0: return VK_COMPONENT_SWIZZLE_R;
+        case 0: return rb_fallback ? VK_COMPONENT_SWIZZLE_B
+                                    : VK_COMPONENT_SWIZZLE_R;
         case 1: return VK_COMPONENT_SWIZZLE_G;
-        case 2: return VK_COMPONENT_SWIZZLE_B;
+        case 2: return rb_fallback ? VK_COMPONENT_SWIZZLE_R
+                                    : VK_COMPONENT_SWIZZLE_B;
         case 3: return VK_COMPONENT_SWIZZLE_A;
         case 4: return VK_COMPONENT_SWIZZLE_ZERO;
         default: return VK_COMPONENT_SWIZZLE_ONE;
@@ -3567,7 +4293,7 @@ bool VulkanDrawRenderer::record_draw_impl(
     VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vinfo.image = image;
     vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vinfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vinfo.format = upload_format;  // r48
     vinfo.components = {swz(0), swz(1), swz(2), swz(3)};
     vinfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, level_count, 0, 1};
     if (!vk_ok(vkCreateImageView(im.device, &vinfo, nullptr, &view),
@@ -3686,6 +4412,8 @@ bool VulkanDrawRenderer::record_draw_impl(
     }
     tex_res.push_back({view, sampler, tex.binding, admit_to_cache});
     im.tex_cache_maybe_log();
+    if (rt0) { im.r49_tex_upload_ns += uint64_t(Impl::now_ns()-r45_t0);
+      ++im.r49_tex_vol; im.r49_tex_vol_B += uint64_t(tex.constant.width)*tex.constant.height*4; }
   }
   const int64_t rt4 = Impl::diag_timing() ? Impl::now_ns() : 0;
   if (rt0) im.rt_tex_ns += uint64_t(rt4 - rt3);
@@ -3751,6 +4479,8 @@ bool VulkanDrawRenderer::record_draw_impl(
     }
   }
   // Rodada40: arrays de pilha (tex<=32, ssbo<=64) sem alloc por draw.
+  const int64_t r49_td1 = Impl::diag_timing() ? Impl::now_ns() : 0;
+  if (rt0) im.r49_desc_key_ns += uint64_t(r49_td1 - rt4);
   auto write_set = [&](VkDescriptorSet dst) {
     VkDescriptorBufferInfo ubo_info{
         ubo_buf.buf, desc_dyn ? VkDeviceSize(0) : ubo_buf.off, ubo_size};
@@ -3917,7 +4647,8 @@ bool VulkanDrawRenderer::record_draw_impl(
         (unsigned long long)im.desc_invalidations);
 
   const int64_t rt5 = Impl::diag_timing() ? Impl::now_ns() : 0;
-  if (rt0) im.rt_desc_ns += uint64_t(rt5 - rt4);
+  if (rt0) { im.rt_desc_ns += uint64_t(rt5 - rt4);
+    im.r49_desc_write_ns += uint64_t(rt5 - r49_td1); }
   // --- render pass + draw
   std::array<VkClearValue, 5> clears{};
   for (uint32_t i = 0; i < attachment_count; ++i)
@@ -4029,6 +4760,95 @@ bool VulkanDrawRenderer::record_draw_impl(
           (unsigned long long)(im.rt_tex_ns / 1000000),
           (unsigned long long)(im.rt_desc_ns / 1000000),
           (unsigned long long)(im.rt_cmd_ns / 1000000));
+      if (im.draw_counter % 6000 == 0) std::fprintf(stderr,
+        "R49_RECORD_SUB draws=%llu module_ms=%llu/%llu layout_ms=%llu/%llu pipekey_ms=%llu pipecreate_ms=%llu/%llu "
+        "ubo_ms=%llu/%lluMB vtxup_ms=%llu/%lluMB ssboup_ms=%llu/%lluMB/%llu idxup_ms=%llu/%lluMB "
+        "tex_n=%llu tex_stash_ms=%llu/%llu tex_cache_ms=%llu/%llu tex_upload_ms=%llu/%llu/%lluMB "
+        "ssbo_cache_ms=%llu/%llu ssbo_lazy_ms=%llu/%llu/%lluMB ssbo_copy_ms=%llu/%llu/%lluMB slots=%llu desc_key_ms=%llu desc_write_ms=%llu vkssbo[hit=%llu admit=%llu evict=%llu entries=%zu MB=%llu] distinct_key=%zu copy_repeat=%llu distinct_lazy=%zu lazy_repeat=%llu "
+          "r50_lazy[persist=%llu/%lluMB epoch_repeat=%llu first_skip=%llu fallback=%llu admit=%llu evict=%llu entries=%zu MB=%llu swap_fast=%llu/%lluMB] r50pipe[state=%d saves=%llu save_ms=%llu loaded_KB=%llu saved_KB=%llu]\n",
+        (unsigned long long)im.draw_counter,
+        (unsigned long long)(im.r49_module_ns/1000000),(unsigned long long)im.r49_module_miss,
+        (unsigned long long)(im.r49_layout_ns/1000000),(unsigned long long)im.r49_layout_miss,
+        (unsigned long long)(im.r49_pipekey_ns/1000000),
+        (unsigned long long)(im.r49_pipecreate_ns/1000000),(unsigned long long)im.r49_pipe_miss,
+        (unsigned long long)(im.r49_ubo_ns/1000000),(unsigned long long)(im.r49_ubo_B/1048576),
+        (unsigned long long)(im.r49_vtxup_ns/1000000),(unsigned long long)(im.r49_vtx_B/1048576),
+        (unsigned long long)(im.r49_ssboup_ns/1000000),(unsigned long long)(im.r49_ssbo_B/1048576),
+        (unsigned long long)im.r49_ssbo_cache_hit,
+        (unsigned long long)(im.r49_idxup_ns/1000000),(unsigned long long)(im.r49_idx_B/1048576),
+        (unsigned long long)im.r49_tex_n,
+        (unsigned long long)(im.r49_tex_stash_ns/1000000),(unsigned long long)im.r49_tex_stash_n,
+        (unsigned long long)(im.r49_tex_cache_ns/1000000),(unsigned long long)im.r49_tex_cache_hit,
+        (unsigned long long)(im.r49_tex_upload_ns/1000000),(unsigned long long)im.r49_tex_vol,
+        (unsigned long long)(im.r49_tex_vol_B/1048576),
+        (unsigned long long)(im.r49_ssbo_cache_ns/1000000),(unsigned long long)im.r49_ssbo_cache_n,
+        (unsigned long long)(im.r49_ssbo_lazy_ns/1000000),(unsigned long long)im.r49_ssbo_lazy_n,
+        (unsigned long long)(im.r49_ssbo_lazy_B/1048576),
+        (unsigned long long)(im.r49_ssbo_copy_ns/1000000),(unsigned long long)im.r49_ssbo_copy_n,
+        (unsigned long long)(im.r49_ssbo_copy_B/1048576),
+        (unsigned long long)im.r49_ssbo_slots,
+        (unsigned long long)(im.r49_desc_key_ns/1000000),
+        (unsigned long long)(im.r49_desc_write_ns/1000000),
+        (unsigned long long)im.vk_ssbo_hit,(unsigned long long)im.vk_ssbo_admit,
+        (unsigned long long)im.vk_ssbo_evict, im.ssbo_cache.size(),
+        (unsigned long long)(im.ssbo_cache_bytes/1048576),
+        im.r49_ssbo_keys_seen.size(), (unsigned long long)im.r49_copy_repeat,
+        im.r49_lazy_seen.size(), (unsigned long long)im.r49_lazy_repeat,
+          (unsigned long long)im.r50_lazy_persist_n,
+          (unsigned long long)(im.r50_lazy_persist_B/1048576),
+          (unsigned long long)im.r50_lazy_epoch_repeat,
+          (unsigned long long)im.r50_lazy_first_skip,
+          (unsigned long long)im.r50_lazy_fallback,
+          (unsigned long long)im.r50_lazy_admit,
+          (unsigned long long)im.r50_lazy_evict, im.lazy_ssbo.size(),
+          (unsigned long long)(im.lazy_ssbo_bytes/1048576),
+          (unsigned long long)im.r50_swap_fast_n,
+          (unsigned long long)(im.r50_swap_fast_B/1048576),
+          im.r50_pipe_state, (unsigned long long)im.r50_pipe_saves,
+          (unsigned long long)(im.r50_pipe_save_ns / 1000000),
+          (unsigned long long)(im.r50_pipe_loaded_B / 1024),
+          (unsigned long long)(im.r50_pipe_saved_B / 1024));
+      // r51b census upload evitado + RSS caps (bytes residentes dos
+      // caches/scratch do renderer; tetos: tex 192/128MB env,
+      // stash 256/64MB env, vkssbo 256/64MB, lazy 512/64MB env,
+      // r51 vtxidx 256/16MB env, scratch 8 slots sem teto proprio
+      // alem do maior batch — cap so cresce, nunca encolhe).
+      if (im.draw_counter % 6000 == 0) {
+        uint64_t scratch_cap = 0, scratch_cursor_max = 0;
+        for (const auto& sl : im.scratch_slots) {
+          scratch_cap += sl.cap;
+          scratch_cursor_max = std::max<uint64_t>(scratch_cursor_max,
+                                                  sl.cursor);
+        }
+        std::fprintf(stderr,
+          "R51_RECORD draws=%llu vtx[hit=%llu admit=%llu bypass=%llu] "
+          "idx[hit=%llu admit=%llu bypass=%llu] evict=%llu "
+          "saved_MB=%llu copied_MB=%llu entries=%zu MB=%llu "
+          "ubo[sparse=%llu vec4=%llu full=%llu] "
+          "rss_caps[scratch_MB=%llu tex_MB=%llu vkssbo_MB=%llu "
+          "lazy_MB=%llu stash_MB=%llu r51_MB=%llu]\n",
+          (unsigned long long)im.draw_counter,
+          (unsigned long long)im.r51_vtx_hit,
+          (unsigned long long)im.r51_vtx_admit,
+          (unsigned long long)im.r51_vtx_bypass,
+          (unsigned long long)im.r51_idx_hit,
+          (unsigned long long)im.r51_idx_admit,
+          (unsigned long long)im.r51_idx_bypass,
+          (unsigned long long)im.r51_buf_evict,
+          (unsigned long long)(im.r51_saved_B >> 20),
+          (unsigned long long)(im.r51_copied_B >> 20),
+          im.r51_buf_cache.size(),
+          (unsigned long long)(im.r51_buf_bytes >> 20),
+          (unsigned long long)im.r51_ubo_sparse_n,
+          (unsigned long long)im.r51_ubo_vec4,
+          (unsigned long long)im.r51_ubo_full,
+          (unsigned long long)(scratch_cap >> 20),
+          (unsigned long long)(im.tex_cache_bytes >> 20),
+          (unsigned long long)(im.ssbo_cache_bytes >> 20),
+          (unsigned long long)(im.lazy_ssbo_bytes >> 20),
+          (unsigned long long)(im.stash_image_bytes >> 20),
+          (unsigned long long)(im.r51_buf_bytes >> 20));
+      }
   }
   return true;
 }

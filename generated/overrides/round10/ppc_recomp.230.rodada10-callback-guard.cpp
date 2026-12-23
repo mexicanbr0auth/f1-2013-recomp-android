@@ -54,6 +54,7 @@ extern "C" int f1_segment_snapshot_prepare(uint8_t* base, uint32_t seg,
                                            uint32_t* out_queue);
 extern "C" int f1_segment_restore(uint8_t* base, uint32_t seg,
                                   uint32_t pkt);
+extern "C" int f1_segment_restore_full(uint8_t* base, uint32_t seg);
 extern "C" uint32_t ppc_mm_load_u32(uint8_t* base, uint32_t address);
 
 __attribute__((alias("__imp__sub_82B2D108"))) PPC_WEAK_FUNC(sub_82B2D108);
@@ -11524,6 +11525,29 @@ loc_82B31BCC:
 		if (f1_segment_restore(base, f1_rd32(base, ctx.r31.u32 + 84),
 				       ctx.r3.u32))
 			goto loc_82B31BA4;
+		// r48c restart: pkt fora do snapshot / snapshot-zero com
+		// parser mid-batch (segmento limpo no meio do drain):
+		// restaura segmento+closure inteiros e replay desde
+		// seg+4 com estado de entrada (valores observados em
+		// drain fresco: cb/arg/idx/count/data/pend/loop=0,
+		// depth=1). Sem isso zero-end descarta o segmento e o
+		// fence seguinte nunca submete (plateau).
+		{
+			const uint32_t seg = f1_rd32(base, ctx.r31.u32 + 84);
+			if (seg >= 0x10000u &&
+			    f1_segment_restore_full(base, seg)) {
+				const uint32_t st = ctx.r31.u32;
+				auto wr = [&](uint32_t off, uint32_t v) {
+					*reinterpret_cast<uint32_t*>(base + st + off) =
+						__builtin_bswap32(v);
+				};
+				wr(16, 0); wr(20, 0); wr(24, 0); wr(28, 0);
+				wr(32, 0); wr(68, 1); wr(80, 0);
+				wr(372, 0); wr(376, 0);
+				ctx.r3.u64 = seg + 4;
+				goto loc_82B31BA4;
+			}
+		}
 	}
 	if (f1_rd32(base, ctx.r3.u32) == 0 ||
 	    f1_rd32(base, ctx.r3.u32) == 0x0000ffffu) {

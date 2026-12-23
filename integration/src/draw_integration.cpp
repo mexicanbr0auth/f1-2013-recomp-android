@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace f1_integration {
@@ -93,7 +94,28 @@ int64_t now_ns() {
 struct SinkTiming {
     uint64_t record_ns = 0, submit_wait_ns = 0, sink_ns = 0, draws = 0,
              batches = 0;
+    // r47b diag split (sem mudanca de comportamento): onde a worker
+    // espera fence de batch. reuse = slot cheio (backpressure),
+    // drain = drain_async (flush nao-full/scratch/shutdown),
+    // reap = destroy dos DrawResources pos-fence na worker.
+    uint64_t reuse_wait_ns = 0, reuse_n = 0, drain_wait_ns = 0,
+             drain_n = 0, reap_ns = 0, reap_n = 0, reap_res = 0,
+             wait_signaled_n = 0, inflight_sum = 0, drain_calls = 0,
+             drain_scratch_n = 0, drain_flush_n = 0, scratch_skip_n = 0,
+             scratch_bytes_max = 0;
+    uint64_t flush_reason_n[8] = {};
+    // r48b diag-only: sub-motivos do flush async ("full-*") +
+    // histograma de tamanho de batch submetido + flush vazio.
+    uint64_t r48_sub_n[6] = {};      // target,resolve,latch,evict,coalesce,other-full
+    uint64_t r48_sub_draws[6] = {};
+    uint64_t r48_sub_empty[6] = {};
+    uint64_t r48_hist[8] = {};       // 1,2-4,5-8,9-16,17-31,32,33-64,65+
+    uint64_t r48_submit_ns = 0;      // vkEnd+vkQueueSubmit do flush
+    uint64_t evict_retire_n=0, evict_reap_n=0, evict_fallback_n=0, retired_max=0;
+    uint64_t graveyard_n=0, graveyard_max=0, graveyard_reap_n=0;  // full,aux,resolve,latch,dump,readback,grow,other
 };
+// Contexto do wait corrente (worker unica): 0=reuse, 1=drain.
+int& r47b_wait_ctx() { static int ctx = 0; return ctx; }
 SinkTiming& sink_timing() { static SinkTiming t; return t; }
 // Rodada31 frente A: sub-timers do resolve/latch (F1_DIAG_TIMING).
 struct ResolveTiming {
@@ -105,12 +127,268 @@ struct ResolveTiming {
     uint64_t defer_n = 0, defer_wait_ns = 0, defer_complete_n = 0;
     // Rodada45 frente C: resolve coalescido no batch + anel.
     uint64_t coalesce_n = 0, coalesce_ring_max = 0, try_complete_n = 0;
+    // Rodada48 frente A lazy-put: pendentes mortos descartados.
+    uint64_t lazy_drop_n = 0, lazy_drop_px = 0, lazy_forced_n = 0;
+    // Rodada46 frente C: disseccao do latch (complete/flush/record/
+    // fence-wait/dump) + contadores do latch async (anel de present).
+    uint64_t latch_complete_ns = 0, latch_flush_ns = 0,
+             latch_record_ns = 0, latch_wait_ns = 0, latch_dump_ns = 0,
+             latch_reuse_wait_ns = 0, latch_async_n = 0,
+             latch_skip_complete_n = 0, latch_skip_redundant_n = 0,
+             latch_draws_sum = 0, latch_pending_sum = 0,
+             latch_inflight_sum = 0;
 };
 ResolveTiming& resolve_timing() { static ResolveTiming t; return t; }
+// Rodada49 frente A (integrador r49, default ON, rollback =0): coalesce
+// SELETIVO do resolve no batch aberto + semantica lazy r48 (drop do
+// morto, keep em latch/dump/aux-evict, completion so no fetch
+// sobreposto/anel cheio/shutdown). So coalesce dest nunca amostrado
+// apos resolve (dead>=2, sampled==0; F1_R49_SEL_MODE=0/2 = variantes
+// frouxas medidas piores) ou gap resolve->fetch sempre >
+// F1_R49_SEL_GAP draws (default 24). Dest amostrado cedo segue lazy r48 (flush+submit
+// separado: GPU comeca ja, fence pronta no fetch; coalesce r45 em
+// todos movia a espera p/ prepare, defer_wait 28s). Rollback =
+// F1_R49_COALESCE_SEL=0 (censo F1_R49_CENSUS=1 mede would-be nos dois
+// bracos com o mesmo overhead). Sem thread de completion/mutex no
+// stash: put consumido e ~290ms/90s r48 e o decoded e mutado in-place
+// enquanto o record copia p/ staging; mutex teria que cobrir
+// lookup+copia do record, contencao na worker pelo mesmo custo.
+bool r49_sel_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R49_COALESCE_SEL");
+        return !e || std::strcmp(e, "0") != 0;  // default ON r49int
+    }();
+    return on;
+}
+bool r49_census_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R49_CENSUS");
+        return r49_sel_on() || (e && std::strcmp(e, "0") != 0);
+    }();
+    return on;
+}
+uint64_t r49_gap_thresh() {
+    static const uint64_t v = [] {
+        const char* e = std::getenv("F1_R49_SEL_GAP");
+        long x = e ? std::atol(e) : 24;
+        return uint64_t(x < 0 ? 0 : x);
+    }();
+    return v;
+}
+struct R49Hist {
+    uint64_t resolves = 0, dead = 0, sampled = 0;
+    uint64_t min_gap = UINT64_MAX, last_gap = 0;
+    bool pending = false, pending_coalesced = false;
+    uint64_t pending_draw = 0;
+    int32_t px = 0, py = 0;
+    uint32_t pw = 0, ph = 0;
+};
+struct R49State {
+    std::unordered_map<uint32_t, R49Hist> hist;
+    uint64_t would_coalesce = 0, would_lazy = 0, coalesced = 0;
+    uint64_t coalesced_dead = 0, coalesced_sampled = 0;
+    uint64_t coalesced_sampled_early = 0, lazy_sampled_early = 0;
+    uint64_t fetch_exact = 0, forced_oldest = 0;
+    uint64_t resolves_total = 0, wait_coal_ns = 0, wait_lazy_ns = 0;
+    // Anel: entrada coalescida descartada so reusa apos a fence do
+    // slot do batch (a fence propria da entrada e do uso lazy antigo
+    // e pode estar sinalizada com a copia ainda no batch aberto).
+    int32_t ring_slot[32];
+    uint64_t ring_seq[32] = {};
+    bool ring_open[32] = {};
+    bool ring_coalesced[32] = {};
+    R49State() { for (auto& v : ring_slot) v = -1; }
+};
+R49State& r49() { static R49State st; return st; }
+// Registra o resolve writeback e decide (censo nos dois bracos).
+bool r49_decide(uint32_t dest, int32_t x, int32_t y, uint32_t w,
+                uint32_t h, uint64_t draw_now) {
+    if (!r49_census_on()) return false;
+    R49Hist& hh = r49().hist[dest];
+    if (hh.pending) {
+        const bool overlap = hh.px < x + int32_t(w) &&
+                             x < hh.px + int32_t(hh.pw) &&
+                             hh.py < y + int32_t(h) &&
+                             y < hh.py + int32_t(hh.ph);
+        if (overlap) {
+            ++hh.dead;
+            if (hh.pending_coalesced) ++r49().coalesced_dead;
+            hh.pending = false;
+        }
+    }
+    const uint64_t outcomes = hh.dead + hh.sampled;
+    static const int mode = [] {
+        const char* e = std::getenv("F1_R49_SEL_MODE");
+        return e ? std::atoi(e) : 1;
+    }();
+    // mode1 (default): dest nunca amostrado apos resolve (dead>=2,
+    // sampled==0) ou gap sempre tardio. mode0: dead>=sampled (frouxo,
+    // medido defer_wait alto). mode2: dead>=4*sampled, outcomes>=8.
+    const bool predict =
+        mode == 0
+            ? (outcomes >= 2 &&
+               (hh.dead >= hh.sampled ||
+                (hh.sampled > 0 && hh.min_gap > r49_gap_thresh())))
+        : mode == 2
+            ? (outcomes >= 8 &&
+               (hh.dead >= 4 * hh.sampled ||
+                (hh.sampled > 0 && hh.min_gap > r49_gap_thresh())))
+            : ((hh.dead >= 2 && hh.sampled == 0) ||
+               (hh.sampled >= 2 && hh.min_gap > r49_gap_thresh()));
+    // Warmup: defer_wait medido todo nos primeiros 600 resolves
+    // (boot/shader compile/contencao); coalesce so depois disso.
+    static const uint64_t warmup = [] {
+        const char* e = std::getenv("F1_R49_SEL_WARMUP");
+        long v = e ? std::atol(e) : 600;
+        return uint64_t(v < 0 ? 0 : v);
+    }();
+    const bool predict_warm = predict && r49().resolves_total >= warmup;
+    ++r49().resolves_total;
+    if (predict_warm) ++r49().would_coalesce; else ++r49().would_lazy;
+    ++hh.resolves;
+    hh.pending = true;
+    hh.pending_coalesced = predict_warm && r49_sel_on();
+    hh.pending_draw = draw_now;
+    hh.px = x; hh.py = y; hh.pw = w; hh.ph = h;
+    return predict_warm;
+}
+void r49_on_fetch(uint32_t base, uint64_t draw_now) {
+    if (!r49_census_on()) return;
+    auto it = r49().hist.find(base);
+    if (it == r49().hist.end() || !it->second.pending) return;
+    R49Hist& hh = it->second;
+    ++r49().fetch_exact;
+    const uint64_t gap =
+        draw_now >= hh.pending_draw ? draw_now - hh.pending_draw : 0;
+    ++hh.sampled;
+    hh.last_gap = gap;
+    if (gap < hh.min_gap) hh.min_gap = gap;
+    if (hh.pending_coalesced) {
+        ++r49().coalesced_sampled;
+        if (gap <= r49_gap_thresh()) ++r49().coalesced_sampled_early;
+    } else if (gap <= r49_gap_thresh()) {
+        ++r49().lazy_sampled_early;
+    }
+    hh.pending = false;
+}
+// Rodada46 frente C: latch async PROMOVIDO default ON no integrador
+// r46 (rollback F1_R46_LATCH_ASYNC=0 = legado sincrono). O latch legado submete a
+// copia fullscreen RT0->present e ESPERA a fence na worker: a espera
+// drena toda a fila (batches async em voo + copia), ~10,8ms/latch no
+// nodump90 r45 (5307ms/490), sem copia CPU nem readback (dump/diag
+// pink desligados). Async: anel de F1_R46_LATCH_RING imagens de
+// present (default 3, 2..4), cada slot com cmd/fence proprios (o
+// sync cmd/fence_ sao reusados pelo resolve/dump sem esperar); a
+// copia entra na mesma queue depois dos draws e antes dos draws
+// seguintes (ordem de submit + dep externa do RP com TRANSFER_READ
+// cobre copia->proximo draw; barreira do slot cobre present
+// blit/shader -> sobrescrita). Publica sem esperar; a fence do slot
+// so e esperada no reuso (ring-1 frames depois) ou antes de dump.
+// Host present segura shared.mutex so no record+submit, por isso o
+// anel (sobrescrever a imagem publicada com blit em voo seria race).
+// F1_R46_LATCH_SKIP_COMPLETE=0 volta a completar o resolve pendente
+// no latch (default async pula: completion segue no fetch-hook/
+// next-resolve/evict/dump/shutdown, latch nao le o dest do resolve).
+bool r46_latch_async_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R46_LATCH_ASYNC");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+uint32_t r46_latch_ring() {
+    static const uint32_t ring = [] {
+        const char* e = std::getenv("F1_R46_LATCH_RING");
+        long v = e ? std::atol(e) : 3;
+        if (v < 2) v = 2;
+        if (v > 4) v = 4;
+        return uint32_t(v);
+    }();
+    return ring;
+}
+bool r46_latch_skip_complete_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R46_LATCH_SKIP_COMPLETE");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+bool r46_latch_skip_redundant_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R46_LATCH_SKIP_REDUNDANT");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+// Anel de present do latch async, fora do header p/ nao mudar o
+// layout de DrawIntegration (dependentes nao recompilam). Chave =
+// instancia; shutdown destroi e apaga a entrada (apos queue idle).
+struct LatchSlot {
+    VkImage image{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    VkCommandBuffer cmd{VK_NULL_HANDLE};
+    VkFence fence{VK_NULL_HANDLE};
+    bool in_flight{};
+    bool needs_initial{true};
+};
+struct LatchRing {
+    std::array<LatchSlot, 4> slots{};
+    uint32_t count{};
+    uint32_t cursor{};
+    VkExtent2D extent{};
+    VkFormat format{VK_FORMAT_UNDEFINED};
+    VkDevice device{VK_NULL_HANDLE};
+};
+std::map<const void*, LatchRing>& latch_rings() {
+    static std::map<const void*, LatchRing> rings;
+    return rings;
+}
 bool r31a_alias_on() {
     static const bool on = [] {
         const char* e = std::getenv("F1_R31A_ALIAS");
         return e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+// r47b: seq de submit no retire do aux-evict (paralelo a
+// retired_aux_, fora do header p/ nao mudar layout).
+std::map<const void*, std::vector<uint64_t>>& r47b_retired_seq() {
+    static std::map<const void*, std::vector<uint64_t>> m;
+    return m;
+}
+// r47b: reap diferido dos DrawResources (graveyard por submit_seq).
+std::map<const void*,
+         std::vector<std::pair<uint64_t,
+                               std::vector<xenos_draw::DrawResources>>>>&
+r47b_graveyard() {
+    static std::map<
+        const void*,
+        std::vector<std::pair<uint64_t,
+                              std::vector<xenos_draw::DrawResources>>>>
+        m;
+    return m;
+}
+// Rodada47 integrador: evict-retire + reap-defer PROMOVIDOS default
+// ON (rollback F1_R47B_EVICT_RETIRE=0 / F1_R47B_REAP_DEFER=0 =
+// legado drain-all no aux-evict + destroy imediato). A/B limpo
+// sequencial flock nodump90 x2/braco (stash fast ON nos dois):
+// steady mediano 1,85 vs 1,85 swap/s, submit_wait 13/17 vs
+// 6017/6349ms, pkt54 -6,6%, RSS mediano +2,4% (faixas
+// sobrepostas), evict_fallback=0, retired_max=5, graveyard_max=17.
+// Ganho VM e CPU da worker (-6s/90 de drain); no TBDR o drain-all
+// ~15/s fora do caminho e hipotese p/ device, sem prova sem device.
+bool r47b_reap_defer_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R47B_REAP_DEFER");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+bool r47b_evict_retire_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("F1_R47B_EVICT_RETIRE");
+        return !e || std::strcmp(e, "0") != 0;
     }();
     return on;
 }
@@ -192,7 +470,7 @@ bool DrawIntegration::attach(DrawIntegrationConfig config, std::string& error) {
     if (!config_.rt_extent.width || !config_.rt_extent.height)
         config_.rt_extent = {1280, 720};
     // Rodada18 frente B (regressao v208 no aparelho): o runner Android
-    // passa rt_extent = extent da swapchain (1536x720 no A07), mas o RT
+    // passa rt_extent = extent da swapchain (1536x720 no aparelho), mas o RT
     // host e a superficie EDRAM guest (pitch 1280 fmt0), nao a janela.
     // Com rt=1536 o is_front (pitch == largura do RT) classificava o
     // front guest como auxiliar: sequence ficou 0, latch nunca publicou
@@ -218,8 +496,47 @@ bool DrawIntegration::attach(DrawIntegrationConfig config, std::string& error) {
     if (config_.write_guest) stash_->set_writer(config_.write_guest);
     // Rodada34 frente A: fetch/sync/invalidate sobre o dest do resolve
     // diferido completa o pendente antes de ler stash/guest.
-    stash_->set_pending_hook([this](uint32_t base, uint64_t size) {
+    stash_->set_pending_hook([this](uint32_t base, uint64_t size, int kind) {
+        if (kind == 0) r49_on_fetch(base, draws_rendered_);
         if (pending_resolves_.empty() || completing_pending_) return;
+        // r48 lazy: completa so os pendentes sobrepostos (puts de
+        // dests distintos sao independentes; mesmo dest antigo ja foi
+        // descartado no resolve novo). Legado completa ate o
+        // sobreposto p/ preservar ordem com readback unico.
+        if (lazy_put_on()) {
+            auto align32 = [](uint32_t v) {
+                return uint64_t((v + 31u) & ~31u);
+            };
+            completing_pending_ = true;
+            for (size_t i = 0; i < pending_resolves_.size();) {
+                const auto& pr = pending_resolves_[i];
+                const uint64_t b = pr.dest_address;
+                const uint64_t en =
+                    b + align32(pr.dest_pitch) *
+                            align32(pr.copy_height ? pr.copy_height
+                                                   : pr.src_h) * 4;
+                // kind=1 (invalidate de resolve iminente) no mesmo
+                // dest: nao completa; sink_resolve descarta o morto
+                // por overlap de rect (ou fetch posterior completa).
+                // Sem isso o prepare de todo resolve completava o
+                // pendente anterior e o drop nunca disparava (medido).
+                if (kind == 1 && pr.dest_address == base) {
+                    ++i;
+                    continue;
+                }
+                if (uint64_t(base) < en &&
+                    b < uint64_t(base) + size) {
+                    const PendingResolve done = pr;
+                    pending_resolves_.erase(
+                        pending_resolves_.begin() + ptrdiff_t(i));
+                    (void)complete_one_pending_resolve(done);
+                } else {
+                    ++i;
+                }
+            }
+            completing_pending_ = false;
+            return;
+        }
         auto align32 = [](uint32_t v) { return uint64_t((v + 31u) & ~31u); };
         for (size_t i = 0; i < pending_resolves_.size(); ++i) {
             const auto& pr = pending_resolves_[i];
@@ -299,6 +616,12 @@ void DrawIntegration::shutdown() {
                 (void)vkQueueWaitIdle(config_.queue);
             }
         }
+        if (auto git = r47b_graveyard().find(this);
+            git != r47b_graveyard().end()) {
+            for (auto& entry : git->second)
+                for (auto& r : entry.second) r.destroy(config_.device);
+            r47b_graveyard().erase(git);
+        }
         if (rt_ready_) {
             renderer_.destroy_host_mrt(mrt_);
             rt_ready_ = false;
@@ -308,6 +631,7 @@ void DrawIntegration::shutdown() {
         aux_surfaces_.clear();
         for (auto& mrt : retired_aux_) renderer_.destroy_host_mrt(mrt);
         retired_aux_.clear();
+        r47b_retired_seq().erase(this);
         last_mrt_ = nullptr;
         if (resolve_image_) vkDestroyImage(config_.device, resolve_image_, nullptr);
         if (resolve_memory_) vkFreeMemory(config_.device, resolve_memory_, nullptr);
@@ -322,8 +646,23 @@ void DrawIntegration::shutdown() {
         for (auto& entry : resolve_ring_) {
             if (entry.buffer) vkDestroyBuffer(config_.device, entry.buffer, nullptr);
             if (entry.memory) vkFreeMemory(config_.device, entry.memory, nullptr);
+            if (entry.fence) vkDestroyFence(config_.device, entry.fence, nullptr);
         }
         resolve_ring_.clear();
+        // Rodada46: anel do latch async (queue ja idle acima; cmd
+        // buffers morrem com o command_pool_ abaixo).
+        if (auto rit = latch_rings().find(this);
+            rit != latch_rings().end()) {
+            for (auto& slot : rit->second.slots) {
+                if (slot.image)
+                    vkDestroyImage(config_.device, slot.image, nullptr);
+                if (slot.memory)
+                    vkFreeMemory(config_.device, slot.memory, nullptr);
+                if (slot.fence)
+                    vkDestroyFence(config_.device, slot.fence, nullptr);
+            }
+            latch_rings().erase(rit);
+        }
         if (present_image_) vkDestroyImage(config_.device, present_image_, nullptr);
         if (present_memory_) vkFreeMemory(config_.device, present_memory_, nullptr);
         present_image_ = VK_NULL_HANDLE;
@@ -507,12 +846,52 @@ bool DrawIntegration::wait_async_slot(uint32_t index) {
     AsyncSlot& slot = async_slots_[index];
     if (!slot.in_flight) return true;
     const int64_t t0 = diag_timing() ? now_ns() : 0;
+    if (t0 && vkGetFenceStatus(config_.device, slot.fence) == VK_SUCCESS)
+        ++sink_timing().wait_signaled_n;
     const VkResult result = vkWaitForFences(
         config_.device, 1, &slot.fence, VK_TRUE, 30'000'000'000ull);
-    if (t0) sink_timing().submit_wait_ns += uint64_t(now_ns() - t0);
+    if (t0) {
+        const uint64_t waited = uint64_t(now_ns() - t0);
+        auto& st = sink_timing();
+        st.submit_wait_ns += waited;
+        if (r47b_wait_ctx() == 1) { st.drain_wait_ns += waited; ++st.drain_n; }
+        else { st.reuse_wait_ns += waited; ++st.reuse_n; }
+    }
     slot.in_flight = false;
-    for (auto& r : slot.resources) r.destroy(config_.device);
-    slot.resources.clear();
+    const int64_t tr0 = diag_timing() ? now_ns() : 0;
+    const size_t nres = slot.resources.size();
+    if (r47b_reap_defer_on()) {
+        // Destroi so entradas bem mais velhas que o slot recem
+        // esperado (GPU ja passou delas); as recentes vao p/ o
+        // graveyard em vez de vkDestroy com a queue ocupada.
+        auto& grave = r47b_graveyard()[this];
+        const uint64_t cur_seq = slot.submit_seq;
+        for (size_t gi = 0; gi < grave.size();) {
+            if (grave[gi].first + 16 < cur_seq || grave.size() > 128) {
+                for (auto& r : grave[gi].second) r.destroy(config_.device);
+                grave.erase(grave.begin() + gi);
+                if (diag_timing()) ++sink_timing().graveyard_reap_n;
+            } else {
+                ++gi;
+            }
+        }
+        grave.emplace_back(cur_seq, std::move(slot.resources));
+        slot.resources.clear();
+        if (diag_timing()) {
+            auto& st = sink_timing();
+            ++st.graveyard_n;
+            if (grave.size() > st.graveyard_max)
+                st.graveyard_max = grave.size();
+        }
+    } else {
+        for (auto& r : slot.resources) r.destroy(config_.device);
+        slot.resources.clear();
+    }
+    if (tr0) {
+        auto& st = sink_timing();
+        st.reap_ns += uint64_t(now_ns() - tr0);
+        ++st.reap_n; st.reap_res += nres;
+    }
     if (result != VK_SUCCESS) {
         log_skip_once("async-fence",
                       "PM4_DRAW_SKIPPED async fence VkResult=" +
@@ -525,6 +904,9 @@ bool DrawIntegration::wait_async_slot(uint32_t index) {
 // Espera todos os batches em voo (ordem de submit) e reseta o
 // scratch/pool — unico ponto onde resetar e seguro com async.
 bool DrawIntegration::drain_async() {
+    if (diag_timing()) ++sink_timing().drain_calls;
+    const int saved_ctx = r47b_wait_ctx();
+    r47b_wait_ctx() = 1;
     bool ok = true;
     for (;;) {
         uint32_t oldest = UINT32_MAX;
@@ -539,6 +921,7 @@ bool DrawIntegration::drain_async() {
         ok = wait_async_slot(oldest) && ok;
     }
     renderer_.flush_scratch();
+    r47b_wait_ctx() = saved_ctx;
     return ok;
 }
 
@@ -566,7 +949,14 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                 "submit_ms=%llu pack_ms=%llu latch_ms=%llu latch_n=%llu "
                 "alias_n=%llu stash_ms=%llu stash_n=%llu "
                 "stash_skip_pack=%llu defer_n=%llu defer_wait_ms=%llu defer_complete=%llu "
-                "coalesce_n=%llu ring_max=%llu try_complete=%llu\n",
+                "coalesce_n=%llu ring_max=%llu try_complete=%llu "
+                "latch_complete_ms=%llu latch_flush_ms=%llu "
+                "latch_record_ms=%llu latch_wait_ms=%llu "
+                "latch_dump_ms=%llu latch_reuse_wait_ms=%llu "
+                "latch_async=%llu latch_skip_complete=%llu "
+                "latch_skip_redundant=%llu latch_draws=%llu "
+                "latch_pending=%llu latch_inflight=%llu "
+                "lazy_drop=%llu lazy_drop_px=%llu lazy_forced=%llu\n",
                 (unsigned long long)resolve_n,
                 (unsigned long long)(t_resolve_ns / 1000000),
                 (unsigned long long)(rt.flush_ns / 1000000),
@@ -583,7 +973,44 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                 (unsigned long long)rt.defer_complete_n,
                 (unsigned long long)rt.coalesce_n,
                 (unsigned long long)rt.coalesce_ring_max,
-                (unsigned long long)rt.try_complete_n);
+                (unsigned long long)rt.try_complete_n,
+                (unsigned long long)(rt.latch_complete_ns / 1000000),
+                (unsigned long long)(rt.latch_flush_ns / 1000000),
+                (unsigned long long)(rt.latch_record_ns / 1000000),
+                (unsigned long long)(rt.latch_wait_ns / 1000000),
+                (unsigned long long)(rt.latch_dump_ns / 1000000),
+                (unsigned long long)(rt.latch_reuse_wait_ns / 1000000),
+                (unsigned long long)rt.latch_async_n,
+                (unsigned long long)rt.latch_skip_complete_n,
+                (unsigned long long)rt.latch_skip_redundant_n,
+                (unsigned long long)rt.latch_draws_sum,
+                (unsigned long long)rt.latch_pending_sum,
+                (unsigned long long)rt.latch_inflight_sum,
+                (unsigned long long)rt.lazy_drop_n,
+                (unsigned long long)rt.lazy_drop_px,
+                (unsigned long long)rt.lazy_forced_n);
+            if (r49_census_on()) {
+                const auto& q = r49();
+                std::fprintf(stderr,
+                    "R49_SEL sel=%d would_coalesce=%llu would_lazy=%llu "
+                    "coalesced=%llu coal_dead=%llu coal_sampled=%llu "
+                    "coal_sampled_early=%llu lazy_sampled_early=%llu "
+                    "fetch_exact=%llu forced_oldest=%llu dests=%zu "
+                    "wait_coal_ms=%llu wait_lazy_ms=%llu\n",
+                    r49_sel_on() ? 1 : 0,
+                    (unsigned long long)q.would_coalesce,
+                    (unsigned long long)q.would_lazy,
+                    (unsigned long long)q.coalesced,
+                    (unsigned long long)q.coalesced_dead,
+                    (unsigned long long)q.coalesced_sampled,
+                    (unsigned long long)q.coalesced_sampled_early,
+                    (unsigned long long)q.lazy_sampled_early,
+                    (unsigned long long)q.fetch_exact,
+                    (unsigned long long)q.forced_oldest,
+                    q.hist.size(),
+                    (unsigned long long)(q.wait_coal_ns / 1000000),
+                    (unsigned long long)(q.wait_lazy_ns / 1000000));
+            }
         }
         return ok;
     }
@@ -676,21 +1103,89 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                         std::to_string(int(draw.state.viewport.height)) +
                         " tex=" + std::to_string(draw.textures.size()));
                 if (last_mrt_ == &lru->second.mrt) last_mrt_ = nullptr;
+                // r47b (default ON, rollback =0): evict sem drain. flush full submete
+                // o batch aberto async; o MRT evictado e retido e so
+                // destruido quando nenhum slot em voo tem
+                // submit_seq <= seq do retire (tudo que podia
+                // referenciar o MRT ja executou) e sem alias
+                // pendente. Cap 8 retidos -> legado (drain) como
+                // backpressure de memoria. complete_pending_resolve
+                // tambem sai: dest do resolve nao e o MRT evictado e
+                // a copia ja foi submetida (ordem da queue); a
+                // completion segue no fetch/next-resolve/latch/dump.
+                const bool evict_retire = r47b_evict_retire_on() &&
+                    async_depth() > 1 && retired_aux_.size() < 8;
+                if (r47b_evict_retire_on() && !evict_retire &&
+                    diag_timing())
+                    ++sink_timing().evict_fallback_n;
+                if (evict_retire) {
+                    (void)flush_batch("full-evict"); // r48b diag
+                    auto& seqs = r47b_retired_seq()[this];
+                    while (seqs.size() < retired_aux_.size())
+                        seqs.push_back(0);
+                    uint64_t oldest_inflight = UINT64_MAX;
+                    for (const auto& sl : async_slots_)
+                        if (sl.in_flight &&
+                            sl.submit_seq < oldest_inflight)
+                            oldest_inflight = sl.submit_seq;
+                    for (size_t ri = 0; ri < retired_aux_.size();) {
+                        bool pending = false;
+                        for (uint32_t i = 0;
+                             i < retired_aux_[ri].color_target_count; ++i)
+                            pending = pending ||
+                                renderer_.host_alias_pending_src(
+                                    retired_aux_[ri].color_images[i]);
+                        if (!pending && seqs[ri] < oldest_inflight) {
+                            renderer_.destroy_host_mrt(retired_aux_[ri]);
+                            retired_aux_.erase(retired_aux_.begin() + ri);
+                            seqs.erase(seqs.begin() + ri);
+                            if (diag_timing())
+                                ++sink_timing().evict_reap_n;
+                        } else {
+                            ++ri;
+                        }
+                    }
+                    // Alias pendente: a copia ainda vai ser gravada
+                    // num batch futuro (seq > retire); so o drain
+                    // legado pode destruir este MRT.
+                    bool alias_pending = false;
+                    for (uint32_t i = 0;
+                         i < lru->second.mrt.color_target_count; ++i)
+                        alias_pending = alias_pending ||
+                            renderer_.host_alias_pending_src(
+                                lru->second.mrt.color_images[i]);
+                    retired_aux_.push_back(lru->second.mrt);
+                    seqs.push_back(alias_pending ? UINT64_MAX
+                                                 : async_submit_counter_);
+                    if (diag_timing()) {
+                        auto& st = sink_timing();
+                        ++st.evict_retire_n;
+                        if (retired_aux_.size() > st.retired_max)
+                            st.retired_max = retired_aux_.size();
+                    }
+                    aux_surfaces_.erase(lru);
+                } else {
                 (void)complete_pending_resolve("aux-evict");
                 (void)flush_batch("aux-evict");
                 // Rodada31 integrador: reap de retidos sem alias
                 // pendente; evictado com fonte de alias pendente e
                 // retido (copia grava no 1o sample, depois do evict).
-                for (auto rit = retired_aux_.begin();
-                     rit != retired_aux_.end();) {
-                    bool pending = false;
-                    for (uint32_t i = 0; i < rit->color_target_count; ++i)
-                        pending = pending ||
-                            renderer_.host_alias_pending_src(
-                                rit->color_images[i]);
-                    if (pending) { ++rit; continue; }
-                    renderer_.destroy_host_mrt(*rit);
-                    rit = retired_aux_.erase(rit);
+                {
+                    auto& seqs = r47b_retired_seq()[this];
+                    while (seqs.size() < retired_aux_.size())
+                        seqs.push_back(0);
+                    for (size_t ri = 0; ri < retired_aux_.size();) {
+                        bool pending = false;
+                        for (uint32_t i = 0;
+                             i < retired_aux_[ri].color_target_count; ++i)
+                            pending = pending ||
+                                renderer_.host_alias_pending_src(
+                                    retired_aux_[ri].color_images[i]);
+                        if (pending) { ++ri; continue; }
+                        renderer_.destroy_host_mrt(retired_aux_[ri]);
+                        retired_aux_.erase(retired_aux_.begin() + ri);
+                        seqs.erase(seqs.begin() + ri);
+                    }
                 }
                 bool alias_pending = false;
                 for (uint32_t i = 0;
@@ -707,6 +1202,7 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                     renderer_.destroy_host_mrt(lru->second.mrt);
                 }
                 aux_surfaces_.erase(lru);
+                }  // r47b evict legado
             }
             AuxSurface aux;
             if (!renderer_.create_host_mrt(
@@ -981,9 +1477,26 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
         // Rodada23: guarda do scratch — sem latch/drain por muito
         // tempo o cursor cresceria sem limite (SSBO 360KB/draw).
         // Drenar aqui custa uma fence wait rara, nao por batch.
-        if (async_depth() > 1 &&
-            renderer_.scratch_used_bytes() > (96ull << 20))
-            (void)drain_async();
+        if (async_depth() > 1) {
+            const uint64_t scratch_bytes = renderer_.scratch_used_bytes();
+            if (diag_timing() && scratch_bytes > sink_timing().scratch_bytes_max)
+                sink_timing().scratch_bytes_max = scratch_bytes;
+            if (scratch_bytes > (96ull << 20)) {
+                // r47b: cursor e por slot e reset_scratch_slot(pick)
+                // pos-fence ja limita; drenar TODOS espera o batch
+                // mais novo (drain_wait). Env OFF = legado.
+                static const bool no_scratch_drain = [] {
+                    const char* e = std::getenv("F1_R47B_NO_SCRATCH_DRAIN");
+                    return e && std::strcmp(e, "0") != 0;
+                }();
+                if (no_scratch_drain) {
+                    if (diag_timing()) ++sink_timing().scratch_skip_n;
+                } else {
+                    if (diag_timing()) ++sink_timing().drain_scratch_n;
+                    (void)drain_async();
+                }
+            }
+        }
         if (!ensure_async_slots(error)) {
             ++draws_skipped_;
             log_skip_once("async-slots", "PM4_DRAW_SKIPPED " + error);
@@ -1005,6 +1518,9 @@ bool DrawIntegration::sink(const xenos_draw::PreparedDraw& draw,
                         oldest_seq = async_slots_[i].submit_seq;
                         pick = i;
                     }
+                if (diag_timing())
+                    for (const auto& sl : async_slots_)
+                        if (sl.in_flight) ++sink_timing().inflight_sum;
                 (void)wait_async_slot(pick);
             }
             async_current_ = pick;
@@ -2021,9 +2537,32 @@ bool DrawIntegration::flush_batch(const char* reason) {
     // reason = drain (leitura do RT / destruicao de recurso /
     // shutdown). Depth 1 = legado sincrono identico.
     const bool async_submit =
-        async_depth() > 1 && reason && std::strcmp(reason, "full") == 0;
+        async_depth() > 1 && reason &&
+        (std::strcmp(reason, "full") == 0 ||
+         std::strncmp(reason, "full-", 5) == 0); // r48b: sub-motivos, mesmo async sem drain
+    if (diag_timing() && reason) {
+        const char* names[7] = {"full","aux-evict","resolve","latch",
+                                "dump","readback","resolve-readback-grow"};
+        int idx = 7;
+        for (int i = 0; i < 7; ++i)
+            if (std::strcmp(reason, names[i]) == 0) idx = i;
+        ++sink_timing().flush_reason_n[idx];
+    }
+    int r48_sub = -1; // r48b diag
+    if (diag_timing() && reason && std::strncmp(reason, "full", 4) == 0) {
+        r48_sub = std::strcmp(reason, "full") == 0 ? 0 :
+                  std::strcmp(reason, "full-resolve") == 0 ? 1 :
+                  std::strcmp(reason, "full-latch") == 0 ? 2 :
+                  std::strcmp(reason, "full-evict") == 0 ? 3 :
+                  std::strcmp(reason, "full-coalesce") == 0 ? 4 : 5;
+        auto& st48 = sink_timing();
+        ++st48.r48_sub_n[r48_sub];
+        if (batch_open_) st48.r48_sub_draws[r48_sub] += batch_draws_;
+        else ++st48.r48_sub_empty[r48_sub];
+    }
     if (!batch_open_) {
         if (async_submit) return true;
+        if (diag_timing()) ++sink_timing().drain_flush_n;
         const bool ok = drain_async();
         command_buffer_ = sync_command_buffer_;
         return ok;
@@ -2035,6 +2574,7 @@ bool DrawIntegration::flush_batch(const char* reason) {
     AsyncSlot* slot = use_slot ? &async_slots_[async_current_] : nullptr;
     VkFence submit_fence = slot ? slot->fence : fence_;
     renderer_.end_open_render_pass(command_buffer_);  // rodada35 RP merge
+    const int64_t r48_tsub0 = diag_timing() ? now_ns() : 0; // r48b diag
     VkResult result = vkEndCommandBuffer(command_buffer_);
     if (result == VK_SUCCESS) {
         VkSubmitInfo submit{};
@@ -2051,17 +2591,78 @@ bool DrawIntegration::flush_batch(const char* reason) {
     }
     if (diag_timing()) {
         auto& t = sink_timing();
+        if (r48_tsub0) t.r48_submit_ns += uint64_t(now_ns() - r48_tsub0);
+        { const uint32_t d = draws; // r48b histograma
+          const int b = d<=1?0:d<=4?1:d<=8?2:d<=16?3:d<32?4:d==32?5:d<=64?6:7;
+          ++t.r48_hist[b]; }
         const uint64_t before = t.draws / 600;
         t.draws += draws;
         ++t.batches;
         if (t.draws / 600 != before)
             std::fprintf(stderr,
                 "DIAG_TIMING_SINK draws=%llu batches=%llu record_ms=%llu "
-                "submit_wait_ms=%llu\n",
+                "submit_wait_ms=%llu reuse_wait_ms=%llu reuse_n=%llu "
+                "drain_wait_ms=%llu drain_n=%llu drain_calls=%llu "
+                "reap_ms=%llu reap_n=%llu reap_res=%llu "
+                "wait_signaled=%llu inflight_sum=%llu drain_scratch=%llu "
+                "drain_flush=%llu scratch_skip=%llu scratch_max_mb=%llu "
+                "flush[full=%llu aux=%llu resolve=%llu latch=%llu dump=%llu readback=%llu grow=%llu other=%llu] "
+                "evict_retire=%llu evict_reap=%llu evict_fallback=%llu retired_max=%llu "
+                "graveyard=%llu graveyard_max=%llu graveyard_reap=%llu\n",
                 (unsigned long long)t.draws,
                 (unsigned long long)t.batches,
                 (unsigned long long)(t.record_ns / 1000000),
-                (unsigned long long)(t.submit_wait_ns / 1000000));
+                (unsigned long long)(t.submit_wait_ns / 1000000),
+                (unsigned long long)(t.reuse_wait_ns / 1000000),
+                (unsigned long long)t.reuse_n,
+                (unsigned long long)(t.drain_wait_ns / 1000000),
+                (unsigned long long)t.drain_n,
+                (unsigned long long)t.drain_calls,
+                (unsigned long long)(t.reap_ns / 1000000),
+                (unsigned long long)t.reap_n,
+                (unsigned long long)t.reap_res,
+                (unsigned long long)t.wait_signaled_n,
+                (unsigned long long)t.inflight_sum,
+                (unsigned long long)t.drain_scratch_n,
+                (unsigned long long)t.drain_flush_n,
+                (unsigned long long)t.scratch_skip_n,
+                (unsigned long long)(t.scratch_bytes_max >> 20),
+                (unsigned long long)t.flush_reason_n[0],
+                (unsigned long long)t.flush_reason_n[1],
+                (unsigned long long)t.flush_reason_n[2],
+                (unsigned long long)t.flush_reason_n[3],
+                (unsigned long long)t.flush_reason_n[4],
+                (unsigned long long)t.flush_reason_n[5],
+                (unsigned long long)t.flush_reason_n[6],
+                (unsigned long long)t.flush_reason_n[7],
+                (unsigned long long)t.evict_retire_n,
+                (unsigned long long)t.evict_reap_n,
+                (unsigned long long)t.evict_fallback_n,
+                (unsigned long long)t.retired_max,
+                (unsigned long long)t.graveyard_n,
+                (unsigned long long)t.graveyard_max,
+                (unsigned long long)t.graveyard_reap_n);
+        if (t.draws / 600 != before)
+            std::fprintf(stderr,
+                "DIAG_TIMING_BATCH target=%u sub_n[tgt=%llu res=%llu latch=%llu evict=%llu coal=%llu other=%llu] "
+                "sub_draws[tgt=%llu res=%llu latch=%llu evict=%llu coal=%llu] "
+                "sub_empty[tgt=%llu res=%llu latch=%llu evict=%llu coal=%llu] "
+                "hist[1=%llu 2-4=%llu 5-8=%llu 9-16=%llu 17-31=%llu 32=%llu 33-64=%llu 65+=%llu] submit_ms=%llu\n",
+                batch_target(),
+                (unsigned long long)t.r48_sub_n[0],(unsigned long long)t.r48_sub_n[1],
+                (unsigned long long)t.r48_sub_n[2],(unsigned long long)t.r48_sub_n[3],
+                (unsigned long long)t.r48_sub_n[4],(unsigned long long)t.r48_sub_n[5],
+                (unsigned long long)t.r48_sub_draws[0],(unsigned long long)t.r48_sub_draws[1],
+                (unsigned long long)t.r48_sub_draws[2],(unsigned long long)t.r48_sub_draws[3],
+                (unsigned long long)t.r48_sub_draws[4],
+                (unsigned long long)t.r48_sub_empty[0],(unsigned long long)t.r48_sub_empty[1],
+                (unsigned long long)t.r48_sub_empty[2],(unsigned long long)t.r48_sub_empty[3],
+                (unsigned long long)t.r48_sub_empty[4],
+                (unsigned long long)t.r48_hist[0],(unsigned long long)t.r48_hist[1],
+                (unsigned long long)t.r48_hist[2],(unsigned long long)t.r48_hist[3],
+                (unsigned long long)t.r48_hist[4],(unsigned long long)t.r48_hist[5],
+                (unsigned long long)t.r48_hist[6],(unsigned long long)t.r48_hist[7],
+                (unsigned long long)(t.r48_submit_ns/1000000));
     }
     if (result != VK_SUCCESS) {
         log_skip_once("submit", "PM4_DRAW_SKIPPED submit/fence VkResult=" +
@@ -2085,12 +2686,19 @@ bool DrawIntegration::flush_batch(const char* reason) {
                 pr.in_open_batch = false;
                 pr.submit_seq = slot->submit_seq;
             }
+        for (int i = 0; i < 32; ++i)
+            if (r49().ring_open[i] &&
+                r49().ring_slot[i] == int32_t(async_current_)) {
+                r49().ring_open[i] = false;
+                r49().ring_seq[i] = slot->submit_seq;
+            }
         async_current_ =
             (async_current_ + 1) % uint32_t(async_slots_.size());
         if (async_submit) {
             try_complete_pending_resolve();
             return true;  // GPU executa; CPU segue
         }
+        if (diag_timing()) ++sink_timing().drain_flush_n;
         const bool ok = drain_async();
         command_buffer_ = sync_command_buffer_;
         return ok;
@@ -2145,6 +2753,75 @@ bool DrawIntegration::coalesce_resolve_on() const {
         return e && std::strcmp(e, "0") != 0;
     }();
     return env_on && defer_resolve_on();
+}
+
+// Rodada48 frente A (default ON r48int; F1_R48_LAZY_PUT=0
+// rollback): put preguiçoso. Censo r48 (put=2000, mesma fase):
+// 84,8% do put_px e sobrescrito por resolve novo no mesmo dest/rect
+// antes de qualquer hit/sync/mismatch; 100% full-rect. Com readback
+// unico o put era forcado no resolve seguinte. Lazy: cada resolve
+// diferido copia p/ um readback do anel (fence propria) e o put so
+// acontece sob demanda (hook de fetch/sync/invalidate, latch/dump/
+// evict/shutdown via complete_pending, ou anel cheio = oldest).
+// Resolve novo no mesmo dest com rect sobreposto descarta o
+// pendente antigo sem fence-wait/put/map; a entrada do anel so
+// reusa apos a fence dela sinalizar (reap oportunista). Exige defer
+// (async>1+stash) e exclui coalesce (anel compartilhado).
+bool DrawIntegration::lazy_put_on() const {
+    static const bool env_on = [] {
+        const char* e = std::getenv("F1_R48_LAZY_PUT");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return env_on && defer_resolve_on() && !coalesce_resolve_on();
+}
+
+void DrawIntegration::reap_dropped_ring() {
+    for (size_t i = 0; i < resolve_ring_.size(); ++i) {
+        auto& entry = resolve_ring_[i];
+        if (!entry.in_use || !entry.dropped) continue;
+        bool ready = false;
+        if (i < 32 && r49().ring_coalesced[i]) {
+            // Copia no batch do slot: reusa so apos submit+fence dele
+            // (slot reusado/drenado tambem prova execucao).
+            const int32_t sl = r49().ring_slot[i];
+            if (!r49().ring_open[i] && sl >= 0 &&
+                sl < int32_t(async_slots_.size())) {
+                const AsyncSlot& slot = async_slots_[uint32_t(sl)];
+                ready = slot.submit_seq != r49().ring_seq[i] ||
+                        !slot.in_flight ||
+                        vkGetFenceStatus(config_.device, slot.fence) ==
+                            VK_SUCCESS;
+            }
+        } else if (entry.fence) {
+            ready = vkGetFenceStatus(config_.device, entry.fence) ==
+                    VK_SUCCESS;
+        }
+        if (ready) {
+            entry.in_use = false;
+            entry.dropped = false;
+            if (i < 32) r49().ring_coalesced[i] = false;
+        }
+    }
+}
+
+void DrawIntegration::drop_dead_pending(uint32_t dest, int32_t x,
+                                        int32_t y, uint32_t w,
+                                        uint32_t h) {
+    reap_dropped_ring();
+    for (size_t i = 0; i < pending_resolves_.size();) {
+        const auto& pr = pending_resolves_[i];
+        const bool overlap =
+            pr.lazy && pr.dest_address == dest &&
+            pr.dest_x < x + int32_t(w) && x < pr.dest_x + int32_t(pr.src_w) &&
+            pr.dest_y < y + int32_t(h) && y < pr.dest_y + int32_t(pr.src_h);
+        if (!overlap) { ++i; continue; }
+        if (pr.ring_idx >= 0 &&
+            pr.ring_idx < int32_t(resolve_ring_.size()))
+            resolve_ring_[uint32_t(pr.ring_idx)].dropped = true;
+        ++resolve_timing().lazy_drop_n;
+        resolve_timing().lazy_drop_px += uint64_t(pr.src_w) * pr.src_h;
+        pending_resolves_.erase(pending_resolves_.begin() + ptrdiff_t(i));
+    }
 }
 
 bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
@@ -2599,8 +3276,14 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
     // (job FIFO com pipe; inline sem pipe) p/ readback do anel e a
     // completion espera a fence do slot. Batch so fecha em
     // full(32)/latch/dump/evict — nao mais a cada resolve.
-    if (coalesce_resolve_on() && batch_open_ && !async_slots_.empty()) {
-        try_complete_pending_resolve();
+    const bool r49_predict = r49_decide(dest_address, dest_x, dest_y,
+                                        src_w, src_h, draws_rendered_);
+    const bool r49_sel = r49_sel_on() && r49_predict && lazy_put_on();
+    if (r49_sel) drop_dead_pending(dest_address, dest_x, dest_y, src_w, src_h);
+    if ((coalesce_resolve_on() || r49_sel) && batch_open_ &&
+        !async_slots_.empty()) {
+        if (!r49_sel) try_complete_pending_resolve();
+        reap_dropped_ring();
         static const uint32_t ring_depth = [] {
             const char* e = std::getenv("F1_R45_RESOLVE_RING");
             long v = e ? std::atol(e) : 12;
@@ -2608,19 +3291,24 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
             if (v > 32) v = 32;
             return uint32_t(v);
         }();
-        if (resolve_ring_.size() < ring_depth)
-            resolve_ring_.resize(ring_depth);
+        // Seletivo compartilha o anel do lazy r48 (cap 16 default).
+        const uint32_t eff_ring =
+            r49_sel ? std::max(ring_depth, uint32_t(16)) : ring_depth;
+        if (resolve_ring_.size() < eff_ring)
+            resolve_ring_.resize(eff_ring);
         const VkDeviceSize need = VkDeviceSize(src_w) * src_h * 4;
         int32_t pick = -1;
-        for (uint32_t k = 0; k < ring_depth; ++k) {
-            const uint32_t i = (resolve_ring_cursor_ + k) % ring_depth;
+        for (uint32_t k = 0; k < eff_ring; ++k) {
+            const uint32_t i = (resolve_ring_cursor_ + k) % eff_ring;
             if (!resolve_ring_[i].in_use) { pick = int32_t(i); break; }
         }
         while (pick < 0 && !pending_resolves_.empty()) {
             // Anel cheio: completa o mais antigo (espera a fence dele;
             // com async depth 4 ela ja sinalizou no regime normal).
+            ++r49().forced_oldest;
             if (!complete_oldest_pending_resolve()) break;
-            for (uint32_t i = 0; i < ring_depth; ++i)
+            reap_dropped_ring();
+            for (uint32_t i = 0; i < eff_ring; ++i)
                 if (!resolve_ring_[i].in_use) { pick = int32_t(i); break; }
         }
         if (pick >= 0) {
@@ -2679,7 +3367,7 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                     src_y, src_w, src_h, entry.buffer)) {
                 entry.in_use = true;
                 resolve_ring_cursor_ =
-                    (uint32_t(pick) + 1) % ring_depth;
+                    (uint32_t(pick) + 1) % eff_ring;
                 PendingResolve pr{};
                 pr.valid = true;
                 pr.dest_address = dest_address;
@@ -2700,6 +3388,14 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                 pr.ring_idx = pick;
                 pr.slot = int32_t(async_current_);
                 pr.in_open_batch = true;
+                pr.lazy = r49_sel;  // r49: semantica lazy r48
+                if (pick < 32) {
+                    r49().ring_coalesced[pick] = true;
+                    r49().ring_open[pick] = true;
+                    r49().ring_slot[pick] = pr.slot;
+                    r49().ring_seq[pick] = 0;
+                }
+                if (r49_sel) ++r49().coalesced;
                 pending_resolves_.push_back(pr);
                 mark_resolve_clear();
                 ++resolve_timing().defer_n;
@@ -2713,16 +3409,123 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
                     "R45_COALESCE_RESOLVE dest=" + hex32(dest_address) +
                         " " + std::to_string(src_w) + "x" +
                         std::to_string(src_h) + " ring=" +
-                        std::to_string(ring_depth) +
+                        std::to_string(eff_ring) +
                         " (copia no batch, completion diferida)");
                 return true;
             }
             // Falha de alloc/record: cai no caminho legado abaixo.
         }
     }
-    (void)complete_pending_resolve("next-resolve");
+    const bool lazy = lazy_put_on();
+    if (lazy) {
+        drop_dead_pending(dest_address, dest_x, dest_y, src_w, src_h);
+    } else {
+        (void)complete_pending_resolve("next-resolve");
+    }
     const VkDeviceSize readback_bytes = VkDeviceSize(src_w) * src_h * 4;
-    if (!resolve_readback_ || resolve_readback_size_ < readback_bytes) {
+    // r48 lazy: escolhe entrada livre do anel (cresce ate o cap);
+    // anel cheio completa o pendente mais antigo (put forcado) ou
+    // espera a fence de um descartado.
+    int32_t lazy_idx = -1;
+    if (lazy) {
+        static const uint32_t ring_cap = [] {
+            const char* e = std::getenv("F1_R48_LAZY_RING");
+            long v = e ? std::atol(e) : 16;
+            if (v < 2) v = 2;
+            if (v > 32) v = 32;
+            return uint32_t(v);
+        }();
+        if (resolve_ring_.size() < ring_cap)
+            resolve_ring_.resize(ring_cap);
+        for (int attempt = 0; attempt < 4 && lazy_idx < 0; ++attempt) {
+            reap_dropped_ring();
+            for (uint32_t k = 0; k < ring_cap; ++k) {
+                const uint32_t i = (resolve_ring_cursor_ + k) % ring_cap;
+                if (!resolve_ring_[i].in_use) {
+                    lazy_idx = int32_t(i);
+                    break;
+                }
+            }
+            if (lazy_idx >= 0) break;
+            if (!pending_resolves_.empty()) {
+                ++resolve_timing().lazy_forced_n;
+                if (!complete_oldest_pending_resolve()) break;
+            } else {
+                bool waited = false;
+                for (auto& entry : resolve_ring_) {
+                    if (entry.in_use && entry.dropped && entry.fence) {
+                        (void)vkWaitForFences(config_.device, 1,
+                                              &entry.fence, VK_TRUE,
+                                              30'000'000'000ull);
+                        entry.in_use = false;
+                        entry.dropped = false;
+                        waited = true;
+                        break;
+                    }
+                }
+                if (!waited) break;
+            }
+        }
+        if (lazy_idx < 0)
+            return gate("r48 lazy: anel de readback cheio");
+        ResolveRingEntry& entry = resolve_ring_[uint32_t(lazy_idx)];
+        if (!entry.buffer || entry.size < readback_bytes) {
+            if (entry.buffer)
+                vkDestroyBuffer(config_.device, entry.buffer, nullptr);
+            if (entry.memory)
+                vkFreeMemory(config_.device, entry.memory, nullptr);
+            entry.buffer = VK_NULL_HANDLE;
+            entry.memory = VK_NULL_HANDLE;
+            entry.size = 0;
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = readback_bytes;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (vkCreateBuffer(config_.device, &bci, nullptr,
+                               &entry.buffer) != VK_SUCCESS)
+                return gate("r48 lazy vkCreateBuffer(readback)");
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(config_.device, entry.buffer,
+                                          &req);
+            VkPhysicalDeviceMemoryProperties mp;
+            vkGetPhysicalDeviceMemoryProperties(config_.physical, &mp);
+            uint32_t mem_type = UINT32_MAX;
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+                if ((req.memoryTypeBits & (1u << i)) &&
+                    (mp.memoryTypes[i].propertyFlags &
+                     (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                        (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                    mem_type = i;
+            if (mem_type == UINT32_MAX)
+                return gate("r48 lazy sem memoria host p/ readback");
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mem_type;
+            if (vkAllocateMemory(config_.device, &mai, nullptr,
+                                 &entry.memory) != VK_SUCCESS ||
+                vkBindBufferMemory(config_.device, entry.buffer,
+                                   entry.memory, 0) != VK_SUCCESS)
+                return gate("r48 lazy vkAllocateMemory(readback)");
+            entry.size = readback_bytes;
+        }
+        if (!entry.fence) {
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            if (vkCreateFence(config_.device, &fci, nullptr,
+                              &entry.fence) != VK_SUCCESS)
+                return gate("r48 lazy vkCreateFence");
+        }
+        entry.in_use = true;
+        entry.dropped = false;
+        if (lazy_idx < 32) r49().ring_coalesced[lazy_idx] = false;
+        resolve_ring_cursor_ = (uint32_t(lazy_idx) + 1) % ring_cap;
+    }
+    if (!lazy &&
+        (!resolve_readback_ || resolve_readback_size_ < readback_bytes)) {
         (void)flush_batch("resolve-readback-grow");
         if (resolve_readback_) vkDestroyBuffer(config_.device, resolve_readback_, nullptr);
         if (resolve_readback_memory_) vkFreeMemory(config_.device, resolve_readback_memory_, nullptr);
@@ -2772,7 +3575,7 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
     {
         const int64_t tf0 = diag_timing() ? now_ns() : 0;
         if (defer) {
-            (void)flush_batch("full");
+            (void)flush_batch("full-resolve"); // r48b diag
             command_buffer_ = sync_command_buffer_;
         } else {
             (void)flush_batch("resolve");
@@ -2790,25 +3593,33 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
     buffer_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     buffer_copy.imageOffset = {src_x, src_y, 0};
     buffer_copy.imageExtent = {src_w, src_h, 1};
-    vkCmdCopyImageToBuffer(command_buffer_, src_mrt.color_images[source],
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           resolve_readback_, 1, &buffer_copy);
+    vkCmdCopyImageToBuffer(
+        command_buffer_, src_mrt.color_images[source],
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        lazy ? resolve_ring_[uint32_t(lazy_idx)].buffer
+             : resolve_readback_,
+        1, &buffer_copy);
     VkResult result = vkEndCommandBuffer(command_buffer_);
     if (result == VK_SUCCESS) {
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &command_buffer_;
-        (void)vkResetFences(config_.device, 1, &fence_);
+        VkFence submit_fence =
+            lazy ? resolve_ring_[uint32_t(lazy_idx)].fence : fence_;
+        (void)vkResetFences(config_.device, 1, &submit_fence);
         if (config_.queue_mutex) {
             std::lock_guard queue_lock(*config_.queue_mutex);
-            result = vkQueueSubmit(config_.queue, 1, &submit, fence_);
+            result = vkQueueSubmit(config_.queue, 1, &submit, submit_fence);
         } else {
-            result = vkQueueSubmit(config_.queue, 1, &submit, fence_);
+            result = vkQueueSubmit(config_.queue, 1, &submit, submit_fence);
         }
     }
-    if (result != VK_SUCCESS)
+    if (result != VK_SUCCESS) {
+        if (lazy)
+            resolve_ring_[uint32_t(lazy_idx)].in_use = false;
         return gate("submit resolve VkResult=" + std::to_string(result));
+    }
     // Rodada34: registra o pendente (completion = fence+stash+pack em
     // complete_pending_resolve). Clear pos-resolve marca ja: afeta o
     // proximo draw, nao depende dos pixels.
@@ -2830,6 +3641,10 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
         pr.raw_info = dest_info_raw;
         pr.raw_control = control_raw;
         pr.dest_swap = resolve.dest_swap;
+        if (lazy) {
+            pr.ring_idx = lazy_idx;
+            pr.lazy = true;
+        }
         pending_resolves_.push_back(pr);
     }
     mark_resolve_clear();
@@ -2845,13 +3660,28 @@ bool DrawIntegration::sink_resolve(const xenos_draw::PreparedDraw& draw) {
 }
 
 bool DrawIntegration::complete_pending_resolve(const char* reason) {
-    (void)reason;
     if (pending_resolves_.empty() || completing_pending_) return true;
+    // r48 lazy: latch/dump/aux-evict nao leem o stash nem o
+    // readback do resolve (copia ja submetida p/ anel proprio); forcar
+    // o put aqui matava o lazy (drop=0 medido: pendente sempre
+    // completado antes do resolve seguinte no mesmo dest). Put lazy
+    // so sob demanda real: hook fetch/sync/invalidate, anel cheio,
+    // shutdown. "readback" (color_target_image, flush point explicito
+    // r34 sem chamador de producao) completa: guest_writeback tem que
+    // estar visivel p/ quem pede o flush (suites wiring/gates).
+    // Pendentes nao-lazy completam como antes.
+    const bool keep_lazy =
+        lazy_put_on() &&
+        (std::strcmp(reason, "latch") == 0 ||
+         std::strcmp(reason, "dump") == 0 ||
+         std::strcmp(reason, "aux-evict") == 0);
     completing_pending_ = true;
     bool ok = true;
-    while (!pending_resolves_.empty()) {
-        const PendingResolve pr = pending_resolves_.front();
-        pending_resolves_.erase(pending_resolves_.begin());
+    for (size_t i = 0; i < pending_resolves_.size();) {
+        if (keep_lazy && pending_resolves_[i].lazy) { ++i; continue; }
+        const PendingResolve pr = pending_resolves_[i];
+        pending_resolves_.erase(pending_resolves_.begin() +
+                                ptrdiff_t(i));
         ok = complete_one_pending_resolve(pr) && ok;
     }
     completing_pending_ = false;
@@ -2940,7 +3770,7 @@ bool DrawIntegration::complete_one_pending_resolve(
             readback_memory =
                 resolve_ring_[uint32_t(pr.ring_idx)].memory;
         if (pr.in_open_batch) {
-            (void)flush_batch("full");
+            (void)flush_batch("full-coalesce"); // r48b diag
             // flush marca os pendentes da fila; este pr e copia local.
             pr.in_open_batch = false;
             if (pr.slot >= 0 &&
@@ -2948,7 +3778,13 @@ bool DrawIntegration::complete_one_pending_resolve(
                 pr.submit_seq =
                     async_slots_[uint32_t(pr.slot)].submit_seq;
         }
-        if (pr.slot >= 0 && pr.slot < int32_t(async_slots_.size())) {
+        if (pr.lazy && pr.slot < 0) {
+            // r48: fence propria da copia; espera aqui (sob demanda).
+            if (pr.ring_idx < int32_t(resolve_ring_.size()))
+                wait_fence = resolve_ring_[uint32_t(pr.ring_idx)].fence;
+            need_wait = wait_fence != VK_NULL_HANDLE;
+        } else if (pr.slot >= 0 &&
+                   pr.slot < int32_t(async_slots_.size())) {
             const AsyncSlot& slot = async_slots_[uint32_t(pr.slot)];
             wait_fence = slot.fence;
             need_wait = pr.submit_seq != 0 &&
@@ -2968,6 +3804,8 @@ bool DrawIntegration::complete_one_pending_resolve(
         const uint64_t waited = uint64_t(now_ns() - ts0);
         resolve_timing().submit_ns += waited;
         resolve_timing().defer_wait_ns += waited;
+        if (pr.lazy && pr.slot >= 0) r49().wait_coal_ns += waited;
+        else if (pr.lazy) r49().wait_lazy_ns += waited;
     }
     bool wrote_guest = false;
     const int64_t tpack0 = diag_timing() ? now_ns() : 0;
@@ -3434,6 +4272,17 @@ bool DrawIntegration::ensure_present_image(std::string& error) {
 }
 
 bool DrawIntegration::latch_frame(const char* reason) {
+    // Rodada46: latch redundante (nenhum draw desde o ultimo latch e
+    // ja ha frame publicado) copia o mesmo RT de novo. So no caminho
+    // async (legado bit-identico p/ A/B); chamadores atuais ja
+    // gateiam, o contador prova se acontece.
+    const bool async = r46_latch_async_on();
+    if (async && r46_latch_skip_redundant_on() &&
+        draws_since_latch_ == 0 && ui_draws_since_latch_ == 0 &&
+        shared_frame().sequence > 0) {
+        ++resolve_timing().latch_skip_redundant_n;
+        return true;
+    }
     struct LatchTimer {
         int64_t t0 = diag_timing() ? now_ns() : 0;
         ~LatchTimer() {
@@ -3443,88 +4292,289 @@ bool DrawIntegration::latch_frame(const char* reason) {
             }
         }
     } latch_timer;
+    auto& rt = resolve_timing();
+    const bool timing = diag_timing();
+    if (timing) {
+        rt.latch_draws_sum += draws_since_latch_;
+        rt.latch_pending_sum += pending_resolves_.size();
+        for (const auto& slot : async_slots_)
+            if (slot.in_flight) ++rt.latch_inflight_sum;
+    }
+    const bool want_dump = std::getenv("F1_DUMP_LATCH") != nullptr ||
+                           std::getenv("F1_DIAG_PINK") != nullptr;
     // Pré-condição: shared.mutex segurado pelo chamador (sink/boundary).
     // Latch copia o RT: draws do batch precisam ter executado.
     // Rodada34: completa o resolve pendente (reusa fence_/sync cmd) e,
     // com defer ligado, submete o batch aberto async em vez de drenar
     // todos os slots — a fence da copia do latch (mesma queue, ordem
     // de submit) e a unica espera, sem drain_async/flush_scratch.
-    (void)complete_pending_resolve("latch");
-    if (defer_resolve_on()) {
-        if (!flush_batch("full")) return false;
-        command_buffer_ = sync_command_buffer_;
-    } else if (!flush_batch("latch")) return false;
+    // Rodada46 async: nem essa espera (anel abaixo) e, por default,
+    // nem o complete do resolve (dest nao e lido pelo latch;
+    // completion no fetch-hook/next-resolve/evict/dump/shutdown).
+    // Com dump/diag ligado completa e espera antes de ler pixels.
+    {
+        const int64_t t0 = timing ? now_ns() : 0;
+        if (async && r46_latch_skip_complete_on() && !want_dump)
+            ++rt.latch_skip_complete_n;
+        else
+            (void)complete_pending_resolve("latch");
+        if (t0) rt.latch_complete_ns += uint64_t(now_ns() - t0);
+    }
+    {
+        const int64_t t0 = timing ? now_ns() : 0;
+        bool flushed;
+        if (defer_resolve_on()) {
+            flushed = flush_batch("full-latch"); // r48b diag
+            if (flushed) command_buffer_ = sync_command_buffer_;
+        } else {
+            flushed = flush_batch("latch");
+        }
+        if (t0) rt.latch_flush_ns += uint64_t(now_ns() - t0);
+        if (!flushed) return false;
+    }
     std::string error;
-    if (!ensure_present_image(error)) {
+    // Destino da copia: legado = present_image_ unico; async = slot
+    // do anel com cmd/fence proprios (sync cmd/fence_ ficam livres
+    // p/ resolve/dump reusarem sem esperar a copia do latch).
+    VkImage publish_image = present_image_;
+    VkCommandBuffer latch_cmd = command_buffer_;
+    VkFence latch_fence = fence_;
+    bool needs_initial = present_needs_initial_transition_;
+    LatchSlot* slot = nullptr;
+    const int64_t t_record0 = timing ? now_ns() : 0;
+    if (async) {
+        LatchRing& ring = latch_rings()[this];
+        if (ring.device != config_.device ||
+            ring.extent.width != mrt_.extent.width ||
+            ring.extent.height != mrt_.extent.height ||
+            ring.format != mrt_.color_format ||
+            ring.count != r46_latch_ring()) {
+            // Extent/formato/device mudou (nao esperado apos o 1o
+            // RT): drena a queue e recria o anel do zero.
+            if (config_.queue) {
+                if (config_.queue_mutex) {
+                    std::lock_guard queue_lock(*config_.queue_mutex);
+                    (void)vkQueueWaitIdle(config_.queue);
+                } else {
+                    (void)vkQueueWaitIdle(config_.queue);
+                }
+            }
+            for (auto& old : ring.slots) {
+                if (old.image)
+                    vkDestroyImage(config_.device, old.image, nullptr);
+                if (old.memory)
+                    vkFreeMemory(config_.device, old.memory, nullptr);
+                if (old.fence)
+                    vkDestroyFence(config_.device, old.fence, nullptr);
+                old = LatchSlot{};
+            }
+            ring = LatchRing{};
+            ring.count = r46_latch_ring();
+            ring.extent = mrt_.extent;
+            ring.format = mrt_.color_format;
+            ring.device = config_.device;
+        }
+        slot = &ring.slots[ring.cursor];
+        ring.cursor = (ring.cursor + 1) % ring.count;
+        if (!slot->image) {
+            VkImageCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.format = mrt_.color_format;
+            info.extent = {mrt_.extent.width, mrt_.extent.height, 1};
+            info.mipLevels = 1;
+            info.arrayLayers = 1;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.tiling = VK_IMAGE_TILING_OPTIMAL;
+            info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT;
+            info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkMemoryRequirements req{};
+            bool ok = vkCreateImage(config_.device, &info, nullptr,
+                                    &slot->image) == VK_SUCCESS;
+            if (ok) vkGetImageMemoryRequirements(config_.device,
+                                                 slot->image, &req);
+            uint32_t mem_type = UINT32_MAX;
+            if (ok) {
+                VkPhysicalDeviceMemoryProperties mem_props{};
+                vkGetPhysicalDeviceMemoryProperties(config_.physical,
+                                                    &mem_props);
+                for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i)
+                    if ((req.memoryTypeBits & (1u << i)) &&
+                        (mem_props.memoryTypes[i].propertyFlags &
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                        mem_type = i;
+                if (mem_type == UINT32_MAX)
+                    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i)
+                        if (req.memoryTypeBits & (1u << i)) mem_type = i;
+            }
+            VkMemoryAllocateInfo alloc{};
+            alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc.allocationSize = req.size;
+            alloc.memoryTypeIndex = mem_type;
+            ok = ok && mem_type != UINT32_MAX &&
+                 vkAllocateMemory(config_.device, &alloc, nullptr,
+                                  &slot->memory) == VK_SUCCESS &&
+                 vkBindImageMemory(config_.device, slot->image,
+                                   slot->memory, 0) == VK_SUCCESS;
+            VkCommandBufferAllocateInfo cmd_alloc{};
+            cmd_alloc.sType =
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cmd_alloc.commandPool = command_pool_;
+            cmd_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cmd_alloc.commandBufferCount = 1;
+            ok = ok && vkAllocateCommandBuffers(config_.device,
+                                                &cmd_alloc,
+                                                &slot->cmd) == VK_SUCCESS;
+            VkFenceCreateInfo fence_info{};
+            fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            ok = ok && vkCreateFence(config_.device, &fence_info, nullptr,
+                                     &slot->fence) == VK_SUCCESS;
+            if (!ok) {
+                log_skip_once("latch-async-alloc",
+                              "PM4_FRAME_LATCH_GATE alloc anel present "
+                              "(present mantem frame anterior)");
+                if (slot->image)
+                    vkDestroyImage(config_.device, slot->image, nullptr);
+                if (slot->memory)
+                    vkFreeMemory(config_.device, slot->memory, nullptr);
+                if (slot->fence)
+                    vkDestroyFence(config_.device, slot->fence, nullptr);
+                *slot = LatchSlot{};
+                if (t_record0)
+                    rt.latch_record_ns += uint64_t(now_ns() - t_record0);
+                return false;
+            }
+            slot->needs_initial = true;
+        }
+        if (slot->in_flight) {
+            // Reuso do slot: unica espera do caminho async, ring-1
+            // frames depois do submit (fence normalmente sinalizada).
+            const int64_t t_wait0 = timing ? now_ns() : 0;
+            const VkResult wait_result = vkWaitForFences(
+                config_.device, 1, &slot->fence, VK_TRUE,
+                30'000'000'000ull);
+            if (t_wait0)
+                rt.latch_reuse_wait_ns += uint64_t(now_ns() - t_wait0);
+            slot->in_flight = false;
+            if (wait_result != VK_SUCCESS) {
+                log_skip_once("latch-async-reuse",
+                              "PM4_FRAME_LATCH_GATE reuse fence "
+                              "VkResult=" +
+                                  std::to_string(wait_result));
+                if (t_record0)
+                    rt.latch_record_ns += uint64_t(now_ns() - t_record0);
+                return false;
+            }
+        }
+        publish_image = slot->image;
+        latch_cmd = slot->cmd;
+        latch_fence = slot->fence;
+        needs_initial = slot->needs_initial;
+    } else if (!ensure_present_image(error)) {
         log_skip_once("latch-" + error,
                       "PM4_FRAME_LATCH_GATE " + error +
                           " (present mantem frame anterior)");
+        if (t_record0)
+            rt.latch_record_ns += uint64_t(now_ns() - t_record0);
+        return false;
+    } else {
+        // ensure pode ter criado/recriado a imagem: recaptura.
+        publish_image = present_image_;
+        needs_initial = present_needs_initial_transition_;
+    }
+    if (vkResetCommandBuffer(latch_cmd, 0) != VK_SUCCESS) {
+        if (t_record0)
+            rt.latch_record_ns += uint64_t(now_ns() - t_record0);
         return false;
     }
-    if (vkResetCommandBuffer(command_buffer_, 0) != VK_SUCCESS)
-        return false;
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(command_buffer_, &begin) != VK_SUCCESS)
+    if (vkBeginCommandBuffer(latch_cmd, &begin) != VK_SUCCESS) {
+        if (t_record0)
+            rt.latch_record_ns += uint64_t(now_ns() - t_record0);
         return false;
+    }
     // present: (UNDEFINED|TRANSFER_SRC) -> TRANSFER_DST -> cópia ->
     // TRANSFER_SRC (layout publicado). RT0 já está em TRANSFER_SRC após
-    // cada draw (contrato do renderer) e permanece.
-    image_barrier(command_buffer_, present_image_,
-                  present_needs_initial_transition_
-                      ? VK_IMAGE_LAYOUT_UNDEFINED
-                      : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    // cada draw (contrato do renderer) e permanece. Async: a leitura
+    // anterior do slot pode ser blit (TRANSFER) ou shader present
+    // (FRAGMENT/SHADER_READ) ainda em voo — barreira cobre os dois.
+    image_barrier(latch_cmd, publish_image,
+                  needs_initial ? VK_IMAGE_LAYOUT_UNDEFINED
+                                : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  present_needs_initial_transition_
+                  needs_initial
                       ? 0
-                      : VK_ACCESS_TRANSFER_READ_BIT,
+                      : (async ? (VK_ACCESS_TRANSFER_READ_BIT |
+                                  VK_ACCESS_SHADER_READ_BIT)
+                               : VK_ACCESS_TRANSFER_READ_BIT),
                   VK_ACCESS_TRANSFER_WRITE_BIT,
-                  present_needs_initial_transition_
+                  needs_initial
                       ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-                      : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      : (async ? (VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                               : VK_PIPELINE_STAGE_TRANSFER_BIT),
                   VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkImageCopy copy{};
     copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.extent = {mrt_.extent.width, mrt_.extent.height, 1};
-    vkCmdCopyImage(command_buffer_, mrt_.color_images[0],
-                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, present_image_,
+    vkCmdCopyImage(latch_cmd, mrt_.color_images[0],
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, publish_image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(command_buffer_, present_image_,
+    image_barrier(latch_cmd, publish_image,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                   VK_PIPELINE_STAGE_TRANSFER_BIT,
                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkResult result = vkEndCommandBuffer(command_buffer_);
+    VkResult result = vkEndCommandBuffer(latch_cmd);
     if (result == VK_SUCCESS) {
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &command_buffer_;
-        (void)vkResetFences(config_.device, 1, &fence_);
+        submit.pCommandBuffers = &latch_cmd;
+        (void)vkResetFences(config_.device, 1, &latch_fence);
         if (config_.queue_mutex) {
             std::lock_guard queue_lock(*config_.queue_mutex);
-            result = vkQueueSubmit(config_.queue, 1, &submit, fence_);
+            result = vkQueueSubmit(config_.queue, 1, &submit, latch_fence);
         } else {
-            result = vkQueueSubmit(config_.queue, 1, &submit, fence_);
+            result = vkQueueSubmit(config_.queue, 1, &submit, latch_fence);
         }
-        if (result == VK_SUCCESS)
-            result = vkWaitForFences(config_.device, 1, &fence_, VK_TRUE,
-                                     30'000'000'000ull);
+        if (result == VK_SUCCESS && async) {
+            // Sem espera: copia ordenada na queue apos os draws do
+            // frame e antes dos seguintes; present submetido depois
+            // (mutex) le depois da copia. Fence esperada no reuso.
+            slot->in_flight = true;
+            ++rt.latch_async_n;
+        } else if (result == VK_SUCCESS) {
+            if (t_record0)
+                rt.latch_record_ns += uint64_t(now_ns() - t_record0);
+            const int64_t t_wait0 = timing ? now_ns() : 0;
+            result = vkWaitForFences(config_.device, 1, &latch_fence,
+                                     VK_TRUE, 30'000'000'000ull);
+            if (t_wait0) rt.latch_wait_ns += uint64_t(now_ns() - t_wait0);
+        }
     }
+    if (async && t_record0)
+        rt.latch_record_ns += uint64_t(now_ns() - t_record0);
     if (result != VK_SUCCESS) {
         log_skip_once("latch-submit",
                       "PM4_FRAME_LATCH_GATE submit/fence VkResult=" +
                           std::to_string(result));
         return false;
     }
-    present_needs_initial_transition_ = false;
+    if (async)
+        slot->needs_initial = false;
+    else
+        present_needs_initial_transition_ = false;
     F1SharedFrameState& shared = shared_frame();
-    shared.image = present_image_;
-    shared.extent = present_extent_;
-    shared.format = present_format_;
+    shared.image = publish_image;
+    shared.extent = async ? mrt_.extent : present_extent_;
+    shared.format = async ? mrt_.color_format : present_format_;
     if (guest_rect_valid_) {
         shared.guest_x = guest_rect_x0_;
         shared.guest_y = guest_rect_y0_;
@@ -3557,9 +4607,17 @@ bool DrawIntegration::latch_frame(const char* reason) {
     // scan CPU+alloc por chamada) era incondicional no caminho de
     // producao; a 60 seq/s seriam 6 readbacks/s no worker. Default
     // desligado; F1_DIAG_PINK=1 restaura (rollback/diag pink).
+    // Rodada46: dump/diag le pixels na CPU — espera a fence do slot
+    // antes (so nesses modos; producao nodump nao espera).
+    const int64_t t_dump0 = timing ? now_ns() : 0;
+    if (async && want_dump && slot->in_flight) {
+        (void)vkWaitForFences(config_.device, 1, &slot->fence, VK_TRUE,
+                              30'000'000'000ull);
+        slot->in_flight = false;
+    }
     static const bool diag_pink = std::getenv("F1_DIAG_PINK") != nullptr;
     if (diag_pink && shared.sequence % 10 == 0)
-        dump_image_ppm(present_image_, present_extent_, "/dev/null");
+        dump_image_ppm(publish_image, shared.extent, "/dev/null");
     // Diag VM rodada14: F1_DUMP_LATCH=/path grava cada frame latched
     // (o que o host apresentaria) até F1_DUMP_LATCH_UNTIL (default 300).
     if (const char* dump_path = std::getenv("F1_DUMP_LATCH")) {
@@ -3567,10 +4625,11 @@ bool DrawIntegration::latch_frame(const char* reason) {
         const uint64_t until =
             until_env ? std::strtoull(until_env, nullptr, 10) : 300;
         if (!until || shared.sequence <= until)
-            dump_image_ppm(present_image_, present_extent_,
+            dump_image_ppm(publish_image, shared.extent,
                            std::string(dump_path) + "." +
                                std::to_string(shared.sequence) + ".ppm");
     }
+    if (t_dump0) rt.latch_dump_ns += uint64_t(now_ns() - t_dump0);
     return true;
 }
 
